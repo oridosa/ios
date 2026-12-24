@@ -1,0 +1,90 @@
+name: HelloDuck iOS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "hello-duck/**"
+      - ".github/workflows/hello-duck.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hello-duck-build
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    name: Build HelloDuck (unsigned .ipa)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project (XcodeGen)
+        working-directory: hello-duck
+        run: |
+          xcodegen version
+          xcodegen generate
+          ls -la
+
+      - name: Archive HelloDuck (unsigned)
+        working-directory: hello-duck
+        run: |
+          xcodebuild \
+            -project HelloDuck.xcodeproj \
+            -scheme HelloDuck \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/HelloDuck.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package unsigned .ipa
+        working-directory: hello-duck
+        run: |
+          mkdir -p build/Payload
+          cp -R build/HelloDuck.xcarchive/Products/Applications/HelloDuck.app build/Payload/
+          cd build
+          zip -r HelloDuck-0.1.0-unsigned.ipa Payload
+          ls -lh HelloDuck-0.1.0-unsigned.ipa
+          shasum -a 256 HelloDuck-0.1.0-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HelloDuck-0.1.0-unsigned-ipa
+          path: hello-duck/build/HelloDuck-0.1.0-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hello-duck-v0.1.0
+          name: HelloDuck v0.1.0 (unsigned)
+          body: |
+            테스트용 무서명 iOS/iPadOS 앱 `HelloDuck` v0.1.0 빌드입니다.
+
+            - `HelloDuck-0.1.0-unsigned.ipa` — 코드 서명 없음 (`CODE_SIGNING_ALLOWED=NO`)
+            - 번들 ID: `com.oridosa.helloduck`
+            - 최소 iOS 16.0, iPhone/iPad 겸용
+          files: hello-duck/build/HelloDuck-0.1.0-unsigned.ipa
+          fail_on_unmatched_files: true
+
+
+
+
+
+          
