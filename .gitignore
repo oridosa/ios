@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# XcodeGen output
+hello-duck/*.xcodeproj
+
+# Build artifacts
+hello-duck/build/
+build/
+*.xcarchive
+DerivedData/
