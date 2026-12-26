@@ -1,0 +1,62 @@
+workflows:
+  hello-duck-ios:
+    name: HelloDuck iOS (unsigned .ipa)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Show toolchain
+        script: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+      - name: Install XcodeGen if missing
+        script: |
+          set -euo pipefail
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen version
+          else
+            brew install xcodegen
+          fi
+      - name: Generate Xcode project (XcodeGen)
+        working_directory: hello-duck
+        script: |
+          set -euo pipefail
+          xcodegen version
+          xcodegen generate
+          ls -la
+      - name: Archive HelloDuck (unsigned)
+        working_directory: hello-duck
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project HelloDuck.xcodeproj \
+            -scheme HelloDuck \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/HelloDuck.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package unsigned .ipa
+        working_directory: hello-duck
+        script: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          cp -R build/HelloDuck.xcarchive/Products/Applications/HelloDuck.app build/Payload/
+          cd build
+          zip -r HelloDuck-0.1.0-unsigned.ipa Payload
+          ls -lh HelloDuck-0.1.0-unsigned.ipa
+          shasum -a 256 HelloDuck-0.1.0-unsigned.ipa
+    artifacts:
+      - hello-duck/build/HelloDuck-0.1.0-unsigned.ipa
