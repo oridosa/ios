@@ -31,7 +31,9 @@ struct ControlPanelView: View {
     @EnvironmentObject var session: DuckCastSession
     var showKeyboardField: Bool = true
     @Binding var keyboardFocused: Bool
+    var onManualKeyboard: (() -> Void)? = nil
     var onCollapse: (() -> Void)? = nil
+    @State private var showFiles = false
 
     var body: some View {
         ScrollView {
@@ -50,13 +52,19 @@ struct ControlPanelView: View {
                     .padding(.horizontal, 2)
                 }
                 ConnectionCard()
-                ControlCard(showKeyboardField: showKeyboardField, keyboardFocused: $keyboardFocused)
+                ControlCard(showKeyboardField: showKeyboardField,
+                            keyboardFocused: $keyboardFocused,
+                            onManualKeyboard: onManualKeyboard)
+                FilesCard(isPresented: $showFiles)
                 WindowsCard()
                 DisplayCard()
                 SoundCard()
                 footerButtons
             }
             .padding(14)
+        }
+        .sheet(isPresented: $showFiles) {
+            FilesSheet()
         }
     }
 
@@ -112,7 +120,7 @@ struct ConnectionCard: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             if session.status.isConnected {
-                Text("영상 \(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · 초당 \(session.receivedCount)프레임")
+                Text("영상 \(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · 실제 \(session.receivedFPS) fps · 누적 \(session.totalFragments)조각")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -157,6 +165,7 @@ struct ControlCard: View {
     @EnvironmentObject var session: DuckCastSession
     var showKeyboardField: Bool = true
     @Binding var keyboardFocused: Bool
+    var onManualKeyboard: (() -> Void)? = nil
 
     private struct QuickKey: Identifiable {
         let id: String
@@ -184,12 +193,29 @@ struct ControlCard: View {
 
     var body: some View {
         PanelCard(title: "제어 (눌러서 PC 조종)", systemImage: "hand.tap") {
-            Toggle(isOn: $session.controlEnabled) {
+            Toggle(isOn: Binding(get: { session.controlEnabled },
+                                 set: { session.requestControl(on: $0) })) {
                 Text("제어 모드")
                     .font(.subheadline.weight(.medium))
             }
-            if !session.pcState.controlAllowed {
-                Text("PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜야 눌러서 조종할 수 있어요.")
+            .disabled(session.controlPending)
+            if session.controlPending {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(session.controlStatusText ?? "PC에 허락을 묻는 중…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if session.pcState.controlLocked {
+                Text("PC에서 꺼 두었어요. PC에서 켜 주세요")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+            } else if !session.pcState.controlAllowed {
+                Text(session.pcState.controlApp
+                     ? "PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요."
+                     : "PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜야 눌러서 조종할 수 있어요.")
                     .font(.caption)
                     .foregroundStyle(session.controlEnabled ? Color.orange : Color.secondary)
             }
@@ -198,7 +224,7 @@ struct ControlCard: View {
                     .font(.subheadline.weight(.medium))
             }
             if session.touchpadMode {
-                Text("한 손가락 끌기: 커서 이동 · 한 손가락 탭: 좌클릭 · 두 손가락 탭: 우클릭 · 두 손가락 위아래 끌기: 휠 스크롤")
+                Text("한 손가락 끌기: 커서 이동 · 탭: 좌클릭 · 두 손가락 탭: 우클릭 · 두 손가락 끌기: 휠 스크롤 · 길게 누른 뒤 밀기: 드래그")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
@@ -207,13 +233,18 @@ struct ControlCard: View {
                         .font(.subheadline)
                 }
             }
+
+            // 글 쓰는 곳을 누르면 PC 가 {"typing": true} 를 보내 키보드가 저절로 뜬다.
+            // 여기는 그게 안 될 때 쓰는 작은 비상용 버튼만 둔다.
             Button {
+                onManualKeyboard?()
                 keyboardFocused.toggle()
             } label: {
-                Label(keyboardFocused ? "시스템 키보드 내리기" : "시스템 키보드로 글자 입력", systemImage: "keyboard")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Label(keyboardFocused ? "키보드 닫기" : "키보드 열기", systemImage: "keyboard")
+                    .font(.caption.weight(.medium))
             }
             .buttonStyle(.bordered)
+            .controlSize(.small)
 
             if showKeyboardField {
                 SystemKeyboardField(session: session, focused: $keyboardFocused,
@@ -244,10 +275,39 @@ struct ControlCard: View {
             }
 
             Text(session.touchpadMode
-                 ? "마우스 패드: 영상 위 가상 커서를 손가락으로 밀어 조종해요. (기본은 화면 직접 터치)"
-                 : "한 손가락 끌기: 마우스 이동 · 탭: 클릭 · 길게 누른 채 끌기: 드래그 · 두 손가락 끌기: 스크롤")
+                 ? "마우스 패드: 영상 위 가상 커서를 손가락으로 밀어 조종해요. (기본은 화면 직접 터치) · 아래 [좌클릭][우클릭] 버튼으로 누르기/드래그"
+                 : "탭: 클릭 · 한 손가락 스와이프: 휠 스크롤 · 0.35초 길게 누른 뒤 끌기: 드래그 · 두 손가락 핀치: 1~4배 확대(더블탭·1배 버튼으로 복귀)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - 파일 주고받기 · 재생목록 (DuckCast v0.10.0)
+
+struct FilesCard: View {
+    @EnvironmentObject var session: DuckCastSession
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        PanelCard(title: "파일 · 재생목록 (PC v0.10.0+)", systemImage: "folder") {
+            if session.pcState.filesPort > 0 {
+                Text("PC 파일 서버가 켜져 있어요 (포트 \(session.pcState.filesPort)).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("PC 덕캐스트에서 [파일 주고받기]를 켜면 8자리 파일 PIN 이 생겨요. QR 을 찍거나 PIN 을 넣으면 파일을 주고받고, 영상을 바로 틀고, 재생목록을 고칠 수 있어요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                isPresented = true
+            } label: {
+                Label("파일 · 재생목록 열기", systemImage: "folder.badge.gearshape")
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
         }
     }
 }

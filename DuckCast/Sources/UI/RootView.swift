@@ -14,8 +14,12 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: session.connection?.id)
+        .onAppear {
+            session.refreshExternalDisplay()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
+                session.refreshExternalDisplay()
                 UIApplication.shared.isIdleTimerDisabled = (session.connection != nil && session.status.isConnected)
             }
         }

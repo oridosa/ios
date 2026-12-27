@@ -2,10 +2,17 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import CoreMedia
+import QuartzCore
 
 /// 네이티브 영상 표면(AVSampleBufferDisplayLayer) + 손가락 제스처를 PC 마우스로 바꿔 보낸다.
-/// - 기본(직접 터치): 화면을 누른 자리를 그대로 PC 좌표로 보낸다.
-/// - 마우스 패드 모드: 앱이 가상 커서(0~1)를 들고 상대 이동·탭 클릭·두 손가락 우클릭·두 손가락 휠 스크롤로 조종한다.
+///
+/// v0.3.0
+/// - 기본(직접 터치): 탭=클릭, 0.35초 길게 누른 채 밀기=드래그, 한 손가락 스와이프=휠 스크롤,
+///   두 손가락 핀치=화면 1~4배 확대(확대 중 두 손가락으로 끌면 팬, 더블탭/버튼으로 1배 복귀).
+/// - 마우스 패드 모드: 가상 커서 이동·탭 클릭·두 손가락 우클릭·두 손가락 휠 스크롤,
+///   0.35초 길게 누른 뒤 밀기=드래그. 끄는 동안 손가락 자리에 링과 방향 화살표가 뜬다.
+/// - 마우스 패드 화살표 꼭짓점(tip)이 화면 오른쪽/아래 끝까지 닿는다.
+/// - 외부 TV 로 영상 레이어가 옮겨가면(`externalDisplayConnected`) 이 표면은 패드/리모컨이 된다.
 struct VideoSurfaceView: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
 
@@ -18,23 +25,29 @@ struct VideoSurfaceView: UIViewRepresentable {
         uiView.setFitFill(session.fitFill)
         uiView.setVideoSize(session.videoSize)
         uiView.setTouchpad(session.touchpadMode)
+        uiView.setZoom(scale: session.zoomScale, pan: session.zoomPan)
+        uiView.setVideoDetached(session.externalDisplayConnected)
         uiView.refreshCursor()
     }
 }
 
-final class PlayerSurfaceView: UIView {
+final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     weak var session: DuckCastSession?
     private let displayLayer: AVSampleBufferDisplayLayer
     private var fitFill = false
     private var videoSize: CGSize = .zero
     private var touchpadMode = false
+    private var videoDetached = false
 
     // 직접 터치 모드 제스처
     private var tapRecognizer: UITapGestureRecognizer!
+    private var doubleTapRecognizer: UITapGestureRecognizer!
     private var longPressRecognizer: UILongPressGestureRecognizer!
     private var panRecognizer: UIPanGestureRecognizer!
+    private var pinchRecognizer: UIPinchGestureRecognizer!
     // 마우스 패드 모드 제스처
     private var padPanRecognizer: UIPanGestureRecognizer!
+    private var padLongPressRecognizer: UILongPressGestureRecognizer!
     private var padTapRecognizer: UITapGestureRecognizer!
     private var padTwoFingerTapRecognizer: UITapGestureRecognizer!
     private var padTwoFingerPanRecognizer: UIPanGestureRecognizer!
@@ -48,9 +61,25 @@ final class PlayerSurfaceView: UIView {
     private let padGain: CGFloat = 1.5
     private var scrollAccumulator = CGPoint.zero
 
+    // 방금 드래그를 마쳐서 탭을 무시할 시각
+    private var lastDragEnd = Date.distantPast
+    private var padDragging = false
+
+    // 확대(핀치 줌)
+    private var zoomScale: CGFloat = 1.0
+    private var zoomPan: CGPoint = .zero
+    private var pinchStartZoom: CGFloat = 1.0
+    private var pinchStartPan: CGPoint = .zero
+    private let maxZoom: CGFloat = 4.0
+
     // 가상 커서 포인터(앱이 직접 그린다 — 창 보내기 화면에는 PC 마우스 커서가 안 보이므로)
     private let cursorLayer = CAShapeLayer()
     private let cursorSize = CGSize(width: 24, height: 36)
+
+    // 마우스 패드 조이스틱 느낌 방향 이펙트
+    private let padRingLayer = CAShapeLayer()
+    private let padTailLayer = CAShapeLayer()
+    private let padRingRadius: CGFloat = 32
 
     init(session: DuckCastSession) {
         self.session = session
@@ -61,7 +90,9 @@ final class PlayerSurfaceView: UIView {
         displayLayer.videoGravity = .resizeAspect
         layer.addSublayer(displayLayer)
         setupCursorLayer()
+        setupPadEffectLayers()
         setupGestures()
+        layoutDisplayLayer()
     }
 
     required init?(coder: NSCoder) {
@@ -70,28 +101,61 @@ final class PlayerSurfaceView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layoutDisplayLayer()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
+        padRingLayer.frame = bounds
+        padTailLayer.frame = bounds
         CATransaction.commit()
+        if !videoDetached { applyTransform() }
         positionCursorLayer()
+    }
+
+    private func layoutDisplayLayer() {
+        guard !videoDetached else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.bounds = CGRect(origin: .zero, size: bounds.size)
+        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+    }
+
+    /// 외부 TV 로 영상 레이어가 나갔거나 돌아올 때.
+    func setVideoDetached(_ detached: Bool) {
+        guard videoDetached != detached else { return }
+        videoDetached = detached
+        if detached {
+            displayLayer.transform = CATransform3DIdentity
+            if displayLayer.superlayer === layer {
+                displayLayer.removeFromSuperlayer()
+            }
+        } else {
+            if displayLayer.superlayer == nil {
+                layer.insertSublayer(displayLayer, at: 0)
+            }
+            displayLayer.videoGravity = fitFill ? .resizeAspectFill : .resizeAspect
+            layoutDisplayLayer()
+            applyTransform()
+        }
+    }
+
+    // MARK: - 손가락 닿음 → 조작 감지(저지연)
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        session?.noteUserInteraction()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        session?.noteUserInteraction()
     }
 
     // MARK: - 가상 커서 그리기
 
     private func setupCursorLayer() {
-        let w = cursorSize.width
-        let h = cursorSize.height
         let path = UIBezierPath()
-        path.move(to: CGPoint(x: 0, y: 0))
-        path.addLine(to: CGPoint(x: 0, y: h * 0.82))
-        path.addLine(to: CGPoint(x: w * 0.24, y: h * 0.64))
-        path.addLine(to: CGPoint(x: w * 0.42, y: h))
-        path.addLine(to: CGPoint(x: w * 0.60, y: h * 0.92))
-        path.addLine(to: CGPoint(x: w * 0.43, y: h * 0.56))
-        path.addLine(to: CGPoint(x: w * 0.72, y: h * 0.56))
-        path.close()
-
+        appendCursorPath(to: path, size: cursorSize)
         cursorLayer.path = path.cgPath
         cursorLayer.fillColor = UIColor.white.cgColor
         cursorLayer.strokeColor = UIColor.black.cgColor
@@ -107,27 +171,131 @@ final class PlayerSurfaceView: UIView {
         layer.addSublayer(cursorLayer)
     }
 
+    private func appendCursorPath(to path: UIBezierPath, size: CGSize) {
+        let w = size.width
+        let h = size.height
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: 0, y: h * 0.82))
+        path.addLine(to: CGPoint(x: w * 0.24, y: h * 0.64))
+        path.addLine(to: CGPoint(x: w * 0.42, y: h))
+        path.addLine(to: CGPoint(x: w * 0.60, y: h * 0.92))
+        path.addLine(to: CGPoint(x: w * 0.43, y: h * 0.56))
+        path.addLine(to: CGPoint(x: w * 0.72, y: h * 0.56))
+        path.close()
+    }
+
     private func positionCursorLayer() {
-        guard touchpadMode, let session = session else { return }
-        let rect = contentRect()
-        guard rect.width > 0, rect.height > 0 else { return }
-        let point = session.cursorPoint
-        let anchor = CGPoint(x: rect.minX + point.x * rect.width,
-                             y: rect.minY + point.y * rect.height)
-        // 화면 가장자리에서도 포인터가 다 보이게만 살짝 안쪽으로 붙인다(PC 로 보내는 좌표는 그대로).
-        let maxX = max(bounds.minX, bounds.maxX - cursorSize.width)
-        let maxY = max(bounds.minY, bounds.maxY - cursorSize.height)
-        let x = min(max(anchor.x, bounds.minX), maxX)
-        let y = min(max(anchor.y, bounds.minY), maxY)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        cursorLayer.frame = CGRect(origin: CGPoint(x: x, y: y), size: cursorSize)
-        CATransaction.commit()
+        guard let session = session else { return }
+        let showCursor = touchpadMode
+        cursorLayer.isHidden = !showCursor
+        if touchpadMode {
+            let rect = contentRect()
+            if rect.width > 0, rect.height > 0 {
+                let point = session.cursorPoint
+                let anchor = CGPoint(x: rect.minX + point.x * rect.width,
+                                     y: rect.minY + point.y * rect.height)
+                // 화살표 꼭짓점(tip)이 오른쪽/아래 끝(bounds.maxX - 2, bounds.maxY - 2)까지 닿게 한다.
+                // (화살표 몸통은 화면 밖으로 조금 나가도 된다 — PC 로 보내는 좌표는 그대로.)
+                let maxX = max(bounds.minX, bounds.maxX - 2)
+                let maxY = max(bounds.minY, bounds.maxY - 2)
+                let x = min(max(anchor.x, bounds.minX), maxX)
+                let y = min(max(anchor.y, bounds.minY), maxY)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cursorLayer.frame = CGRect(origin: CGPoint(x: x, y: y), size: cursorSize)
+                CATransaction.commit()
+            }
+        }
+        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다.
+        session.externalDisplay.updateCursor(point: session.cursorPoint,
+                                              visible: touchpadMode && session.controlEnabled && session.pcState.controlAllowed,
+                                              videoSize: videoSize)
     }
 
     /// 바깥(영상 크기·꽉 채우기 변화)에서 커서 위치를 다시 잡아 달라고 부른다.
     func refreshCursor() {
         positionCursorLayer()
+    }
+
+    // MARK: - 마우스 패드 방향 이펙트(링 + 방향 화살표)
+
+    private func setupPadEffectLayers() {
+        padRingLayer.fillColor = UIColor.white.withAlphaComponent(0.10).cgColor
+        padRingLayer.strokeColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        padRingLayer.lineWidth = 2
+        padRingLayer.opacity = 0
+        padRingLayer.zPosition = 8
+        padRingLayer.contentsScale = UIScreen.main.scale
+        padRingLayer.frame = bounds
+        layer.addSublayer(padRingLayer)
+
+        padTailLayer.fillColor = nil
+        padTailLayer.strokeColor = UIColor.white.withAlphaComponent(0.78).cgColor
+        padTailLayer.lineWidth = 3
+        padTailLayer.lineCap = .round
+        padTailLayer.lineJoin = .round
+        padTailLayer.opacity = 0
+        padTailLayer.zPosition = 9
+        padTailLayer.contentsScale = UIScreen.main.scale
+        padTailLayer.frame = bounds
+        layer.addSublayer(padTailLayer)
+    }
+
+    private func updatePadEffect(at point: CGPoint, delta: CGPoint) {
+        let radius = padRingRadius
+        let ringPath = UIBezierPath(ovalIn: CGRect(x: point.x - radius, y: point.y - radius,
+                                                    width: radius * 2, height: radius * 2))
+        let magnitude = hypot(delta.x, delta.y)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        padRingLayer.removeAnimation(forKey: "fade")
+        padTailLayer.removeAnimation(forKey: "fade")
+        padRingLayer.frame = bounds
+        padRingLayer.path = ringPath.cgPath
+        padRingLayer.opacity = 1
+        padTailLayer.frame = bounds
+        if magnitude > 0.8 {
+            let ux = delta.x / magnitude
+            let uy = delta.y / magnitude
+            let start = CGPoint(x: point.x + ux * (radius + 4), y: point.y + uy * (radius + 4))
+            let length = min(30, 10 + magnitude * 0.4)
+            let end = CGPoint(x: start.x + ux * length, y: start.y + uy * length)
+            let head: CGFloat = 7
+            let path = UIBezierPath()
+            path.move(to: start)
+            path.addLine(to: end)
+            path.move(to: CGPoint(x: end.x - ux * head - uy * head * 0.7,
+                                  y: end.y - uy * head + ux * head * 0.7))
+            path.addLine(to: end)
+            path.addLine(to: CGPoint(x: end.x - ux * head + uy * head * 0.7,
+                                     y: end.y - uy * head - ux * head * 0.7))
+            padTailLayer.path = path.cgPath
+            padTailLayer.opacity = 1
+        } else {
+            padTailLayer.path = nil
+            padTailLayer.opacity = 0
+        }
+        CATransaction.commit()
+    }
+
+    private func fadePadEffect() {
+        fade(layer: padRingLayer)
+        fade(layer: padTailLayer)
+    }
+
+    private func fade(layer: CAShapeLayer) {
+        guard layer.opacity > 0.001 else { return }
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from
+        animation.toValue = 0
+        animation.duration = 0.28
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(animation, forKey: "fade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = 0
+        CATransaction.commit()
     }
 
     // MARK: - 모드 전환
@@ -139,25 +307,35 @@ final class PlayerSurfaceView: UIView {
             flushPendingMove()
         }
         cancelActiveGestures()
+        padDragging = false
+        fadePadEffect()
         touchpadMode = on
+        if on && (zoomScale > 1.0001 || zoomPan != .zero) {
+            resetZoom(publish: true)
+        }
         tapRecognizer.isEnabled = !on
         longPressRecognizer.isEnabled = !on
         panRecognizer.isEnabled = !on
+        pinchRecognizer.isEnabled = !on
+        doubleTapRecognizer.isEnabled = !on && zoomScale > 1.0001
         padPanRecognizer.isEnabled = on
+        padLongPressRecognizer.isEnabled = on
         padTapRecognizer.isEnabled = on
         padTwoFingerTapRecognizer.isEnabled = on
         padTwoFingerPanRecognizer.isEnabled = on
         cursorLayer.isHidden = !on
         if on {
             positionCursorLayer()
+        } else {
+            session?.externalDisplay.updateCursor(point: session?.cursorPoint ?? .zero, visible: false, videoSize: videoSize)
         }
     }
 
     private func cancelActiveGestures() {
-        let all: [UIGestureRecognizer] = [tapRecognizer!, longPressRecognizer!, panRecognizer!,
-                                          padPanRecognizer!, padTapRecognizer!,
-                                          padTwoFingerTapRecognizer!, padTwoFingerPanRecognizer!]
-        for recognizer in all where recognizer.state == .began || recognizer.state == .changed {
+        let all: [UIGestureRecognizer?] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer, panRecognizer,
+                                           pinchRecognizer, padPanRecognizer, padLongPressRecognizer,
+                                           padTapRecognizer, padTwoFingerTapRecognizer, padTwoFingerPanRecognizer]
+        for recognizer in all.compactMap({ $0 }) where recognizer.state == .began || recognizer.state == .changed {
             recognizer.isEnabled = false
             recognizer.isEnabled = true
         }
@@ -170,17 +348,30 @@ final class PlayerSurfaceView: UIView {
         tapRecognizer.numberOfTapsRequired = 1
         tapRecognizer.numberOfTouchesRequired = 1
 
+        doubleTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTapRecognizer.numberOfTapsRequired = 2
+        doubleTapRecognizer.numberOfTouchesRequired = 1
+        doubleTapRecognizer.isEnabled = false
+        tapRecognizer.require(toFail: doubleTapRecognizer)
+
         longPressRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPressRecognizer.minimumPressDuration = 0.4
-        longPressRecognizer.allowableMovement = 10000
+        longPressRecognizer.minimumPressDuration = 0.35
+        longPressRecognizer.allowableMovement = 10
 
         panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         panRecognizer.minimumNumberOfTouches = 1
         panRecognizer.maximumNumberOfTouches = 2
 
+        pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinchRecognizer.delegate = self
+
         padPanRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePadPan(_:)))
         padPanRecognizer.minimumNumberOfTouches = 1
         padPanRecognizer.maximumNumberOfTouches = 1
+
+        padLongPressRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handlePadLongPress(_:)))
+        padLongPressRecognizer.minimumPressDuration = 0.35
+        padLongPressRecognizer.allowableMovement = 12
 
         padTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handlePadTap(_:)))
         padTapRecognizer.numberOfTapsRequired = 1
@@ -195,24 +386,53 @@ final class PlayerSurfaceView: UIView {
         padTwoFingerTapRecognizer.numberOfTouchesRequired = 2
         padTwoFingerTapRecognizer.require(toFail: padTwoFingerPanRecognizer)
 
-        let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, longPressRecognizer, panRecognizer]
+        let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer,
+                                                        panRecognizer, pinchRecognizer]
         for recognizer in directRecognizers {
             recognizer.cancelsTouchesInView = false
+            recognizer.delegate = self
             addGestureRecognizer(recognizer)
         }
-        let padRecognizers: [UIGestureRecognizer] = [padPanRecognizer, padTapRecognizer,
-                                                      padTwoFingerTapRecognizer, padTwoFingerPanRecognizer]
+        let padRecognizers: [UIGestureRecognizer] = [padPanRecognizer, padLongPressRecognizer, padTapRecognizer,
+                                                     padTwoFingerTapRecognizer, padTwoFingerPanRecognizer]
         for recognizer in padRecognizers {
             recognizer.cancelsTouchesInView = false
+            recognizer.delegate = self
             recognizer.isEnabled = false
             addGestureRecognizer(recognizer)
         }
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        let pair = [gestureRecognizer, otherGestureRecognizer]
+        if pair.contains(where: { $0 === pinchRecognizer }) && pair.contains(where: { $0 === panRecognizer }) {
+            return true
+        }
+        if pair.contains(where: { $0 === longPressRecognizer }) && pair.contains(where: { $0 === panRecognizer }) {
+            return true
+        }
+        if pair.contains(where: { $0 === padLongPressRecognizer }) && pair.contains(where: { $0 === padPanRecognizer }) {
+            return true
+        }
+        if pair.contains(where: { $0 === pinchRecognizer }) && pair.contains(where: { $0 === longPressRecognizer }) {
+            return false
+        }
+        return false
+    }
+
+    /// 핀치와 한/두 손가락 끌기가 같이 움직이면 pan 을 핀치에 양보한다.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        return false
+    }
+
     func setFitFill(_ fill: Bool) {
         if fitFill == fill { return }
         fitFill = fill
-        displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        if !videoDetached {
+            displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        }
         positionCursorLayer()
     }
 
@@ -220,6 +440,79 @@ final class PlayerSurfaceView: UIView {
         if videoSize == size { return }
         videoSize = size
         positionCursorLayer()
+    }
+
+    // MARK: - 확대(핀치 줌) · 화면 변환
+
+    func setZoom(scale: CGFloat, pan: CGPoint) {
+        let clampedScale = min(maxZoom, max(1.0, scale))
+        if abs(zoomScale - clampedScale) < 0.0005
+            && abs(zoomPan.x - pan.x) < 0.05 && abs(zoomPan.y - pan.y) < 0.05 {
+            return
+        }
+        zoomScale = clampedScale
+        zoomPan = pan
+        applyTransform()
+        doubleTapRecognizer?.isEnabled = !touchpadMode && zoomScale > 1.0001
+    }
+
+    private func applyZoom(_ scale: CGFloat, pan: CGPoint, publish: Bool) {
+        let clampedScale = min(maxZoom, max(1.0, scale))
+        let clampedPan = clampPan(pan, scale: clampedScale)
+        zoomScale = clampedScale
+        zoomPan = clampedPan
+        applyTransform()
+        doubleTapRecognizer?.isEnabled = !touchpadMode && zoomScale > 1.0001
+        if publish {
+            session?.updateZoom(scale: zoomScale, pan: zoomPan)
+        }
+    }
+
+    private func resetZoom(publish: Bool = true) {
+        zoomScale = 1.0
+        zoomPan = .zero
+        applyTransform()
+        doubleTapRecognizer?.isEnabled = false
+        if publish {
+            session?.updateZoom(scale: 1.0, pan: .zero)
+        }
+    }
+
+    private func applyTransform() {
+        guard !videoDetached else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 {
+            displayLayer.transform = CATransform3DIdentity
+        } else {
+            var transform = CATransform3DIdentity
+            transform = CATransform3DScale(transform, zoomScale, zoomScale, 1)
+            transform = CATransform3DTranslate(transform, zoomPan.x, zoomPan.y, 0)
+            displayLayer.transform = transform
+        }
+        CATransaction.commit()
+    }
+
+    private func clampPan(_ pan: CGPoint, scale: CGFloat) -> CGPoint {
+        let rect = contentRect()
+        guard rect.width > 0, rect.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let scaledWidth = rect.width * scale
+        let scaledHeight = rect.height * scale
+        var x = pan.x
+        var y = pan.y
+        if scaledWidth > bounds.width + 0.5 {
+            let limit = (scaledWidth - bounds.width) / 2
+            x = min(max(x, -limit), limit)
+        } else {
+            x = 0
+        }
+        if scaledHeight > bounds.height + 0.5 {
+            let limit = (scaledHeight - bounds.height) / 2
+            y = min(max(y, -limit), limit)
+        } else {
+            y = 0
+        }
+        return CGPoint(x: x, y: y)
     }
 
     // MARK: - 화면 비율 좌표(0~1)로 바꾸기
@@ -236,11 +529,18 @@ final class PlayerSurfaceView: UIView {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
+    /// 화면에서 누른 점 → 영상 안 비율 좌표. 확대(핀치) 중이면 그 변환을 되돌려 정확히 계산한다.
     private func normalized(_ point: CGPoint) -> (Double, Double) {
+        var p = point
+        if zoomScale > 1.0001 || zoomPan != .zero {
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            p = CGPoint(x: center.x + (point.x - center.x - zoomPan.x) / max(1, zoomScale),
+                        y: center.y + (point.y - center.y - zoomPan.y) / max(1, zoomScale))
+        }
         let rect = contentRect()
         guard rect.width > 0, rect.height > 0 else { return (0.5, 0.5) }
-        let nx = Double((point.x - rect.minX) / rect.width)
-        let ny = Double((point.y - rect.minY) / rect.height)
+        let nx = Double((p.x - rect.minX) / rect.width)
+        let ny = Double((p.y - rect.minY) / rect.height)
         return (min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny)))
     }
 
@@ -277,6 +577,7 @@ final class PlayerSurfaceView: UIView {
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, let session = session else { return }
+        if Date().timeIntervalSince(lastDragEnd) < 0.35 { return }
         let (x, y) = normalized(recognizer.location(in: self))
         let right = session.rightClickMode
         if session.controlEnabled {
@@ -285,26 +586,35 @@ final class PlayerSurfaceView: UIView {
         session.click(x: x, y: y, right: right)
     }
 
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        if zoomScale > 1.05 || zoomPan != .zero {
+            resetZoom()
+        }
+    }
+
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard let session = session else { return }
         let point = recognizer.location(in: self)
         let (x, y) = normalized(point)
         switch recognizer.state {
         case .began:
+            session.noteUserInteraction()
             if session.controlEnabled && session.pcState.controlAllowed {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 session.dragDown(x: x, y: y)
             } else if !session.controlEnabled {
                 session.showNotice("제어 모드를 켜면 눌러서 조종할 수 있어요.")
             } else {
-                session.showNotice("PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜 주세요.")
+                session.showNotice(session.controlHint())
             }
         case .changed:
             if session.controlEnabled {
                 session.pointerMove(x: x, y: y)
             }
         case .ended, .cancelled, .failed:
-            if session.controlEnabled {
+            lastDragEnd = Date()
+            if session.controlEnabled && session.pcState.controlAllowed {
                 session.dragUp(x: x, y: y)
             }
         default:
@@ -313,23 +623,70 @@ final class PlayerSurfaceView: UIView {
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
-        guard session != nil else { return }
+        guard let session = session else { return }
         let point = recognizer.location(in: self)
+        let dragActive = longPressRecognizer.state == .began || longPressRecognizer.state == .changed
         switch recognizer.state {
         case .began:
             recognizer.setTranslation(.zero, in: self)
             scrollAccumulator = .zero
         case .changed:
-            if recognizer.numberOfTouches >= 2 {
-                scrollWheel(delta: recognizer.translation(in: self), threshold: 24, scale: 5.0)
+            if dragActive {
+                // 길게 누른 뒤의 끌기 — 긴 누르기 핸들러가 좌표를 보낸다.
+                return
+            }
+            if pinchRecognizer.state == .began || pinchRecognizer.state == .changed {
+                // 핀치가 확대를 맡는다.
+                return
+            }
+            if zoomScale > 1.0001 && recognizer.numberOfTouches >= 2 {
+                // 확대 중 두 손가락 끌기 → 확대 화면 팬 이동.
+                let translation = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
+                let next = CGPoint(x: zoomPan.x + translation.x, y: zoomPan.y + translation.y)
+                applyZoom(zoomScale, pan: next, publish: true)
             } else {
-                let (x, y) = normalized(point)
-                queueMove(CGPoint(x: x, y: y))
+                // 한 손가락 스와이프(또는 확대 전 두 손가락 끌기) → PC 휠 스크롤.
+                let translation = recognizer.translation(in: self)
+                recognizer.setTranslation(.zero, in: self)
+                scrollWheel(delta: translation, threshold: 18, scale: 4.0)
             }
         case .ended, .cancelled, .failed:
-            // 한 손가락으로 끌던 마지막 좌표가 쓰로틀에 밀려 있으면 보낸다.
             flushPendingMove()
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard !touchpadMode, let session = session else { return }
+        session.noteUserInteraction()
+        let location = recognizer.location(in: self)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        switch recognizer.state {
+        case .began:
+            pinchStartZoom = max(1, zoomScale)
+            pinchStartPan = zoomPan
+        case .changed:
+            let startZoom = max(1, pinchStartZoom)
+            let newScale = min(maxZoom, max(1.0, pinchStartZoom * recognizer.scale))
+            // 손가락 사이의 한 점이 그 자리에 그대로 있게 팬을 맞춘다.
+            let qx = center.x + (location.x - center.x - pinchStartPan.x) / startZoom
+            let qy = center.y + (location.y - center.y - pinchStartPan.y) / startZoom
+            var px = location.x - center.x - (qx - center.x) * newScale
+            var py = location.y - center.y - (qy - center.y) * newScale
+            if newScale <= 1.0001 {
+                px = 0
+                py = 0
+            }
+            applyZoom(newScale, pan: CGPoint(x: px, y: py), publish: true)
+        case .ended, .cancelled, .failed:
+            if zoomScale < 1.05 {
+                resetZoom()
+            } else {
+                // 마지막 팬을 다시 클램프해 둔다.
+                applyZoom(zoomScale, pan: zoomPan, publish: true)
+            }
         default:
             break
         }
@@ -339,12 +696,17 @@ final class PlayerSurfaceView: UIView {
 
     @objc private func handlePadPan(_ recognizer: UIPanGestureRecognizer) {
         guard let session = session else { return }
+        let location = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
             recognizer.setTranslation(.zero, in: self)
+            session.noteUserInteraction()
+            updatePadEffect(at: location, delta: .zero)
         case .changed:
+            session.noteUserInteraction()
             let translation = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
+            updatePadEffect(at: location, delta: translation)
             let rect = contentRect()
             guard rect.width > 0, rect.height > 0 else { break }
             let x = min(1, max(0, session.cursorPoint.x + translation.x * padGain / rect.width))
@@ -354,7 +716,42 @@ final class PlayerSurfaceView: UIView {
             queueMove(session.cursorPoint)
         case .ended, .cancelled, .failed:
             // 손을 뗀 마지막 좌표는 반드시 보낸다.
+            fadePadEffect()
             flushPendingMove()
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePadLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard let session = session else { return }
+        let location = recognizer.location(in: self)
+        switch recognizer.state {
+        case .began:
+            session.noteUserInteraction()
+            if session.controlEnabled && session.pcState.controlAllowed {
+                padDragging = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                let point = session.cursorPoint
+                session.dragDown(x: Double(point.x), y: Double(point.y))
+                updatePadEffect(at: location, delta: .zero)
+            } else if !session.controlEnabled {
+                session.showNotice("제어 모드를 켜면 눌러서 조종할 수 있어요.")
+            } else {
+                session.showNotice(session.controlHint())
+            }
+        case .changed:
+            break
+        case .ended, .cancelled, .failed:
+            lastDragEnd = Date()
+            if padDragging {
+                padDragging = false
+                let point = session.cursorPoint
+                session.dragUp(x: Double(point.x), y: Double(point.y))
+            }
+            if padPanRecognizer.state == .possible || padPanRecognizer.state == .ended || padPanRecognizer.state == .cancelled {
+                fadePadEffect()
+            }
         default:
             break
         }
@@ -362,6 +759,7 @@ final class PlayerSurfaceView: UIView {
 
     @objc private func handlePadTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, let session = session else { return }
+        if Date().timeIntervalSince(lastDragEnd) < 0.4 { return }
         if session.controlEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -379,7 +777,8 @@ final class PlayerSurfaceView: UIView {
     }
 
     @objc private func handlePadTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
-        guard session != nil else { return }
+        guard let session = session else { return }
+        session.noteUserInteraction()
         switch recognizer.state {
         case .began:
             recognizer.setTranslation(.zero, in: self)
@@ -392,9 +791,10 @@ final class PlayerSurfaceView: UIView {
         }
     }
 
-    /// 두 손가락 끌기 → 휠 스크롤(위로 밀면 위로). `delta` 는 방금 움직인 만큼.
+    /// 두 손가락(또는 직접 터치 한 손가락) 끌기 → 휠 스크롤(위로 밀면 아래로 스크롤).
     private func scrollWheel(delta: CGPoint, threshold: CGFloat, scale: Double) {
         guard let session = session else { return }
+        session.noteUserInteraction()
         scrollAccumulator.x += delta.x
         scrollAccumulator.y += delta.y
         if abs(scrollAccumulator.y) >= threshold || abs(scrollAccumulator.x) >= threshold {

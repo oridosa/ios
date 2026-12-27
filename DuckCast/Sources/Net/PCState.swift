@@ -5,6 +5,8 @@ struct PCState: Equatable {
     var mode: String = "screen"
     var title: String = ""
     var controlAllowed: Bool = false
+    var controlLocked: Bool = false
+    var controlApp: Bool = false
     var controlWindows: Bool = false
     var controlStopKey: String = ""
     var resting: Bool = false
@@ -15,8 +17,39 @@ struct PCState: Equatable {
     var fps: Int = 0
     var width: Int = 0
     var height: Int = 0
+    var kind: String = ""
+    var duration: Double = 0
+    /// PC 파일 주고받기 https 포트(v0.7.0+). 꺼져 있으면 0.
+    var filesPort: Int = 0
+    /// v0.10.0 — 영상 링크 조각의 HLS 목록 주소(AVPlayer 로 바로 재생). 없으면 빈 문자열.
+    var vodHLS: String = ""
+    var vodGeneration: Int = -1
+    var vodToken: String = ""
 
     var isPlayingLink: Bool { mode == "media" }
+
+    private static func intValue(_ any: Any?) -> Int? {
+        if let number = any as? NSNumber { return number.intValue }
+        if let value = any as? Int { return value }
+        if let text = any as? String { return Int(text) }
+        return nil
+    }
+
+    private static func doubleValue(_ any: Any?) -> Double? {
+        if let number = any as? NSNumber { return number.doubleValue }
+        if let value = any as? Double { return value }
+        if let text = any as? String { return Double(text) }
+        return nil
+    }
+
+    /// `/state.control` 이나 `/control-mode` 답의 `control` 을 이 상태에 덮어쓴다.
+    static func applyControl(_ dict: [String: Any], to state: inout PCState) {
+        if let value = dict["allowed"] as? Bool { state.controlAllowed = value }
+        if let value = dict["locked"] as? Bool { state.controlLocked = value }
+        if let value = dict["windows"] as? Bool { state.controlWindows = value }
+        if let value = dict["app"] as? Bool { state.controlApp = value }
+        if let value = dict["stop_key"] as? String { state.controlStopKey = value }
+    }
 
     static func parse(_ data: Data) -> PCState? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -32,13 +65,22 @@ struct PCState: Equatable {
         if let rotate = root["rotate"] as? Int {
             state.rotate = rotate
         }
+        if let kind = root["kind"] as? String {
+            state.kind = kind
+        }
+        if let duration = doubleValue(root["duration"]) {
+            state.duration = duration
+        }
+        if let files = intValue(root["files"]) {
+            state.filesPort = max(0, files)
+        }
         if let screen = root["screen"] as? [String: Any] {
             state.resting = screen["resting"] as? Bool ?? false
             state.streaming = screen["streaming"] as? Bool ?? true
-            state.rotate = screen["rotate"] as? Int ?? state.rotate
+            state.rotate = intValue(screen["rotate"]) ?? state.rotate
             state.captureSize = screen["capture"] as? String ?? ""
             state.streamSize = screen["stream"] as? String ?? ""
-            state.fps = screen["fps"] as? Int ?? 0
+            state.fps = intValue(screen["fps"]) ?? 0
             let parts = state.streamSize.lowercased().split(separator: "x")
             if parts.count == 2 {
                 state.width = Int(parts[0]) ?? 0
@@ -46,9 +88,12 @@ struct PCState: Equatable {
             }
         }
         if let control = root["control"] as? [String: Any] {
-            state.controlAllowed = control["allowed"] as? Bool ?? false
-            state.controlWindows = control["windows"] as? Bool ?? false
-            state.controlStopKey = control["stop_key"] as? String ?? ""
+            applyControl(control, to: &state)
+        }
+        if let vod = root["vod"] as? [String: Any] {
+            state.vodHLS = vod["hls"] as? String ?? ""
+            state.vodGeneration = intValue(vod["generation"]) ?? -1
+            state.vodToken = vod["token"] as? String ?? ""
         }
         return state
     }

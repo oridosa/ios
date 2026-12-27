@@ -11,6 +11,8 @@ struct PlayerScreen: View {
     @State private var sidebarOpen = true
     @State private var showTools = false
     @State private var keyboardFocused = false
+    /// 자동으로 띄운 키보드인지(사용자가 직접 연 키보드는 `typing:false` 에 닫지 않는다).
+    @State private var keyboardAuto = false
 
     private var usesPadSidebar: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
@@ -31,11 +33,33 @@ struct PlayerScreen: View {
         .overlay(alignment: .top) { noticeOverlay }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            session.refreshExternalDisplay()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active && session.status.isConnected {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
+        }
+        .onReceive(session.$autoKeyboardShowTick) { _ in
+            // PC 커서가 글 쓰는 곳(IDC_IBEAM)이라 {"typing": true} 가 왔다 — 키보드를 자동으로 띄운다.
+            guard session.controlEnabled else { return }
+            if usesPadSidebar && !sidebarOpen {
+                withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
+            }
+            keyboardAuto = true
+            DispatchQueue.main.async {
+                keyboardFocused = true
+            }
+        }
+        .onReceive(session.$autoKeyboardHideTick) { _ in
+            // 글 쓰는 곳을 벗어났다 — 자동으로 띄운 키보드일 때만 닫는다.
+            if keyboardAuto && keyboardFocused {
+                keyboardAuto = false
+                keyboardFocused = false
+            }
+        }
+        .onChange(of: keyboardFocused) { focused in
+            if !focused { keyboardAuto = false }
         }
     }
 
@@ -56,7 +80,7 @@ struct PlayerScreen: View {
 
     private func padLayout(width: CGFloat) -> some View {
         HStack(spacing: 0) {
-            VideoArea()
+            VideoArea(showsTrackpadButtons: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topLeading) { padTopButtons }
 
@@ -64,6 +88,7 @@ struct PlayerScreen: View {
                 Divider()
                 ControlPanelView(showKeyboardField: true,
                                  keyboardFocused: $keyboardFocused,
+                                 onManualKeyboard: { keyboardAuto = false },
                                  onCollapse: {
                                      withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = false }
                                  })
@@ -93,9 +118,9 @@ struct PlayerScreen: View {
                 session.disconnect()
             }
             FloatingIconButton(systemName: "hand.tap",
-                               label: session.controlEnabled ? "제어 ON" : "제어 OFF",
+                               label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
                                active: session.controlEnabled) {
-                session.controlEnabled.toggle()
+                session.requestControl(on: !session.controlEnabled)
             }
             FloatingIconButton(systemName: "cursorarrow",
                                label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
@@ -110,7 +135,7 @@ struct PlayerScreen: View {
 
     private var phoneLayout: some View {
         ZStack {
-            VideoArea()
+            VideoArea(showsTrackpadButtons: false)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -121,7 +146,8 @@ struct PlayerScreen: View {
         }
         .sheet(isPresented: $showTools) {
             NavigationStack {
-                ControlPanelView(showKeyboardField: false, keyboardFocused: $keyboardFocused)
+                ControlPanelView(showKeyboardField: false, keyboardFocused: $keyboardFocused,
+                                 onManualKeyboard: { keyboardAuto = false })
                     .background(Color(.secondarySystemBackground))
                     .navigationTitle("덕캐스트 도구")
                     .navigationBarTitleDisplayMode(.inline)
@@ -158,6 +184,9 @@ struct PlayerScreen: View {
 
     private var phoneBottomBar: some View {
         VStack(spacing: 8) {
+            if session.touchpadMode {
+                TrackpadClickButtons()
+            }
             if session.controlEnabled {
                 SystemKeyboardField(session: session,
                                     focused: $keyboardFocused,
@@ -170,9 +199,9 @@ struct PlayerScreen: View {
             }
             HStack(spacing: 8) {
                 FloatingIconButton(systemName: "hand.tap",
-                                   label: session.controlEnabled ? "제어 ON" : "제어 OFF",
+                                   label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
                                    active: session.controlEnabled) {
-                    session.controlEnabled.toggle()
+                    session.requestControl(on: !session.controlEnabled)
                 }
                 FloatingIconButton(systemName: "cursorarrow",
                                    label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
@@ -184,11 +213,6 @@ struct PlayerScreen: View {
                                        label: session.rightClickMode ? "우클릭 ON" : "우클릭",
                                        active: session.rightClickMode) {
                         session.rightClickMode.toggle()
-                    }
-                }
-                if session.controlEnabled {
-                    FloatingIconButton(systemName: "keyboard", label: "키보드") {
-                        keyboardFocused.toggle()
                     }
                 }
                 Spacer(minLength: 0)
@@ -211,15 +235,55 @@ struct PlayerScreen: View {
 /// 네이티브 영상 표면 + 연결 상태 표시.
 struct VideoArea: View {
     @EnvironmentObject var session: DuckCastSession
+    var showsTrackpadButtons: Bool = false
 
     var body: some View {
         ZStack {
             Color.black
             VideoSurfaceView(session: session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if session.externalDisplayConnected {
+                ExternalDisplayHint()
+            }
             statusOverlay
             if session.pcState.resting && session.status.isConnected {
                 RestingBanner()
+            }
+            if session.zoomScale > 1.01 {
+                zoomBadge
+            }
+            if showsTrackpadButtons && session.touchpadMode {
+                VStack {
+                    Spacer()
+                    TrackpadClickButtons()
+                        .padding(.bottom, 14)
+                }
+            }
+            if session.mediaActive {
+                MediaPlayerOverlay(controller: session.mediaPlayer)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private var zoomBadge: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Button {
+                    session.resetZoom()
+                } label: {
+                    Text(String(format: "%.1f× · 1배로", session.zoomScale))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.black.opacity(0.6)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .padding(12)
             }
         }
     }
@@ -236,5 +300,24 @@ struct VideoArea: View {
         case .idle, .connected:
             EmptyView()
         }
+    }
+}
+
+/// 외부 TV 로 영상을 보내는 동안 아이패드 화면에 띄우는 안내(터치는 뒤 표면으로 전달).
+private struct ExternalDisplayHint: View {
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "tv")
+                .font(.system(size: 30, weight: .semibold))
+            Text("TV로 보내는 중")
+                .font(.subheadline.weight(.semibold))
+            Text("이 화면을 마우스 패드처럼 써 주세요")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.8))
+        }
+        .foregroundStyle(.white)
+        .padding(18)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.55)))
+        .allowsHitTesting(false)
     }
 }

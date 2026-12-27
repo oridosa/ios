@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import QuartzCore
 import UIKit
 
 /// DuckCast H.264(fMP4) WebSocket 스트림을 iOS 네이티브 디코더로 재생한다.
@@ -10,9 +11,11 @@ import UIKit
 ///   각 프레임의 PTS에 맞춰 부드럽게 표시한다(DisplayImmediately로 건너뛰지 않는다).
 /// - 소리: `AVSampleBufferAudioRenderer` — 같은 시계에 물려 영상과 함께 재생한다.
 ///   서버가 "PC 소리도 함께 보내기"를 켜 두면 같은 fMP4 안에 AAC 트랙이 함께 온다.
-/// - 지터 버퍼: PC가 0.1초마다 여러 프레임을 묶어 보내므로 150ms 정도 버퍼가 모인 뒤 시계를 출발시키고,
-///   버퍼가 마르면 시계를 멈췄다가 다시 모아서 재개한다(목표 버퍼는 최대 400ms까지 점진 상향).
-///   목표보다 0.5초 넘게 밀리면 시계를 최신 쪽으로 앞당겨 지연을 유지한다.
+/// - 지터 버퍼(v0.3.0):
+///   · 조작 중(터치·패드·클릭·스크롤·키보드) 및 직후 1.0초는 목표 40ms 로 확 당겨 즉각 반응하게 한다.
+///   · 조작이 멈추면 천천히 80ms 감상 모드로 돌아간다.
+///   · 버퍼가 마르면 목표를 50ms 씩 올리고(최대 400ms), 60초 동안 안 마르면 50ms 씩 다시 내린다.
+///   · 목표+0.15초를 넘으면 시계를 1.03배로 살짝 빨리 돌려 따라잡고, 목표+0.5초를 넘을 때만 건너뛴다.
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -37,12 +40,37 @@ final class StreamPlayer {
     private var firstPTSUS: Int64?
     private var maxEndUS: Int64 = 0
 
-    private let minTargetBufferUS: Int64 = 150_000
+    /// 감상 모드(조작이 멈춘 뒤)의 기본 버퍼 목표 — PC v0.10.0 이 20ms 묶음으로 보내 지연이 줄어 80ms 로 맞춘다.
+    private let minTargetBufferUS: Int64 = 80_000
     private let maxTargetBufferUS: Int64 = 400_000
     private let targetStepUS: Int64 = 50_000
+    /// 조작 중·직후 1초 동안의 초저지연 목표.
+    private let interactiveTargetUS: Int64 = 40_000
     private let lowWaterUS: Int64 = 40_000
+    /// 목표보다 이만큼 밀리면 시계를 1.03배로 살짝 빨리 돌려 따라잡는다.
+    private let rateUpLeadUS: Int64 = 150_000
+    private let rateUp: Float = 1.03
+    /// 목표보다 이만큼 밀렸을 때만 건너뛴다.
     private let maxLeadUS: Int64 = 500_000
-    private var targetBufferUS: Int64 = 150_000
+    /// 1분 동안 안 마르면 목표를 50ms 씩 다시 내린다.
+    private let recoverSeconds: TimeInterval = 60.0
+    private let interactionHoldSeconds: TimeInterval = 1.0
+    private let interactiveLowWaterUS: Int64 = 15_000
+
+    /// 감상 모드 목표(버퍼가 말라 올라갔다가 1분씩 조용하면 내려온다).
+    private var steadyTargetUS: Int64 = 80_000
+    /// 화면에 쓰는 목표 — 조작이 끝나면 steadyTargetUS 까지 천천히 올라간다.
+    private var currentTargetUS: Int64 = 80_000
+    private var interactiveUntil: TimeInterval = 0
+    private var wasInteractive = false
+    private var currentRate: Float = 1.0
+    private var lastUnderrunAt: TimeInterval = CACurrentMediaTime()
+    /// 지금 시계와 버퍼 끝 사이(초). PC 자동 화질에 ahead 로 보낸다.
+    private var aheadUS: Int64 = 0
+
+    var aheadSeconds: Double {
+        max(0, Double(aheadUS) / 1_000_000.0)
+    }
 
     private var checkTimer: DispatchSourceTimer?
 
@@ -90,6 +118,36 @@ final class StreamPlayer {
     func reset() {
         renderQueue.async { [weak self] in
             self?.resetLocked()
+        }
+    }
+
+    /// 사용자가 화면을 만지거나 조종 명령을 보냈을 때 부른다.
+    /// 지금부터 1.0초 동안은 버퍼 목표를 초저지연(40ms)으로 당겨 즉각 반응하게 한다.
+    func noteInteraction() {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = CACurrentMediaTime()
+            self.interactiveUntil = max(self.interactiveUntil, now + self.interactionHoldSeconds)
+            if !self.wasInteractive {
+                self.wasInteractive = true
+                self.pullToInteractiveTarget()
+            }
+        }
+    }
+
+    /// 조작이 시작될 때 — 목표를 40ms 로 확 당기고, 이미 쌓여 있던 지연도 바로 줄인다.
+    private func pullToInteractiveTarget() {
+        currentTargetUS = interactiveTargetUS
+        guard playbackState == .playing else { return }
+        let clock = clockUS()
+        let ahead = maxEndUS - clock
+        // 감상 모드 버퍼가 쌓여 있으면 한 번에 당겨 저지연으로 들어간다(목표+60ms 넘게 남았을 때만).
+        if ahead > interactiveTargetUS + 60_000 {
+            let newTime = maxEndUS - interactiveTargetUS
+            if newTime > clock {
+                synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                currentRate = 1.0
+            }
         }
     }
 
@@ -156,7 +214,12 @@ final class StreamPlayer {
         originUS = nil
         firstPTSUS = nil
         maxEndUS = 0
-        targetBufferUS = minTargetBufferUS
+        aheadUS = 0
+        steadyTargetUS = minTargetBufferUS
+        currentTargetUS = minTargetBufferUS
+        currentRate = 0.0
+        wasInteractive = CACurrentMediaTime() < interactiveUntil
+        lastUnderrunAt = CACurrentMediaTime()
         videoQueue.removeAll()
         audioQueue.removeAll()
         displayLayer.flush()
@@ -246,35 +309,80 @@ final class StreamPlayer {
 
     private func checkPlayback() {
         guard let firstPTS = firstPTSUS else { return }
+        let now = CACurrentMediaTime()
+        let interactive = now < interactiveUntil
+
+        // 목표 정하기 — 조작 중이면 40ms 로 확 당기고, 아니면 감상 목표까지 천천히 올린다.
+        let target: Int64
+        if interactive {
+            currentTargetUS = interactiveTargetUS
+            target = interactiveTargetUS
+        } else {
+            wasInteractive = false
+            if currentTargetUS < steadyTargetUS {
+                currentTargetUS = min(steadyTargetUS, currentTargetUS + 4_000)
+            } else if currentTargetUS > steadyTargetUS {
+                currentTargetUS = steadyTargetUS
+            }
+            target = currentTargetUS
+        }
+
+        // 60초 동안 버퍼가 안 마르면 목표를 50ms 씩 다시 내린다(최소 80ms).
+        if now - lastUnderrunAt >= recoverSeconds {
+            if steadyTargetUS > minTargetBufferUS {
+                steadyTargetUS = max(minTargetBufferUS, steadyTargetUS - targetStepUS)
+            }
+            lastUnderrunAt = now
+        }
+
+        let lowWater = max(interactiveLowWaterUS, min(lowWaterUS, target * 2 / 5))
+
         switch playbackState {
         case .idle:
-            // 첫 샘플이 온 뒤 목표(처음엔 150ms)만큼 버퍼가 모이면 첫 PTS 시각에서 시계를 출발시킨다.
-            if maxEndUS - firstPTS >= targetBufferUS {
+            // 첫 샘플이 온 뒤 목표만큼 버퍼가 모이면 첫 PTS 시각에서 시계를 출발시킨다.
+            aheadUS = max(0, maxEndUS - firstPTS)
+            if maxEndUS - firstPTS >= target {
                 playbackState = .playing
                 synchronizer.setRate(1.0, time: CMTime(value: firstPTS, timescale: 1_000_000))
+                currentRate = 1.0
             }
         case .playing:
-            let now = clockUS()
-            let ahead = maxEndUS - now
-            if ahead < lowWaterUS {
+            let clock = clockUS()
+            let ahead = maxEndUS - clock
+            aheadUS = max(0, ahead)
+            if ahead < lowWater {
                 // 버퍼가 말기 전에 시계를 세운다. 시계가 미디어 끝을 넘어서 있으면 끝보다 앞쪽에 다시 세운다.
-                let pauseAt = now <= maxEndUS ? now : max(0, maxEndUS - lowWaterUS)
+                let pauseAt = clock <= maxEndUS ? clock : max(0, maxEndUS - lowWater)
                 playbackState = .buffering
                 synchronizer.setRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
-                targetBufferUS = min(maxTargetBufferUS, targetBufferUS + targetStepUS)
-            } else if ahead > targetBufferUS + maxLeadUS {
-                // 목표+0.5초 이상 밀려 있으면 시계를 최신 쪽으로 앞당겨 지연을 유지한다.
-                let newTime = maxEndUS - targetBufferUS
-                if newTime > now {
+                currentRate = 0.0
+                steadyTargetUS = min(maxTargetBufferUS, steadyTargetUS + targetStepUS)
+                lastUnderrunAt = now
+            } else if ahead > target + maxLeadUS {
+                // 목표+0.5초 이상 밀렸을 때만 시계를 최신 쪽으로 앞당겨 건너뛴다.
+                let newTime = maxEndUS - target
+                if newTime > clock {
                     synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                    currentRate = 1.0
                 }
+            } else if ahead > target + rateUpLeadUS {
+                // 목표+0.15초를 넘으면 1.03배로 살짝 빨리 돌려 끊김 없이 따라잡는다.
+                if currentRate != rateUp {
+                    synchronizer.setRate(rateUp, time: synchronizer.currentTime())
+                    currentRate = rateUp
+                }
+            } else if currentRate != 1.0 {
+                synchronizer.setRate(1.0, time: synchronizer.currentTime())
+                currentRate = 1.0
             }
         case .buffering:
             // 시계를 세운 시각(clockUS)부터 목표만큼 다시 모이면 재개한다.
-            let now = clockUS()
-            if maxEndUS - now >= targetBufferUS {
+            let clock = clockUS()
+            aheadUS = max(0, maxEndUS - clock)
+            if maxEndUS - clock >= target {
                 playbackState = .playing
-                synchronizer.setRate(1.0, time: CMTime(value: now, timescale: 1_000_000))
+                synchronizer.setRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
+                currentRate = 1.0
             }
         }
     }

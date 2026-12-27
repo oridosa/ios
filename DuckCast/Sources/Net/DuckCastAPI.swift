@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum DuckCastAPIError: LocalizedError {
     case badURL
@@ -58,7 +59,22 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let userAgent = "DuckCast-iOS/0.2"
+    static let appVersion = "0.3.0"
+
+    /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
+    /// 예: `DuckCast-iOS/0.3.0 (iPad)`
+    static let userAgent: String = {
+        let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        return "DuckCast-iOS/\(appVersion) (\(idiom))"
+    }()
+
+    /// `/state` 에 함께 실어 보내는 재생 정보(v0.10.0 자동 화질·HLS).
+    struct StateQuery {
+        var ct: Double = 0
+        var ahead: Double = 0
+        var gen: Int = -1
+        var vp9: Bool = false
+    }
 
     /// 403·401 본문(JSON)의 `error`·`message` 를 읽는다.
     /// PC 덕캐스트는 `{"error":"full","reason":true,"message":"다른 기기가 이미 보고 있어요."}` 꼴로 답한다.
@@ -147,9 +163,17 @@ enum DuckCastAPI {
     }
 
     // MARK: - 상태
-    static func fetchState(connection: DuckConnection, token: String?) async throws -> PCState {
+    static func fetchState(connection: DuckConnection, token: String?,
+                           query: StateQuery = StateQuery()) async throws -> PCState {
+        // v0.10.0 — `ct`, `ahead`, `gen`, `vp9=0` 을 함께 물어 자동 화질·HLS 가 맞게 돈다.
+        let items = [
+            URLQueryItem(name: "ct", value: String(format: "%.1f", max(0, query.ct))),
+            URLQueryItem(name: "ahead", value: String(format: "%.1f", max(0, query.ahead))),
+            URLQueryItem(name: "gen", value: String(query.gen)),
+            URLQueryItem(name: "vp9", value: query.vp9 ? "1" : "0"),
+        ]
         // 로그인 토큰(쿠키)이 있으면 주소에 pin= 을 싣지 않는다.
-        guard let url = connection.httpURL(path: "/state", includePin: token == nil) else {
+        guard let url = connection.httpURL(path: "/state", query: items, includePin: token == nil) else {
             throw DuckCastAPIError.badURL
         }
         var request = URLRequest(url: url)

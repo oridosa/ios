@@ -1,5 +1,7 @@
 import SwiftUI
 import AVFoundation
+import Vision
+import ImageIO
 import UIKit
 
 /// 카메라로 PC 덕캐스트의 QR 코드를 찍는 전체 화면.
@@ -76,15 +78,22 @@ struct QRCameraView: UIViewControllerRepresentable {
     }
 }
 
-final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+/// v0.3.0 — `AVCaptureMetadataOutput` 대신 `Vision`(`VNDetectBarcodesRequest`) + `AVCaptureVideoDataOutput`.
+/// 기본 카메라처럼 모니터에 뜬 QR 도 0.1초 안팎에 바로 잡히게 프레임마다 Vision 으로 읽는다.
+final class QRCameraViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onCode: ((String) -> Bool)?
 
     private let captureSession = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "duckcast.qr.session")
+    private let videoQueue = DispatchQueue(label: "duckcast.qr.video", qos: .userInteractive)
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var videoOutput: AVCaptureVideoDataOutput?
     private var configured = false
+    private var isDetecting = false
     private var lastValue = ""
     private var lastReportDate = Date.distantPast
+    /// Vision 에 넘길 이미지 방향(메인에서 갱신, videoQueue 에서 읽는다).
+    private var visionOrientation: CGImagePropertyOrientation = .right
     private let statusLabel = UILabel()
 
     override func viewDidLoad() {
@@ -128,27 +137,43 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
         }
     }
 
-    /// 메인 스레드에서 미리보기 방향을 다시 잡는다. 회전·세션 설정이 끝난 뒤 이걸 불러야
-    /// 그때 생긴 `previewLayer.connection` 에 방향이 반영된다.
     private func scheduleOrientationUpdate() {
         DispatchQueue.main.async { [weak self] in
             self?.updateVideoOrientation()
         }
     }
 
+    private var interfaceOrientation: UIInterfaceOrientation {
+        view.window?.windowScene?.interfaceOrientation ?? .portrait
+    }
+
+    /// 미리보기 레이어 방향(화면 방향에 맞춘다 — 가로는 좌우를 바꿔야 바로 선다).
     private func updateVideoOrientation() {
-        guard let connection = previewLayer?.connection,
-              connection.isVideoOrientationSupported else { return }
-        let orientation = view.window?.windowScene?.interfaceOrientation
+        let orientation = interfaceOrientation
+        if let connection = previewLayer?.connection, connection.isVideoOrientationSupported {
+            switch orientation {
+            case .landscapeLeft:
+                connection.videoOrientation = .landscapeRight
+            case .landscapeRight:
+                connection.videoOrientation = .landscapeLeft
+            case .portraitUpsideDown:
+                connection.videoOrientation = .portraitUpsideDown
+            default:
+                connection.videoOrientation = .portrait
+            }
+        }
+        // 뒤 카메라의 원본 버퍼는 가로 기준이다 — 화면 방향에 맞춰 Vision 이미지 방향을 정한다.
         switch orientation {
-        case .landscapeLeft:
-            connection.videoOrientation = .landscapeLeft
-        case .landscapeRight:
-            connection.videoOrientation = .landscapeRight
+        case .portrait:
+            visionOrientation = .right
         case .portraitUpsideDown:
-            connection.videoOrientation = .portraitUpsideDown
-        default:
-            connection.videoOrientation = .portrait
+            visionOrientation = .left
+        case .landscapeLeft:
+            visionOrientation = .up
+        case .landscapeRight:
+            visionOrientation = .down
+        @unknown default:
+            visionOrientation = .right
         }
     }
 
@@ -200,6 +225,11 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.captureSession.beginConfiguration()
+            if self.captureSession.canSetSessionPreset(.hd1280x720) {
+                self.captureSession.sessionPreset = .hd1280x720
+            } else if self.captureSession.canSetSessionPreset(.high) {
+                self.captureSession.sessionPreset = .high
+            }
             if self.captureSession.inputs.isEmpty {
                 let backCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
                     ?? AVCaptureDevice.default(for: .video)
@@ -207,7 +237,6 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         try? device.lockForConfiguration()
                         device.focusMode = .continuousAutoFocus
-                        // 초점 거리 제한은 두지 않는다(기본 .none) — 모니터 거리의 QR도 선명하게 잡히도록.
                         device.unlockForConfiguration()
                     }
                     if let input = try? AVCaptureDeviceInput(device: device),
@@ -216,17 +245,16 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
                     }
                 }
             }
-            let output = AVCaptureMetadataOutput()
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
             if self.captureSession.canAddOutput(output) {
                 self.captureSession.addOutput(output)
-                output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-                if output.availableMetadataObjectTypes.contains(.qr) {
-                    output.metadataObjectTypes = [.qr]
-                }
+                output.setSampleBufferDelegate(self, queue: self.videoQueue)
             }
+            self.videoOutput = output
             self.captureSession.commitConfiguration()
             // 세션 구성이 끝나야 미리보기 연결(previewLayer.connection)이 생긴다.
-            // 그 전에 잡은 방향은 소용없으므로 구성 뒤·시작 뒤 메인에서 반드시 다시 맞춘다.
             self.scheduleOrientationUpdate()
             if !self.captureSession.isRunning {
                 self.captureSession.startRunning()
@@ -235,14 +263,42 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
         }
     }
 
-    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject],
-                        for connection: AVCaptureConnection) {
-        guard let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              object.type == .qr,
-              let value = object.stringValue,
-              !value.isEmpty else {
-            return
+    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate (videoQueue)
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        if isDetecting { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        isDetecting = true
+        let orientation = visionOrientation
+
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
+        var found: String?
+        do {
+            try handler.perform([request])
+            if let results = request.results {
+                for observation in results {
+                    if let value = observation.payloadStringValue, !value.isEmpty {
+                        found = value
+                        break
+                    }
+                }
+            }
+        } catch {
+            // 한 프레임을 못 읽는 것은 그냥 넘어간다.
         }
+        isDetecting = false
+
+        guard let value = found else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.report(value)
+        }
+    }
+
+    /// 메인 스레드 — 같은 QR 을 2초 안에 또 읽어도 한 번만 넘긴다.
+    private func report(_ value: String) {
         let now = Date()
         if value == lastValue && now.timeIntervalSince(lastReportDate) < 2.0 {
             return
