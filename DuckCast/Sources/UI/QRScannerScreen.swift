@@ -117,6 +117,25 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
         updateVideoOrientation()
     }
 
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        // 회전 중간에 잡으면 아직 옛 방향일 수 있어서, 즉시 한 번 + 회전이 끝난 뒤 한 번 더 맞춘다.
+        scheduleOrientationUpdate()
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self = self else { return }
+            self.previewLayer?.frame = self.view.bounds
+            self.updateVideoOrientation()
+        }
+    }
+
+    /// 메인 스레드에서 미리보기 방향을 다시 잡는다. 회전·세션 설정이 끝난 뒤 이걸 불러야
+    /// 그때 생긴 `previewLayer.connection` 에 방향이 반영된다.
+    private func scheduleOrientationUpdate() {
+        DispatchQueue.main.async { [weak self] in
+            self?.updateVideoOrientation()
+        }
+    }
+
     private func updateVideoOrientation() {
         guard let connection = previewLayer?.connection,
               connection.isVideoOrientationSupported else { return }
@@ -168,10 +187,12 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
 
     private func configureIfNeeded() {
         if configured {
-            sessionQueue.async { [captureSession] in
-                if !captureSession.isRunning {
-                    captureSession.startRunning()
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                if !self.captureSession.isRunning {
+                    self.captureSession.startRunning()
                 }
+                self.scheduleOrientationUpdate()
             }
             return
         }
@@ -186,9 +207,7 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         try? device.lockForConfiguration()
                         device.focusMode = .continuousAutoFocus
-                        if device.isAutoFocusRangeRestrictionSupported {
-                            device.autoFocusRangeRestriction = .near
-                        }
+                        // 초점 거리 제한은 두지 않는다(기본 .none) — 모니터 거리의 QR도 선명하게 잡히도록.
                         device.unlockForConfiguration()
                     }
                     if let input = try? AVCaptureDeviceInput(device: device),
@@ -206,9 +225,13 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
                 }
             }
             self.captureSession.commitConfiguration()
+            // 세션 구성이 끝나야 미리보기 연결(previewLayer.connection)이 생긴다.
+            // 그 전에 잡은 방향은 소용없으므로 구성 뒤·시작 뒤 메인에서 반드시 다시 맞춘다.
+            self.scheduleOrientationUpdate()
             if !self.captureSession.isRunning {
                 self.captureSession.startRunning()
             }
+            self.scheduleOrientationUpdate()
         }
     }
 

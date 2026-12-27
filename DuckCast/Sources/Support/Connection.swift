@@ -62,9 +62,11 @@ struct DuckConnection: Codable, Hashable, Identifiable {
         return comps.url
     }
 
-    /// DuckCast 화면 송출 WebSocket (`/ws?fmt=h264&pin=...`).
-    /// `page=ios` 는 v0.9.0 부터 쓰는 연결 이름표(옛 버전은 모르는 값을 그냥 무시한다).
-    func webSocketURL() -> URL? {
+    /// DuckCast 화면 송출 WebSocket (`/ws?fmt=h264&page=ios-xxxx&pin=...`).
+    /// `page` 는 v0.9.0 부터 쓰는 연결 이름표다. 같은 `page` 로 새로 붙으면 PC 가 옛 연결을 정리하고,
+    /// 다른 `page`(아이폰·아이패드)는 서로 끊지 않는다(옛 버전은 모르는 값을 그냥 무시한다).
+    /// 로그인 쿠키 토큰이 있으면 주소에 `pin=` 을 싣지 않는다.
+    func webSocketURL(page: String, token: String? = nil) -> URL? {
         var comps = URLComponents()
         comps.scheme = "ws"
         comps.host = host
@@ -72,13 +74,20 @@ struct DuckConnection: Codable, Hashable, Identifiable {
         comps.path = "/ws"
         var items = [
             URLQueryItem(name: "fmt", value: "h264"),
-            URLQueryItem(name: "page", value: "ios"),
+            URLQueryItem(name: "page", value: page),
         ]
-        if !pin.isEmpty {
+        if token == nil && !pin.isEmpty {
             items.append(URLQueryItem(name: "pin", value: pin))
         }
         comps.queryItems = items
         return comps.url
+    }
+
+    /// 앱 실행/연결마다 새로 만드는 WebSocket 이름표(`ios-<무작위 12자리>`).
+    /// PC 는 영문 소문자·숫자만 남겨 16자까지 받으므로 `ios` + 12자리로 맞춘다.
+    static func makePageId() -> String {
+        let random = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return "ios-\(random.prefix(12))"
     }
 
     static func sanitizePin(_ raw: String) -> String {

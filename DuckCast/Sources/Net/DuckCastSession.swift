@@ -50,6 +50,10 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     @Published var controlEnabled = false
     @Published var rightClickMode = false
+    /// 마우스 패드(트랙패드) 모드. 기본값은 지금처럼 화면을 직접 누르는 방식(false)이다.
+    @Published var touchpadMode = false
+    /// 마우스 패드 모드의 가상 커서 위치(0.0~1.0). 매 이동마다 SwiftUI 화면을 다시 그리지 않도록 Published 로 두지 않는다.
+    var cursorPoint = CGPoint(x: 0.5, y: 0.5)
     @Published var fitFill = false {
         didSet { player.setVideoGravity(fill: fitFill) }
     }
@@ -69,11 +73,15 @@ final class DuckCastSession: NSObject, ObservableObject {
     let player = StreamPlayer()
 
     private var token: String?
+    /// WebSocket `page` 이름표. 앱 실행/연결마다 새로 만들어 아이폰·아이패드가 서로 끊지 않게 한다.
+    private var pageId = DuckConnection.makePageId()
     private var wsTask: URLSessionWebSocketTask?
     private var wsSession: URLSession?
     private var pollTimer: Timer?
     private var reconnectAttempt = 0
     private var reconnectScheduled = false
+    /// 예약된 재연결을 새 연결·즉시 재접속으로 갈음할 때 오래된 예약이 깨어나지 않게 하는 번호.
+    private var reconnectGeneration = 0
     private var intentionalDisconnect = true
     private var frameCount = 0
     private var lastCountPublished = Date.distantPast
@@ -107,6 +115,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.lastErrorHint = nil
         self.controlEnabled = false
         self.rightClickMode = false
+        self.pageId = DuckConnection.makePageId()
+        self.cursorPoint = CGPoint(x: 0.5, y: 0.5)
         self.reconnectAttempt = 0
         self.reconnectScheduled = false
         self.intentionalDisconnect = false
@@ -130,6 +140,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         windowsLoaded = false
         controlEnabled = false
         rightClickMode = false
+        cursorPoint = CGPoint(x: 0.5, y: 0.5)
         self.requestScan = shouldScan
         UIApplication.shared.isIdleTimerDisabled = false
     }
@@ -144,6 +155,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         stopPolling()
         reconnectScheduled = false
         reconnectAttempt = 0
+        reconnectGeneration += 1
         noticeWork?.cancel()
         noticeWork = nil
         notice = nil
@@ -194,7 +206,11 @@ final class DuckCastSession: NSObject, ObservableObject {
             case .pinIncorrect, .badURL:
                 fail(message)
                 return
-            case .http(let code, _) where code == 401 || code == 403:
+            case .denied:
+                // full·kicked·wrong_pin 등 PC 가 알려 준 까닭을 그대로 보여 준다.
+                fail(message)
+                return
+            case .http(let code, _) where code == 401 || code == 403 || code == 429:
                 fail(message)
                 return
             default:
@@ -216,12 +232,15 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
         reconnectScheduled = true
         reconnectAttempt += 1
+        reconnectGeneration += 1
+        let generation = reconnectGeneration
         let attempt = reconnectAttempt
         status = .reconnecting(attempt)
         lastErrorHint = message
         let delay = min(5.0, 0.7 * Double(attempt))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, !self.intentionalDisconnect, self.connection == connection else { return }
+            guard let self = self, !self.intentionalDisconnect, self.connection == connection,
+                  self.reconnectGeneration == generation else { return }
             self.reconnectScheduled = false
             Task { await self.startConnection(connection) }
         }
@@ -229,6 +248,7 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func fail(_ message: String) {
         reconnectScheduled = false
+        reconnectGeneration += 1
         status = .failed(message)
         stopPolling()
         wsTask?.cancel(with: .goingAway, reason: nil)
@@ -241,7 +261,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func openSocket(connection: DuckConnection, token: String?) {
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsSession?.invalidateAndCancel()
-        guard let url = connection.webSocketURL() else {
+        guard let url = connection.webSocketURL(page: pageId, token: token) else {
             fail("주소를 만들지 못했어요.")
             return
         }
@@ -277,6 +297,15 @@ final class DuckCastSession: NSObject, ObservableObject {
             case .success(let message):
                 switch message {
                 case .data(let data):
+                    if data.first == 0x03 {
+                        // PC 가 '다시 붙기'(화질 변경·큐 넘침)를 보냈다. 그 연결로는 더 아무것도 보내지 않으므로
+                        // 기다리지 말고 바로 새 WebSocket을 연다(실패 횟수에 넣지 않는다).
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self, self.wsTask === task, !self.intentionalDisconnect else { return }
+                            self.reopenSocketAfterRestart()
+                        }
+                        return
+                    }
                     self.player.ingest(data)
                     self.noteFrame()
                 case .string(let text):
@@ -286,9 +315,22 @@ final class DuckCastSession: NSObject, ObservableObject {
                 }
                 self.receiveNext()
             case .failure:
-                DispatchQueue.main.async { self.handleSocketClosed() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.wsTask === task else { return }
+                    self.handleSocketClosed()
+                }
             }
         }
+    }
+
+    /// 서버가 보낸 0x03(restart) 처리 — 새 키프레임부터 받도록 새 소켓으로 바로 다시 붙는다.
+    private func reopenSocketAfterRestart() {
+        guard !intentionalDisconnect, let connection = connection else { return }
+        // 그사이 끊김으로 재연결이 예약돼 있으면 새 소켓으로 갈음한다(오래된 예약은 깨우지 않는다).
+        reconnectGeneration += 1
+        reconnectScheduled = false
+        player.ingest(Data([0x03]))
+        openSocket(connection: connection, token: token)
     }
 
     private func handleServerText(_ text: String) {
@@ -380,7 +422,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func pointerMove(x: Double, y: Double) {
-        guard controlEnabled, status.isConnected else { return }
+        // PC 가 조종을 허락하지 않았으면 이동도 보내지 않는다(거절 안내가 줄줄이 뜨지 않게).
+        guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
         send(["t": "m", "x": x, "y": y])
     }
 
@@ -400,7 +443,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func wheel(dx: Double, dy: Double) {
-        guard controlEnabled, status.isConnected else { return }
+        guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
         if abs(dy) >= abs(dx) {
             send(["t": "w", "dy": dy])
         } else {

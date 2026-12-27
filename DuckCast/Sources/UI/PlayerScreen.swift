@@ -97,6 +97,11 @@ struct PlayerScreen: View {
                                active: session.controlEnabled) {
                 session.controlEnabled.toggle()
             }
+            FloatingIconButton(systemName: "cursorarrow",
+                               label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
+                               active: session.touchpadMode) {
+                session.touchpadMode.toggle()
+            }
         }
         .padding(12)
     }
@@ -169,10 +174,17 @@ struct PlayerScreen: View {
                                    active: session.controlEnabled) {
                     session.controlEnabled.toggle()
                 }
-                FloatingIconButton(systemName: "cursorarrow.click",
-                                   label: session.rightClickMode ? "우클릭 ON" : "우클릭",
-                                   active: session.rightClickMode) {
-                    session.rightClickMode.toggle()
+                FloatingIconButton(systemName: "cursorarrow",
+                                   label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
+                                   active: session.touchpadMode) {
+                    session.touchpadMode.toggle()
+                }
+                if !session.touchpadMode {
+                    FloatingIconButton(systemName: "cursorarrow.click",
+                                       label: session.rightClickMode ? "우클릭 ON" : "우클릭",
+                                       active: session.rightClickMode) {
+                        session.rightClickMode.toggle()
+                    }
                 }
                 if session.controlEnabled {
                     FloatingIconButton(systemName: "keyboard", label: "키보드") {

@@ -193,9 +193,19 @@ struct ControlCard: View {
                     .font(.caption)
                     .foregroundStyle(session.controlEnabled ? Color.orange : Color.secondary)
             }
-            Toggle(isOn: $session.rightClickMode) {
-                Text("우클릭 모드 (탭 = 우클릭)")
-                    .font(.subheadline)
+            Toggle(isOn: $session.touchpadMode) {
+                Text("마우스 패드 모드 (트랙패드)")
+                    .font(.subheadline.weight(.medium))
+            }
+            if session.touchpadMode {
+                Text("한 손가락 끌기: 커서 이동 · 한 손가락 탭: 좌클릭 · 두 손가락 탭: 우클릭 · 두 손가락 위아래 끌기: 휠 스크롤")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Toggle(isOn: $session.rightClickMode) {
+                    Text("우클릭 모드 (탭 = 우클릭)")
+                        .font(.subheadline)
+                }
             }
             Button {
                 keyboardFocused.toggle()
@@ -233,7 +243,9 @@ struct ControlCard: View {
                 }
             }
 
-            Text("한 손가락 끌기: 마우스 이동 · 탭: 클릭 · 길게 누른 채 끌기: 드래그 · 두 손가락 끌기: 스크롤")
+            Text(session.touchpadMode
+                 ? "마우스 패드: 영상 위 가상 커서를 손가락으로 밀어 조종해요. (기본은 화면 직접 터치)"
+                 : "한 손가락 끌기: 마우스 이동 · 탭: 클릭 · 길게 누른 채 끌기: 드래그 · 두 손가락 끌기: 스크롤")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

@@ -3,6 +3,8 @@ import Foundation
 enum DuckCastAPIError: LocalizedError {
     case badURL
     case pinIncorrect
+    /// 403 응답 본문의 `error` 필드(full·kicked·wrong_pin 등)로 구분한 거절.
+    case denied(String, String)
     case http(Int, String)
     case network(String)
 
@@ -12,6 +14,21 @@ enum DuckCastAPIError: LocalizedError {
             return "주소를 만들지 못했어요."
         case .pinIncorrect:
             return "PIN이 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요."
+        case .denied(let reason, let message):
+            switch reason {
+            case "full":
+                let base = message.isEmpty ? "다른 기기가 이미 보고 있어요." : message
+                return "\(base) PC 덕캐스트 앱에서 보는 기기를 정리하거나 잠시 뒤 다시 시도해 주세요."
+            case "kicked":
+                return "PC에서 이 기기를 내보냈어요. PC에서 PIN을 새로 만든 뒤 QR 코드를 다시 찍어 주세요."
+            case "wrong_pin", "pin":
+                return "PIN이 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요."
+            default:
+                if !message.isEmpty {
+                    return message
+                }
+                return "PC가 이 기기를 허락하지 않아요. (403)"
+            }
         case .http(let code, let message):
             if code == 401 || code == 403 {
                 return "PIN이 필요하거나 맞지 않아요. QR 코드를 다시 찍어 주세요. (\(code))"
@@ -41,7 +58,15 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let userAgent = "DuckCast-iOS/0.1"
+    static let userAgent = "DuckCast-iOS/0.2"
+
+    /// 403·401 본문(JSON)의 `error`·`message` 를 읽는다.
+    /// PC 덕캐스트는 `{"error":"full","reason":true,"message":"다른 기기가 이미 보고 있어요."}` 꼴로 답한다.
+    static func parseDenied(_ data: Data) -> (reason: String, message: String)? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let reason = object["error"] as? String, !reason.isEmpty else { return nil }
+        return (reason, object["message"] as? String ?? "")
+    }
 
     // MARK: - PIN 로그인
     /// GET `/pin?pin=######` → 302의 `Set-Cookie: duckcast_pin=<token>` 을 뽑는다.
@@ -78,6 +103,13 @@ enum DuckCastAPI {
                 throw DuckCastAPIError.http(429, "시도가 너무 많아요. 잠시 뒤에 다시 해 주세요.")
             }
             if http.statusCode == 403 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
+                let pageText = String(data: data, encoding: .utf8) ?? ""
+                if pageText.contains("내보냈") {
+                    throw DuckCastAPIError.denied("kicked", "PC에서 내보낸 기기예요.")
+                }
                 throw DuckCastAPIError.pinIncorrect
             }
             if http.statusCode == 302 {
@@ -116,7 +148,8 @@ enum DuckCastAPI {
 
     // MARK: - 상태
     static func fetchState(connection: DuckConnection, token: String?) async throws -> PCState {
-        guard let url = connection.httpURL(path: "/state") else {
+        // 로그인 토큰(쿠키)이 있으면 주소에 pin= 을 싣지 않는다.
+        guard let url = connection.httpURL(path: "/state", includePin: token == nil) else {
             throw DuckCastAPIError.badURL
         }
         var request = URLRequest(url: url)
@@ -139,6 +172,9 @@ enum DuckCastAPI {
                 throw DuckCastAPIError.network("응답이 없어요.")
             }
             if http.statusCode == 401 || http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
                 throw DuckCastAPIError.pinIncorrect
             }
             if http.statusCode == 503 {
@@ -161,7 +197,7 @@ enum DuckCastAPI {
     // MARK: - POST 명령
     static func post(connection: DuckConnection, path: String, form: [String: String],
                      token: String?) async throws -> [String: Any] {
-        guard let url = connection.httpURL(path: path) else {
+        guard let url = connection.httpURL(path: path, includePin: token == nil) else {
             throw DuckCastAPIError.badURL
         }
         var request = URLRequest(url: url)
@@ -185,6 +221,9 @@ enum DuckCastAPI {
                 throw DuckCastAPIError.network("응답이 없어요.")
             }
             if http.statusCode == 401 || http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
                 throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
             }
             if http.statusCode == 404 {

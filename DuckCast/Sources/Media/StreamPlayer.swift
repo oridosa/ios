@@ -6,9 +6,13 @@ import UIKit
 
 /// DuckCast H.264(fMP4) WebSocket 스트림을 iOS 네이티브 디코더로 재생한다.
 ///
-/// - 영상: `AVSampleBufferDisplayLayer` (H.264 하드웨어 디코딩, DisplayImmediately 로 저지연)
-/// - 소리: `AVSampleBufferAudioRenderer` + `AVSampleBufferRenderSynchronizer`
-///   (서버가 "PC 소리도 함께 보내기"를 켜 두면 같은 fMP4 안에 AAC 트랙이 함께 온다)
+/// - 영상: `AVSampleBufferDisplayLayer` — 동기화 시계(`AVSampleBufferRenderSynchronizer`)에 물려
+///   각 프레임의 PTS에 맞춰 부드럽게 표시한다(DisplayImmediately로 건너뛰지 않는다).
+/// - 소리: `AVSampleBufferAudioRenderer` — 같은 시계에 물려 영상과 함께 재생한다.
+///   서버가 "PC 소리도 함께 보내기"를 켜 두면 같은 fMP4 안에 AAC 트랙이 함께 온다.
+/// - 지터 버퍼: PC가 0.1초마다 여러 프레임을 묶어 보내므로 150ms 정도 버퍼가 모인 뒤 시계를 출발시키고,
+///   버퍼가 마르면 시계를 멈췄다가 다시 모아서 재개한다(목표 버퍼는 최대 400ms까지 점진 상향).
+///   목표보다 0.5초 넘게 밀리면 시계를 최신 쪽으로 앞당겨 지연을 유지한다.
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -17,13 +21,30 @@ final class StreamPlayer {
     private let renderQueue = DispatchQueue(label: "duckcast.render", qos: .userInteractive)
     private let parser = FragmentedMP4Parser()
 
+    private enum PlaybackState {
+        case idle      // 초기화 조각을 받고 버퍼가 목표만큼 찰 때까지 기다리는 중
+        case playing   // 시계(rate 1.0)가 돌고 있음
+        case buffering // 버퍼가 말라 시계를 세워 두고 다시 모으는 중
+    }
+
+    private var playbackState: PlaybackState = .idle
     private var videoQueue: [CMSampleBuffer] = []
     private var audioQueue: [CMSampleBuffer] = []
     private var videoPolling = false
     private var audioPolling = false
     private var waitingForKeyframe = true
     private var originUS: Int64?
-    private var audioStarted = false
+    private var firstPTSUS: Int64?
+    private var maxEndUS: Int64 = 0
+
+    private let minTargetBufferUS: Int64 = 150_000
+    private let maxTargetBufferUS: Int64 = 400_000
+    private let targetStepUS: Int64 = 50_000
+    private let lowWaterUS: Int64 = 40_000
+    private let maxLeadUS: Int64 = 500_000
+    private var targetBufferUS: Int64 = 150_000
+
+    private var checkTimer: DispatchSourceTimer?
 
     private(set) var hasAudioTrack = false
 
@@ -34,7 +55,16 @@ final class StreamPlayer {
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        // 영상과 소리를 하나의 시계에 함께 등록한다. 소리가 없는 스트림에서도 displayLayer가 이 시계를 따른다.
+        synchronizer.addRenderer(displayLayer)
         synchronizer.addRenderer(audioRenderer)
+        // 지터 버퍼가 찬 뒤 `setRate(1.0, time:)`으로 직접 출발하므로, 미디어가 적다고 시작을 미루지 않게 한다.
+        synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
+        startCheckTimer()
+    }
+
+    deinit {
+        checkTimer?.cancel()
     }
 
     // MARK: - 밖으로 여는 조작
@@ -87,14 +117,7 @@ final class StreamPlayer {
 
     private func handleInit(_ data: Data) {
         let ok = parser.parseInit(data)
-        waitingForKeyframe = true
-        originUS = nil
-        videoQueue.removeAll()
-        audioQueue.removeAll()
-        displayLayer.flush()
-        audioRenderer.flush()
-        audioStarted = false
-        _ = synchronizer.setRate(0.0, time: .zero)
+        resetStreamState()
 
         let size = parser.videoSize
         let hasAudio = parser.hasAudio
@@ -117,14 +140,37 @@ final class StreamPlayer {
     }
 
     private func handleRestart() {
+        parser.reset()
+        resetStreamState()
+        if hasAudioTrack {
+            hasAudioTrack = false
+            DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
+        }
+    }
+
+    /// 스트림 상태·버퍼·시계를 모두 처음으로 되돌린다(renderQueue 위).
+    private func resetStreamState() {
+        stopPollingLocked()
+        playbackState = .idle
         waitingForKeyframe = true
         originUS = nil
+        firstPTSUS = nil
+        maxEndUS = 0
+        targetBufferUS = minTargetBufferUS
         videoQueue.removeAll()
         audioQueue.removeAll()
         displayLayer.flush()
         audioRenderer.flush()
-        audioStarted = false
-        _ = synchronizer.setRate(0.0, time: .zero)
+        synchronizer.setRate(0.0, time: .zero)
+    }
+
+    private func resetLocked() {
+        parser.reset()
+        resetStreamState()
+        if hasAudioTrack {
+            hasAudioTrack = false
+            DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
+        }
     }
 
     private func handleMedia(_ data: Data) {
@@ -148,66 +194,103 @@ final class StreamPlayer {
                     if !sample.isKeyframe {
                         markNotSync(buffer)
                     }
-                    markDisplayImmediately(buffer)
                     videoQueue.append(buffer)
+                    noteBuffered(ptsUS: pts, durationUS: sample.durationUS)
                 }
             } else {
+                // 첫 키프레임보다 먼저 온 소리는 버린다(영상·소리 시작 시각을 맞추기 위해).
+                if waitingForKeyframe { continue }
                 if let buffer = makeSampleBuffer(sample: sample, ptsUS: pts, dtsUS: dts) {
                     audioQueue.append(buffer)
+                    noteBuffered(ptsUS: pts, durationUS: sample.durationUS)
                 }
             }
         }
 
         if !videoQueue.isEmpty {
-            scheduleVideoDrain()
+            pumpVideo()
         }
         if !audioQueue.isEmpty {
-            if !audioStarted {
-                audioStarted = true
-                _ = synchronizer.setRate(1.0, time: .zero)
-            }
-            scheduleAudioDrain()
+            pumpAudio()
         }
+        checkPlayback()
     }
 
-    private func resetLocked() {
-        waitingForKeyframe = true
-        originUS = nil
-        videoQueue.removeAll()
-        audioQueue.removeAll()
-        displayLayer.flush()
-        audioRenderer.flush()
-        audioStarted = false
-        _ = synchronizer.setRate(0.0, time: .zero)
-        parser.reset()
-        if hasAudioTrack {
-            hasAudioTrack = false
-            DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
+    private func noteBuffered(ptsUS: Int64, durationUS: Int64) {
+        if firstPTSUS == nil {
+            firstPTSUS = ptsUS
+        }
+        maxEndUS = max(maxEndUS, ptsUS + durationUS)
+    }
+
+    // MARK: - 지터 버퍼와 재생 시계
+
+    private func startCheckTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: renderQueue)
+        timer.schedule(deadline: .now() + .milliseconds(25),
+                       repeating: .milliseconds(25),
+                       leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            self?.checkPlayback()
+        }
+        timer.resume()
+        checkTimer = timer
+    }
+
+    /// 시계의 지금 시각(마이크로초). 시계가 멈춰 있으면 멈춘 시각을 돌려준다.
+    private func clockUS() -> Int64 {
+        let seconds = CMTimeGetSeconds(synchronizer.currentTime())
+        guard seconds.isFinite else { return 0 }
+        return Int64((seconds * 1_000_000).rounded())
+    }
+
+    private func checkPlayback() {
+        guard let firstPTS = firstPTSUS else { return }
+        switch playbackState {
+        case .idle:
+            // 첫 샘플이 온 뒤 목표(처음엔 150ms)만큼 버퍼가 모이면 첫 PTS 시각에서 시계를 출발시킨다.
+            if maxEndUS - firstPTS >= targetBufferUS {
+                playbackState = .playing
+                synchronizer.setRate(1.0, time: CMTime(value: firstPTS, timescale: 1_000_000))
+            }
+        case .playing:
+            let now = clockUS()
+            let ahead = maxEndUS - now
+            if ahead < lowWaterUS {
+                // 버퍼가 말기 전에 시계를 세운다. 시계가 미디어 끝을 넘어서 있으면 끝보다 앞쪽에 다시 세운다.
+                let pauseAt = now <= maxEndUS ? now : max(0, maxEndUS - lowWaterUS)
+                playbackState = .buffering
+                synchronizer.setRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
+                targetBufferUS = min(maxTargetBufferUS, targetBufferUS + targetStepUS)
+            } else if ahead > targetBufferUS + maxLeadUS {
+                // 목표+0.5초 이상 밀려 있으면 시계를 최신 쪽으로 앞당겨 지연을 유지한다.
+                let newTime = maxEndUS - targetBufferUS
+                if newTime > now {
+                    synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                }
+            }
+        case .buffering:
+            // 시계를 세운 시각(clockUS)부터 목표만큼 다시 모이면 재개한다.
+            let now = clockUS()
+            if maxEndUS - now >= targetBufferUS {
+                playbackState = .playing
+                synchronizer.setRate(1.0, time: CMTime(value: now, timescale: 1_000_000))
+            }
         }
     }
 
     // MARK: - 재생 큐
 
-    private func scheduleVideoDrain() {
-        if videoPolling { return }
+    /// 영상 큐를 비울 수 있을 만큼 비운다. 렌더러가 받을 준비가 됐으면 바로 넣고,
+    /// 아니면 준비될 때까지 한 번만 `requestMediaDataWhenReady`를 걸어 둔다.
+    /// (큐가 빌 때마다 `stopRequestingMediaData()`를 반복 호출하지 않는다.)
+    private func pumpVideo() {
+        drainVideo()
+        guard !videoQueue.isEmpty, !videoPolling, !displayLayer.isReadyForMoreMediaData else { return }
         videoPolling = true
         displayLayer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
             guard let self = self else { return }
-            if self.displayLayer.status == .failed || self.displayLayer.requiresFlushToResumeDecoding {
-                self.displayLayer.flush()
-                self.videoQueue.removeAll()
-                self.waitingForKeyframe = true
-            }
-            while self.displayLayer.isReadyForMoreMediaData, !self.videoQueue.isEmpty {
-                let buffer = self.videoQueue.removeFirst()
-                self.displayLayer.enqueue(buffer)
-                if self.displayLayer.status == .failed || self.displayLayer.requiresFlushToResumeDecoding {
-                    self.displayLayer.flush()
-                    self.videoQueue.removeAll()
-                    self.waitingForKeyframe = true
-                    break
-                }
-            }
+            self.drainVideo()
             if self.videoQueue.isEmpty {
                 self.videoPolling = false
                 self.displayLayer.stopRequestingMediaData()
@@ -215,23 +298,77 @@ final class StreamPlayer {
         }
     }
 
-    private func scheduleAudioDrain() {
-        if audioPolling { return }
+    private func drainVideo() {
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            recoverVideo()
+        }
+        while displayLayer.isReadyForMoreMediaData, !videoQueue.isEmpty {
+            let buffer = videoQueue.removeFirst()
+            displayLayer.enqueue(buffer)
+            if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+                recoverVideo()
+                break
+            }
+        }
+    }
+
+    /// 디코더가 망가졌을 때: 비우고 다음 키프레임부터 다시 받는다.
+    private func recoverVideo() {
+        if videoPolling {
+            videoPolling = false
+            displayLayer.stopRequestingMediaData()
+        }
+        displayLayer.flush()
+        videoQueue.removeAll()
+        waitingForKeyframe = true
+    }
+
+    private func pumpAudio() {
+        drainAudio()
+        guard !audioQueue.isEmpty, !audioPolling, !audioRenderer.isReadyForMoreMediaData else { return }
         audioPolling = true
         audioRenderer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
             guard let self = self else { return }
-            if self.audioRenderer.status == .failed {
-                self.audioRenderer.flush()
-                self.audioQueue.removeAll()
-            }
-            while self.audioRenderer.isReadyForMoreMediaData, !self.audioQueue.isEmpty {
-                let buffer = self.audioQueue.removeFirst()
-                self.audioRenderer.enqueue(buffer)
-            }
+            self.drainAudio()
             if self.audioQueue.isEmpty {
                 self.audioPolling = false
                 self.audioRenderer.stopRequestingMediaData()
             }
+        }
+    }
+
+    private func drainAudio() {
+        if audioRenderer.status == .failed {
+            audioRenderer.flush()
+            audioQueue.removeAll()
+            return
+        }
+        let nowUS = clockUS()
+        while audioRenderer.isReadyForMoreMediaData, !audioQueue.isEmpty {
+            let buffer = audioQueue.removeFirst()
+            // 재생 중 시계보다 이미 한참 지난 소리는 건너뛴다(앞당기기 뒤 소리가 몰려 나오지 않게).
+            if playbackState == .playing, bufferEndUS(buffer) < nowUS - 20_000 {
+                continue
+            }
+            audioRenderer.enqueue(buffer)
+        }
+    }
+
+    private func bufferEndUS(_ buffer: CMSampleBuffer) -> Int64 {
+        let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buffer))
+        let duration = CMTimeGetSeconds(CMSampleBufferGetDuration(buffer))
+        guard pts.isFinite, duration.isFinite else { return 0 }
+        return Int64(((pts + duration) * 1_000_000).rounded())
+    }
+
+    private func stopPollingLocked() {
+        if videoPolling {
+            videoPolling = false
+            displayLayer.stopRequestingMediaData()
+        }
+        if audioPolling {
+            audioPolling = false
+            audioRenderer.stopRequestingMediaData()
         }
     }
 
@@ -282,17 +419,6 @@ final class StreamPlayer {
         )
         guard status == noErr else { return nil }
         return sampleBuffer
-    }
-
-    private func markDisplayImmediately(_ sampleBuffer: CMSampleBuffer) {
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
-              CFArrayGetCount(attachments) > 0 else {
-            return
-        }
-        let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-        CFDictionarySetValue(dictionary,
-                             Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
     }
 
     private func markNotSync(_ sampleBuffer: CMSampleBuffer) {
