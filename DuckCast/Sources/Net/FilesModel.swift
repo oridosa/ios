@@ -319,7 +319,7 @@ final class FilesModel: ObservableObject {
     // MARK: - 재생목록
 
     private func apply(_ show: PlaylistShow) {
-        lists = show.lists
+        playlists = show.lists
         if !show.name.isEmpty { playlistName = show.name }
         playlistItems = show.items
         playlistMark = show.mark

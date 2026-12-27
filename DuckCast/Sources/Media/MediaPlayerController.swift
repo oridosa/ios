@@ -152,7 +152,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
         guard let url = URL(string: "duckfile://duckcast/\(encoded)") else { return false }
         var options: [String: Any] = [:]
         if let mime = FileTypeMap.mime(forExtension: ext) {
-            options[AVURLAssetOutOfBandMIMETypeKey] = mime
+            options["AVURLAssetOutOfBandMIMETypeKey"] = mime
         }
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
@@ -195,7 +195,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard let item = player.currentItem else { return }
+        guard player.currentItem != nil else { return }
         let target = max(0, min(seconds, max(0, duration)))
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }

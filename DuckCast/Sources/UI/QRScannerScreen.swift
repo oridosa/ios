@@ -143,13 +143,13 @@ final class QRCameraViewController: UIViewController, AVCaptureVideoDataOutputSa
         }
     }
 
-    private var interfaceOrientation: UIInterfaceOrientation {
+    private var currentInterfaceOrientation: UIInterfaceOrientation {
         view.window?.windowScene?.interfaceOrientation ?? .portrait
     }
 
     /// 미리보기 레이어 방향(화면 방향에 맞춘다 — 가로는 좌우를 바꿔야 바로 선다).
     private func updateVideoOrientation() {
-        let orientation = interfaceOrientation
+        let orientation = currentInterfaceOrientation
         if let connection = previewLayer?.connection, connection.isVideoOrientationSupported {
             switch orientation {
             case .landscapeLeft:

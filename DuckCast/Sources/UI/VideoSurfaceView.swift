@@ -623,8 +623,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
-        guard let session = session else { return }
-        let point = recognizer.location(in: self)
+        guard session != nil else { return }
         let dragActive = longPressRecognizer.state == .began || longPressRecognizer.state == .changed
         switch recognizer.state {
         case .began:
