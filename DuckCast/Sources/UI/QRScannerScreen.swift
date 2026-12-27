@@ -114,6 +114,23 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updateVideoOrientation()
+    }
+
+    private func updateVideoOrientation() {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoOrientationSupported else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation
+        switch orientation {
+        case .landscapeLeft:
+            connection.videoOrientation = .landscapeLeft
+        case .landscapeRight:
+            connection.videoOrientation = .landscapeRight
+        case .portraitUpsideDown:
+            connection.videoOrientation = .portraitUpsideDown
+        default:
+            connection.videoOrientation = .portrait
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -165,10 +182,19 @@ final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObj
             if self.captureSession.inputs.isEmpty {
                 let backCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
                     ?? AVCaptureDevice.default(for: .video)
-                if let device = backCamera,
-                   let input = try? AVCaptureDeviceInput(device: device),
-                   self.captureSession.canAddInput(input) {
-                    self.captureSession.addInput(input)
+                if let device = backCamera {
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        try? device.lockForConfiguration()
+                        device.focusMode = .continuousAutoFocus
+                        if device.isAutoFocusRangeRestrictionSupported {
+                            device.autoFocusRangeRestriction = .near
+                        }
+                        device.unlockForConfiguration()
+                    }
+                    if let input = try? AVCaptureDeviceInput(device: device),
+                       self.captureSession.canAddInput(input) {
+                        self.captureSession.addInput(input)
+                    }
                 }
             }
             let output = AVCaptureMetadataOutput()
