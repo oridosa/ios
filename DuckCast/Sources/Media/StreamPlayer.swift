@@ -414,7 +414,7 @@ final class StreamPlayer {
 
     /// 연결 정보 카드에 보여 줄 (멈춤 횟수, 목표 ms) 를 바뀔 때만 메인 스레드로 보낸다.
     private func publishBufferStats(targetUS: Int64) {
-        let targetMS = Int((targetUS / 1000).rounded())
+        let targetMS = Int((targetUS + 500) / 1000)   // 반올림한 ms
         if targetMS != currentTargetMS { currentTargetMS = targetMS }
         let underruns = underrunCount
         if underruns == publishedUnderruns && targetMS == publishedTargetMS { return }
