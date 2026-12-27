@@ -72,8 +72,13 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 실제 수신 fps(1초마다 계산)와 누적 조각 수.
     @Published var receivedFPS = 0
     @Published var totalFragments = 0
+    /// v0.3.1 — 버퍼가 말라 시계가 선 횟수와 지금 목표 버퍼(ms). 연결 정보 카드에 작게 보여 준다.
+    @Published var underrunCount = 0
+    @Published var bufferTargetMS = 0
     @Published var windows: [PCWindow] = []
     @Published var windowsLoaded = false
+    /// 새로고침 버튼을 누를 때마다 하나씩 오른다 — 사이드바의 재생목록 카드가 이걸 보고 다시 불러온다.
+    @Published var refreshTick = 0
 
     // 화면 확대(핀치 1~4배)
     @Published var zoomScale: CGFloat = 1.0
@@ -122,6 +127,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         player.onEvent = { [weak self] message in
             DispatchQueue.main.async { self?.showNotice(message) }
         }
+        player.onBufferStats = { [weak self] count, targetMS in
+            guard let self = self else { return }
+            if self.underrunCount != count { self.underrunCount = count }
+            if self.bufferTargetMS != targetMS { self.bufferTargetMS = targetMS }
+        }
         mediaPlayer.$isActive
             .receive(on: RunLoop.main)
             .sink { [weak self] active in self?.mediaActive = active }
@@ -156,6 +166,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.lastCountPublished = Date()
         self.receivedFPS = 0
         self.totalFragments = 0
+        self.underrunCount = 0
+        self.bufferTargetMS = 0
         self.lastVodGeneration = -1
         self.hlsSuppressedURL = nil
         self.resetZoom()
@@ -187,6 +199,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         cursorPoint = CGPoint(x: 0.5, y: 0.5)
         receivedFPS = 0
         totalFragments = 0
+        underrunCount = 0
+        bufferTargetMS = 0
         mediaPlayer.stop()
         resetZoom()
         hlsSuppressedURL = nil
@@ -481,8 +495,30 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
-    private func applyState(_ state: PCState) {
+    /// `/state` → 앱 상태로 옮기고, PC 가 제어 허락을 거둬 간 순간이면 앱 토글도 끈다(v0.3.1 · 클로드 #714).
+    private func setPCState(_ state: PCState) {
+        let wasAllowed = pcState.controlAllowed
         pcState = state
+        if state.controlApp && wasAllowed && !state.controlAllowed {
+            autoDisableControlAfterPCRevoked()
+        }
+    }
+
+    /// PC 가 제어를 끄거나 허락을 거둬(`control.allowed` true→false) 앱의 제어 모드도 자동으로 끈다.
+    private func autoDisableControlAfterPCRevoked() {
+        let wasOn = controlEnabled || controlPending
+        controlTask?.cancel()
+        controlTask = nil
+        controlPending = false
+        controlStatusText = nil
+        controlEnabled = false
+        if wasOn {
+            showNotice("PC에서 제어를 꺼서 제어 모드를 껐어요")
+        }
+    }
+
+    private func applyState(_ state: PCState) {
+        setPCState(state)
         if state.vodGeneration >= 0 {
             lastVodGeneration = state.vodGeneration
         } else if state.mode != "media" {
@@ -654,6 +690,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    /// v0.3.1 (클로드 #714) — 32바이트 열쇠를 매번 http 로 보내지 않는다.
+    /// 1) 앱이 `sha256(열쇠)` hex 앞 16자로 기기 번호 `id` 를 직접 계산해 `on=check&id=` 만 묻는다.
+    /// 2) 이미 허락된 기기(`allowed`)면 받은 `nonce` 로 바로 `on=1`(증명만 보낸다).
+    /// 3) 처음 보는 기기(`new`)일 때만 `on=ask` 로 열쇠·이름을 보내 PC 화면에 허락을 묻는다.
     private func runControlAuth(connection: DuckConnection, token: String, key: String, name: String) async {
         defer {
             DispatchQueue.main.async { [weak self] in
@@ -662,28 +702,50 @@ final class DuckCastSession: NSObject, ObservableObject {
             }
         }
         do {
-            let ask = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
-                                                 form: ["on": "ask", "key": key, "name": name], token: token)
+            let id = ControlAuth.shared.deviceId(keyHex: key)
+            guard !id.isEmpty else {
+                await MainActor.run { self.showNotice("기기 열쇠를 읽지 못했어요. 다시 시도해 주세요.") }
+                return
+            }
+            // 1) 번호만으로 먼저 묻는다(열쇠 없이).
+            var answer = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
+                                                    form: ["on": "check", "id": id], token: token)
             if Task.isCancelled { return }
-            await MainActor.run { self.applyControlFromResponse(ask) }
-            let status = ask["status"] as? String ?? ""
-            let id = ask["id"] as? String ?? ""
-            if status == "refused" {
+            await MainActor.run { self.applyControlFromResponse(answer) }
+            var state = answer["status"] as? String ?? ""
+            if state == "new" {
+                // 2) 처음 보는 기기만 — 이때 한 번 열쇠를 보내 PC 화면에 허락을 묻는다.
+                answer = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
+                                                    form: ["on": "ask", "key": key, "name": name], token: token)
+                if Task.isCancelled { return }
+                await MainActor.run { self.applyControlFromResponse(answer) }
+                state = answer["status"] as? String ?? ""
+                if state == "new" || state.isEmpty {
+                    let message = answer["error"] as? String
+                    await MainActor.run {
+                        self.showNotice((message?.isEmpty == false ? message : nil) ?? "PC에서 허락을 받지 못했어요.")
+                    }
+                    return
+                }
+            }
+            if state == "refused" {
                 await MainActor.run { self.showNotice("PC에서 허락하지 않았어요.") }
                 return
             }
-            if status == "new" || status.isEmpty {
-                let message = ask["error"] as? String
-                await MainActor.run { self.showNotice((message?.isEmpty == false ? message : nil) ?? "PC에서 허락을 받지 못했어요.") }
-                return
+            if state == "allowed" {
+                let nonce = answer["nonce"] as? String ?? ""
+                if !nonce.isEmpty {
+                    await finishControlAuth(connection: connection, token: token, key: key, id: id, nonce: nonce)
+                    return
+                }
             }
-            if status == "waiting" {
+            if state == "waiting" {
                 await MainActor.run {
                     self.controlStatusText = "PC 화면의 [허락]을 눌러 주세요"
                     self.showNotice("PC 화면에 뜬 [허락]을 눌러 주세요")
                 }
             }
-            // 허락될 때까지 0.8초마다 물어본다(PC 의 묻는 창은 1분).
+            // 3) 허락될 때까지 0.8초마다 번호(id)만으로 다시 묻는다(PC 의 묻는 창은 1분, 문제는 1분).
             let deadline = Date().addingTimeInterval(65)
             while Date() < deadline {
                 if Task.isCancelled { return }
@@ -693,33 +755,18 @@ final class DuckCastSession: NSObject, ObservableObject {
                                                        form: ["on": "check", "id": id], token: token)
                 if Task.isCancelled { return }
                 await MainActor.run { self.applyControlFromResponse(check) }
-                let state = check["status"] as? String ?? ""
-                if state == "allowed" {
+                let next = check["status"] as? String ?? ""
+                if next == "allowed" {
                     let nonce = check["nonce"] as? String ?? ""
                     if nonce.isEmpty { continue }
-                    let proof = ControlAuth.shared.proof(nonce: nonce, keyHex: key)
-                    let on = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
-                                                        form: ["on": "1", "id": id, "nonce": nonce, "proof": proof],
-                                                        token: token)
-                    if Task.isCancelled { return }
-                    await MainActor.run {
-                        self.applyControlFromResponse(on)
-                        self.controlStatusText = nil
-                        if on["ok"] as? Bool ?? false {
-                            self.controlEnabled = true
-                            self.showNotice("제어를 켰어요")
-                        } else {
-                            let message = on["error"] as? String
-                            self.showNotice((message?.isEmpty == false ? message : nil) ?? "제어를 켜지 못했어요.")
-                        }
-                    }
+                    await finishControlAuth(connection: connection, token: token, key: key, id: id, nonce: nonce)
                     return
                 }
-                if state == "refused" {
+                if next == "refused" {
                     await MainActor.run { self.showNotice("PC에서 허락하지 않았어요.") }
                     return
                 }
-                if state == "new" {
+                if next == "new" {
                     await MainActor.run { self.showNotice("허락이 풀렸어요. 다시 시도해 주세요.") }
                     return
                 }
@@ -731,12 +778,38 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    /// 받은 한 번짜리 문제(nonce)에 열쇠로 답해(`HMAC-SHA256`) 제어를 켠다.
+    private func finishControlAuth(connection: DuckConnection, token: String, key: String,
+                                   id: String, nonce: String) async {
+        do {
+            let proof = ControlAuth.shared.proof(nonce: nonce, keyHex: key)
+            let on = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
+                                                form: ["on": "1", "id": id, "nonce": nonce, "proof": proof],
+                                                token: token)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self.applyControlFromResponse(on)
+                self.controlStatusText = nil
+                if on["ok"] as? Bool ?? false {
+                    self.controlEnabled = true
+                    self.showNotice("제어를 켰어요")
+                } else {
+                    let message = on["error"] as? String
+                    self.showNotice((message?.isEmpty == false ? message : nil) ?? "제어를 켜지 못했어요.")
+                }
+            }
+        } catch {
+            if Task.isCancelled { return }
+            await MainActor.run { self.showNotice(DuckCastSession.describe(error)) }
+        }
+    }
+
     /// `/control-mode` 답에 함께 온 `control` 을 지금 상태에 반영한다.
     func applyControlFromResponse(_ json: [String: Any]?) {
         guard let control = json?["control"] as? [String: Any] else { return }
         var state = pcState
         PCState.applyControl(control, to: &state)
-        pcState = state
+        setPCState(state)
     }
 
     func pointerMove(x: Double, y: Double) {
@@ -798,7 +871,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // MARK: - 보낼 것 고르기(v0.9.0 /windows)
 
-    func refreshWindows() {
+    /// `quiet` 면 실패 안내를 띄우지 않는다(새로고침처럼 곁들여 부를 때).
+    func refreshWindows(quiet: Bool = false) {
         guard let connection = connection else { return }
         let token = self.token
         Task { [weak self] in
@@ -813,16 +887,76 @@ final class DuckCastSession: NSObject, ObservableObject {
                         self.windows = PCWindow.list(from: json)
                     } else {
                         self.windows = []
-                        let message = json["error"] as? String ?? "창 목록을 받지 못했어요."
-                        self.showNotice(message)
+                        if !quiet {
+                            let message = json["error"] as? String ?? "창 목록을 받지 못했어요."
+                            self.showNotice(message)
+                        }
                     }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     self?.windowsLoaded = true
                     self?.windows = []
+                    if !quiet { self?.showNotice(DuckCastSession.describe(error)) }
+                }
+            }
+        }
+    }
+
+    // MARK: - 새로고침 · 재생목록 넘기기(v0.3.1)
+
+    /// 사이드바 상단 [새로고침] — 연결돼 있으면 **다시 로그인하지 않고** 스트림(WebSocket)만 새로 붙이고
+    /// `/state`·창 목록을 바로 다시 불러온다(제어 권한·토글은 그대로 둔다).
+    /// 끊기거나 실패한 상태일 때만 처음부터 다시 연결(`retry`)한다.
+    /// 재생목록 카드는 `refreshTick` 이 오르면 스스로 다시 불러온다.
+    func refreshAll() {
+        guard connection != nil else { return }
+        if status.isConnected {
+            reopenSocketAfterRestart()
+            pollState()
+            refreshWindows(quiet: true)
+        } else if case .idle = status {
+            return
+        } else {
+            retry()
+        }
+        refreshTick += 1
+        showNotice("새로고침했어요")
+    }
+
+    /// PC 재생목록의 다음/이전(v0.6.7+ `POST /playlist` 8765) — 화면 PIN 세션만으로 된다(파일 PIN 불필요).
+    /// PC 가 TV 로 보고 있을 때는 PC 가 거절한다(그건 파일 8766 쪽 `do=next/prev` 가 맡는다).
+    func stepPlaylist(_ direction: String) {
+        guard direction == "next" || direction == "prev" else { return }
+        guard let connection = connection else { return }
+        let token = self.token
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/playlist",
+                                                      form: ["d": direction], token: token)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if json["ok"] as? Bool ?? false {
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        let message = json["error"] as? String ?? "넘기지 못했어요."
+                        self.showNotice(message)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
                     self?.showNotice(DuckCastSession.describe(error))
                 }
+            }
+        }
+    }
+
+    /// PC 모드가 막 바뀐 직후(링크 재생 시작 등) `/state` 를 몇 번 더 물어 HLS 주소를 빨리 받는다.
+    func pollStateBurst() {
+        for delay in [0.4, 0.9, 1.6, 2.6, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.pollState()
             }
         }
     }

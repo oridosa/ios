@@ -25,6 +25,21 @@ final class ControlAuth {
         hex(keyData)
     }
 
+    /// PC `control_devices.key_id(key)` 와 같은 기기 번호 — `sha256(열쇠 32바이트)` hex 의 앞 16자.
+    ///
+    /// v0.3.1 (클로드 #714) — 이 번호만으로 먼저 `on=check&id=` 를 물어, 이미 허락한 기기면
+    /// 32바이트 열쇠를 http 로 다시 보내지 않는다.
+    func deviceId(keyHex: String? = nil) -> String {
+        let key: Data
+        if let keyHex = keyHex, let parsed = ControlAuth.data(hex: keyHex), parsed.count == 32 {
+            key = parsed
+        } else {
+            key = keyData
+        }
+        let digest = SHA256.hash(data: key)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     var keyData: Data {
         lock.lock()
         defer { lock.unlock() }

@@ -38,20 +38,32 @@ struct ControlPanelView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                if let onCollapse = onCollapse {
-                    HStack {
+                // v0.3.1 — 맨 위 [새로고침]: 스트림(WebSocket) 재연결 + PC `/state`·창 목록·재생목록 즉시 다시 불러오기.
+                HStack(spacing: 8) {
+                    if onCollapse != nil {
                         Text("덕캐스트 도구")
                             .font(.headline)
-                        Spacer()
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        session.refreshAll()
+                    } label: {
+                        Label("새로고침", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(session.connection == nil)
+                    if let onCollapse = onCollapse {
                         Button(action: onCollapse) {
                             Label("사이드바 접기", systemImage: "chevron.right")
                                 .font(.footnote.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
                     }
-                    .padding(.horizontal, 2)
                 }
+                .padding(.horizontal, 2)
                 ConnectionCard()
+                MediaShortcutCard()
                 ControlCard(showKeyboardField: showKeyboardField,
                             keyboardFocused: $keyboardFocused,
                             onManualKeyboard: onManualKeyboard)
@@ -63,7 +75,7 @@ struct ControlPanelView: View {
             }
             .padding(14)
         }
-        .sheet(isPresented: $showFiles) {
+        .sheet(isPresented: $showFiles, onDismiss: { session.refreshTick += 1 }) {
             FilesSheet()
         }
     }
@@ -121,6 +133,10 @@ struct ConnectionCard: View {
                 .foregroundStyle(.secondary)
             if session.status.isConnected {
                 Text("영상 \(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · 실제 \(session.receivedFPS) fps · 누적 \(session.totalFragments)조각")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                // v0.3.1 — 버퍼가 말라 시계가 선 횟수와 지금 목표 버퍼(디버깅·체감 확인용).
+                Text("멈춤 \(session.underrunCount)회 · 목표 \(session.bufferTargetMS)ms")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

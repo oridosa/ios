@@ -186,6 +186,12 @@ final class FilesClient {
         return !(value ?? "").isEmpty
     }
 
+    /// 키체인에 저장된 로그인 토큰을 다시 읽는다(다른 화면에서 로그인했을 때).
+    func reloadStoredToken() {
+        guard !host.isEmpty else { return }
+        token = KeychainStore.string(account: tokenAccount)
+    }
+
     func adoptToken(_ value: String?) {
         token = value
         if let value = value, !value.isEmpty {

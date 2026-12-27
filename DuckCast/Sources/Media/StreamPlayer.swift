@@ -11,10 +11,12 @@ import UIKit
 ///   각 프레임의 PTS에 맞춰 부드럽게 표시한다(DisplayImmediately로 건너뛰지 않는다).
 /// - 소리: `AVSampleBufferAudioRenderer` — 같은 시계에 물려 영상과 함께 재생한다.
 ///   서버가 "PC 소리도 함께 보내기"를 켜 두면 같은 fMP4 안에 AAC 트랙이 함께 온다.
-/// - 지터 버퍼(v0.3.0):
-///   · 조작 중(터치·패드·클릭·스크롤·키보드) 및 직후 1.0초는 목표 40ms 로 확 당겨 즉각 반응하게 한다.
-///   · 조작이 멈추면 천천히 80ms 감상 모드로 돌아간다.
-///   · 버퍼가 마르면 목표를 50ms 씩 올리고(최대 400ms), 60초 동안 안 마르면 50ms 씩 다시 내린다.
+/// - 지터 버퍼(v0.3.1 — PC 인코더 20ms 조각 10분 시뮬레이션 #720 반영):
+///   · 조작 중(터치·패드·클릭·스크롤·키보드) 및 직후 1.0초는 목표 60ms 로 당겨 즉각 반응하게 한다.
+///     조작을 시작할 때 시계를 앞으로 건너뛰어 버퍼를 직접 깎지 않는다(넘친 버퍼는 1.03배 추격으로만 줄임).
+///   · 조작이 멈추면 천천히 120ms 감상 모드로 돌아간다(80ms 바닥이 주기적으로 다시 말라 끊기던 것을 고침).
+///   · 버퍼가 마르면 목표를 50ms 씩 올리고(최대 400ms), 3분(180초) 동안 안 마르면 25ms 씩 완만하게 내린다.
+///   · lowWater 는 8ms — 버퍼가 20ms 아래로 내려가면 시계를 세우기 전에 0.97배로 늦춰 부드럽게 채운다.
 ///   · 목표+0.15초를 넘으면 시계를 1.03배로 살짝 빨리 돌려 따라잡고, 목표+0.5초를 넘을 때만 건너뛴다.
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -40,33 +42,46 @@ final class StreamPlayer {
     private var firstPTSUS: Int64?
     private var maxEndUS: Int64 = 0
 
-    /// 감상 모드(조작이 멈춘 뒤)의 기본 버퍼 목표 — PC v0.10.0 이 20ms 묶음으로 보내 지연이 줄어 80ms 로 맞춘다.
-    private let minTargetBufferUS: Int64 = 80_000
+    /// 감상 모드(조작이 멈춘 뒤)의 기본 버퍼 목표 — v0.3.1: 80ms 바닥은 60초마다 다시 말라 끊겨서 120ms 로 둔다.
+    private let minTargetBufferUS: Int64 = 120_000
     private let maxTargetBufferUS: Int64 = 400_000
     private let targetStepUS: Int64 = 50_000
-    /// 조작 중·직후 1초 동안의 초저지연 목표.
-    private let interactiveTargetUS: Int64 = 40_000
-    private let lowWaterUS: Int64 = 40_000
+    /// 버퍼가 마른 뒤 목표를 다시 내리는 한 걸음(더 완만하게)과, 안 마른 채 지나야 하는 조용한 시간.
+    private let recoverStepUS: Int64 = 25_000
+    private let recoverSeconds: TimeInterval = 180.0
+    /// 조작 중·직후 1초 동안의 저지연 목표 — #720 시뮬레이션에서 40ms 는 멈춤이 잦아 60ms 로 올렸다.
+    private let interactiveTargetUS: Int64 = 60_000
+    /// 시계를 세우는 바닥선 — 40ms 엔 40ms 마다 멈췄다. 8ms 까지 참고 그 전에 0.97배로 늦춘다.
+    private let lowWaterUS: Int64 = 8_000
     /// 목표보다 이만큼 밀리면 시계를 1.03배로 살짝 빨리 돌려 따라잡는다.
     private let rateUpLeadUS: Int64 = 150_000
     private let rateUp: Float = 1.03
+    /// 버퍼가 lowWater 에 가까워지면(20ms 아래) 시계를 세우기 전에 0.97배로 부드럽게 늦춰 채운다.
+    private let easeRate: Float = 0.97
+    private let easeThresholdUS: Int64 = 20_000
     /// 목표보다 이만큼 밀렸을 때만 건너뛴다.
     private let maxLeadUS: Int64 = 500_000
-    /// 1분 동안 안 마르면 목표를 50ms 씩 다시 내린다.
-    private let recoverSeconds: TimeInterval = 60.0
     private let interactionHoldSeconds: TimeInterval = 1.0
-    private let interactiveLowWaterUS: Int64 = 15_000
 
-    /// 감상 모드 목표(버퍼가 말라 올라갔다가 1분씩 조용하면 내려온다).
-    private var steadyTargetUS: Int64 = 80_000
+    /// 감상 모드 목표(버퍼가 말라 올라갔다가 3분씩 조용하면 25ms 씩 내려온다 — 바닥 120ms).
+    private var steadyTargetUS: Int64 = 120_000
     /// 화면에 쓰는 목표 — 조작이 끝나면 steadyTargetUS 까지 천천히 올라간다.
-    private var currentTargetUS: Int64 = 80_000
+    private var currentTargetUS: Int64 = 120_000
     private var interactiveUntil: TimeInterval = 0
     private var wasInteractive = false
     private var currentRate: Float = 1.0
     private var lastUnderrunAt: TimeInterval = CACurrentMediaTime()
     /// 지금 시계와 버퍼 끝 사이(초). PC 자동 화질에 ahead 로 보낸다.
     private var aheadUS: Int64 = 0
+
+    /// 버퍼가 마를 때마다 +1 (연결 뒤 누적). 연결 정보 카드의 '멈춤 N회'.
+    private(set) var underrunCount: Int = 0
+    /// 지금 목표 버퍼(ms). 연결 정보 카드의 '목표 Mms'.
+    private(set) var currentTargetMS: Int = 0
+    /// (멈춤 횟수, 목표 ms) 가 바뀔 때마다 메인 스레드로 알려 준다.
+    var onBufferStats: ((Int, Int) -> Void)?
+    private var publishedUnderruns = -1
+    private var publishedTargetMS = -1
 
     var aheadSeconds: Double {
         max(0, Double(aheadUS) / 1_000_000.0)
@@ -135,20 +150,11 @@ final class StreamPlayer {
         }
     }
 
-    /// 조작이 시작될 때 — 목표를 40ms 로 확 당기고, 이미 쌓여 있던 지연도 바로 줄인다.
+    /// 조작이 시작될 때 — 목표를 60ms 로 당긴다.
+    /// v0.3.1 (#720 시뮬레이션): 시계를 앞으로 건너뛰어 버퍼를 직접 깎지 않는다(그게 잦은 멈춤의 원인이었다).
+    /// 넘치는 버퍼는 재생 중의 1.03배 추격으로만 줄여 부드럽게 따라간다.
     private func pullToInteractiveTarget() {
         currentTargetUS = interactiveTargetUS
-        guard playbackState == .playing else { return }
-        let clock = clockUS()
-        let ahead = maxEndUS - clock
-        // 감상 모드 버퍼가 쌓여 있으면 한 번에 당겨 저지연으로 들어간다(목표+60ms 넘게 남았을 때만).
-        if ahead > interactiveTargetUS + 60_000 {
-            let newTime = maxEndUS - interactiveTargetUS
-            if newTime > clock {
-                synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
-                currentRate = 1.0
-            }
-        }
     }
 
     /// WebSocket 바이너리 메시지: [1바이트 종류][fMP4 조각]
@@ -229,6 +235,7 @@ final class StreamPlayer {
 
     private func resetLocked() {
         parser.reset()
+        underrunCount = 0
         resetStreamState()
         if hasAudioTrack {
             hasAudioTrack = false
@@ -327,15 +334,22 @@ final class StreamPlayer {
             target = currentTargetUS
         }
 
-        // 60초 동안 버퍼가 안 마르면 목표를 50ms 씩 다시 내린다(최소 80ms).
+        // 3분(180초) 동안 버퍼가 안 마르면 목표를 25ms 씩 완만하게 내린다(바닥 120ms).
         if now - lastUnderrunAt >= recoverSeconds {
             if steadyTargetUS > minTargetBufferUS {
-                steadyTargetUS = max(minTargetBufferUS, steadyTargetUS - targetStepUS)
+                steadyTargetUS = max(minTargetBufferUS, steadyTargetUS - recoverStepUS)
             }
             lastUnderrunAt = now
         }
 
-        let lowWater = max(interactiveLowWaterUS, min(lowWaterUS, target * 2 / 5))
+        // v0.3.1 — lowWater 는 늘 8ms, 그 전에 20ms 아래로 내려가면 0.97배로 늦춰 채운다.
+        let lowWater = lowWaterUS
+        let easeThreshold = max(easeThresholdUS, lowWater)
+
+        publishBufferStats(targetUS: target)
+
+        // 소리 렌더러가 망가졌으면 여기서 바로 되살린다(콜백이 언제 올지 기다리지 않는다).
+        recoverAudioIfNeeded()
 
         switch playbackState {
         case .idle:
@@ -356,6 +370,7 @@ final class StreamPlayer {
                 playbackState = .buffering
                 synchronizer.setRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
                 currentRate = 0.0
+                underrunCount += 1
                 steadyTargetUS = min(maxTargetBufferUS, steadyTargetUS + targetStepUS)
                 lastUnderrunAt = now
             } else if ahead > target + maxLeadUS {
@@ -365,6 +380,16 @@ final class StreamPlayer {
                     synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
                     currentRate = 1.0
                 }
+            } else if currentRate == easeRate {
+                // 감속 중 — 목표만큼 다시 찼으면 1.0배로 돌아온다(찼을 때까지는 0.97배 유지).
+                if ahead >= target {
+                    synchronizer.setRate(1.0, time: synchronizer.currentTime())
+                    currentRate = 1.0
+                }
+            } else if ahead < easeThreshold {
+                // 시계를 0으로 세우기 전에 0.97배로 천천히 — 버퍼가 자연스럽게 차오른다.
+                synchronizer.setRate(easeRate, time: synchronizer.currentTime())
+                currentRate = easeRate
             } else if ahead > target + rateUpLeadUS {
                 // 목표+0.15초를 넘으면 1.03배로 살짝 빨리 돌려 끊김 없이 따라잡는다.
                 if currentRate != rateUp {
@@ -384,6 +409,19 @@ final class StreamPlayer {
                 synchronizer.setRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
                 currentRate = 1.0
             }
+        }
+    }
+
+    /// 연결 정보 카드에 보여 줄 (멈춤 횟수, 목표 ms) 를 바뀔 때만 메인 스레드로 보낸다.
+    private func publishBufferStats(targetUS: Int64) {
+        let targetMS = Int((targetUS / 1000).rounded())
+        if targetMS != currentTargetMS { currentTargetMS = targetMS }
+        let underruns = underrunCount
+        if underruns == publishedUnderruns && targetMS == publishedTargetMS { return }
+        publishedUnderruns = underruns
+        publishedTargetMS = targetMS
+        DispatchQueue.main.async { [weak self] in
+            self?.onBufferStats?(underruns, targetMS)
         }
     }
 
@@ -421,6 +459,7 @@ final class StreamPlayer {
     }
 
     /// 디코더가 망가졌을 때: 비우고 다음 키프레임부터 다시 받는다.
+    /// v0.3.1 — 재생 중 망가졌으면 목표를 25ms 올리고 조용한 시간을 다시 센다(자주 망가지면 여유분을 둔다).
     private func recoverVideo() {
         if videoPolling {
             videoPolling = false
@@ -429,6 +468,22 @@ final class StreamPlayer {
         displayLayer.flush()
         videoQueue.removeAll()
         waitingForKeyframe = true
+        if playbackState == .playing {
+            steadyTargetUS = min(maxTargetBufferUS, steadyTargetUS + recoverStepUS)
+            lastUnderrunAt = CACurrentMediaTime()
+        }
+    }
+
+    /// 소리 렌더러가 망가졌을 때: 비우고 다음 소리부터 다시 받는다(영상 시계는 그대로).
+    /// `flush()` 뒤에는 렌더러가 다시 준비되므로 요청 상태를 꺼 두고 다음 샘플이 오면 pumpAudio 가 다시 건다.
+    private func recoverAudioIfNeeded() {
+        guard audioRenderer.status == .failed else { return }
+        if audioPolling {
+            audioPolling = false
+            audioRenderer.stopRequestingMediaData()
+        }
+        audioRenderer.flush()
+        audioQueue.removeAll()
     }
 
     private func pumpAudio() {
@@ -447,8 +502,7 @@ final class StreamPlayer {
 
     private func drainAudio() {
         if audioRenderer.status == .failed {
-            audioRenderer.flush()
-            audioQueue.removeAll()
+            recoverAudioIfNeeded()
             return
         }
         let nowUS = clockUS()

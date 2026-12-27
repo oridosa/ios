@@ -117,6 +117,9 @@ struct PlayerScreen: View {
                 keyboardFocused = false
                 session.disconnect()
             }
+            FloatingIconButton(systemName: "arrow.clockwise", label: "새로고침") {
+                session.refreshAll()
+            }
             FloatingIconButton(systemName: "hand.tap",
                                label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
                                active: session.controlEnabled) {
@@ -167,6 +170,9 @@ struct PlayerScreen: View {
             FloatingIconButton(systemName: "chevron.left", label: "연결 끊기") {
                 keyboardFocused = false
                 session.disconnect()
+            }
+            FloatingIconButton(systemName: "arrow.clockwise", label: "새로고침") {
+                session.refreshAll()
             }
             Spacer(minLength: 0)
             if session.status.isConnected {

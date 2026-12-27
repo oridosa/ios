@@ -25,6 +25,8 @@ struct PCState: Equatable {
     var vodHLS: String = ""
     var vodGeneration: Int = -1
     var vodToken: String = ""
+    /// v0.3.1 — `/state.playlist`: PC 가 재생목록을 틀고 있을 때 지금 편의 자리(없으면 nil).
+    var playlistNow: PlaylistNow? = nil
 
     var isPlayingLink: Bool { mode == "media" }
 
@@ -94,6 +96,21 @@ struct PCState: Equatable {
             state.vodHLS = vod["hls"] as? String ?? ""
             state.vodGeneration = intValue(vod["generation"]) ?? -1
             state.vodToken = vod["token"] as? String ?? ""
+        }
+        if let playlist = root["playlist"] as? [String: Any] {
+            let name = playlist["name"] as? String ?? ""
+            let count = intValue(playlist["count"]) ?? 0
+            if !name.isEmpty || count > 0 {
+                state.playlistNow = PlaylistNow(
+                    name: name,
+                    index: intValue(playlist["index"]) ?? 0,
+                    number: intValue(playlist["number"]) ?? 0,
+                    count: count,
+                    title: playlist["title"] as? String ?? "",
+                    hasNext: playlist["has_next"] as? Bool ?? false,
+                    hasPrev: playlist["has_prev"] as? Bool ?? false
+                )
+            }
         }
         return state
     }
