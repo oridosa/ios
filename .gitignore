@@ -3,6 +3,7 @@
 
 # XcodeGen output
 hello-duck/*.xcodeproj
+DuckCast/*.xcodeproj
 
 # Build artifacts
 hello-duck/build/
