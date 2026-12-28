@@ -4,7 +4,9 @@ import UIKit
 /// iOS/iPadOS 시스템 키보드(및 아이패드 외장 키보드)로 글자를 받아 DuckCast 제어 API 로 보낸다.
 /// - 조합 중인 한글(마킹 텍스트)은 확정된 앞부분만 보낸다.
 /// - Enter 는 키 명령(`k`), 확정된 글자는 `s`(text), 지우기는 Backspace 로 보낸다.
-/// - v0.3.3 — 키보드 바로 위에 붙는 입력 바(`KeyboardInputBar`) 안에 놓인다(구 자주 쓰는 키 막대 제거).
+/// - v0.3.4 — PC 입력칸을 누르면(`kb:2`) PC 가 보내 준 기존 글(`{"typing":true,"field":{"text":"…"}}`)을
+///   입력바에 채운다. 처음 고칠 때는 PC 커서를 끝으로 옮기도록 `End` 를 먼저 보낸다.
+///   블루투스 키보드를 쓰거나 가상키보드를 꺼 두면 `inputView` 를 빈 화면으로 바꿔 화면 키보드가 안 올라온다.
 struct SystemKeyboardField: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
     @Binding var focused: Bool
@@ -31,6 +33,11 @@ struct SystemKeyboardField: UIViewRepresentable {
         field.textColor = .label
         field.addTarget(coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         coordinator.field = field
+        coordinator.lastPrefillTick = -1
+        coordinator.virtualKeyboardOff = session.suppressVirtualKeyboard
+        if session.suppressVirtualKeyboard {
+            field.inputView = UIView(frame: .zero)
+        }
         field.onHardwareKey = { [weak coordinator] name in coordinator?.session.sendKey(name) }
 
         return field
@@ -38,7 +45,24 @@ struct SystemKeyboardField: UIViewRepresentable {
 
     func updateUIView(_ uiView: DuckTextField, context: Context) {
         context.coordinator.focused = $focused
-        uiView.placeholder = placeholder
+        uiView.placeholder = session.suppressVirtualKeyboard ? "PC로 보낼 글자 (블루투스 키보드)" : placeholder
+
+        // v0.3.4 — PC 입력칸의 기존 글을 채운다.
+        if context.coordinator.lastPrefillTick != session.typingPromptTick {
+            context.coordinator.lastPrefillTick = session.typingPromptTick
+            context.coordinator.applyPrefill(session.typingPrefill)
+        }
+
+        // v0.3.4 — 가상키보드 끄기: inputView 를 빈 화면으로 바꿔 화면 키보드를 막는다(하드웨어 키 입력은 그대로).
+        let wantOff = session.suppressVirtualKeyboard
+        if context.coordinator.virtualKeyboardOff != wantOff {
+            context.coordinator.virtualKeyboardOff = wantOff
+            uiView.inputView = wantOff ? UIView(frame: .zero) : nil
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
+
         if focused && !uiView.isFirstResponder {
             // 입력 바가 막 화면에 붙었을 때는 window 에 들어가기 전일 수 있어 조금 기다렸다가 다시 시도한다.
             context.coordinator.focusIfNeeded(uiView)
@@ -56,6 +80,12 @@ struct SystemKeyboardField: UIViewRepresentable {
         var focused: Binding<Bool>
         weak var field: DuckTextField?
         private var lastCommitted = ""
+        /// v0.3.4 — 마지막으로 입력바에 비춘 PC 입력칸 글 번호.
+        var lastPrefillTick = -1
+        /// v0.3.4 — PC 글을 채운 뒤 첫 수정 전에 `End` 를 보내야 한다(PC 커서를 끝으로).
+        var needsEndBeforeEdit = false
+        /// v0.3.4 — 지금 inputView 를 빈 화면으로 꺼 두었는지.
+        var virtualKeyboardOff = false
 
         init(session: DuckCastSession, focused: Binding<Bool>) {
             self.session = session
@@ -74,6 +104,17 @@ struct SystemKeyboardField: UIViewRepresentable {
                 guard let self = self, let field = field else { return }
                 self.focusIfNeeded(field, attempt: attempt + 1)
             }
+        }
+
+        /// v0.3.4 — PC 가 보낸 입력칸 글(`field.text`)로 필드를 채운다.
+        func applyPrefill(_ text: String?) {
+            guard let field = field else { return }
+            let value = text ?? ""
+            field.text = value
+            lastCommitted = value
+            needsEndBeforeEdit = !value.isEmpty
+            let end = field.endOfDocument
+            field.selectedTextRange = field.textRange(from: end, to: end)
         }
 
         @objc func editingChanged(_ textField: UITextField) {
@@ -107,6 +148,12 @@ struct SystemKeyboardField: UIViewRepresentable {
                 committed = text
             }
             if committed == lastCommitted { return }
+
+            // PC 입력칸 글을 불러온 뒤 처음 고칠 때 — PC 커서를 먼저 끝으로 옮긴다.
+            if needsEndBeforeEdit {
+                needsEndBeforeEdit = false
+                session.sendKey("End")
+            }
 
             let old = Array(lastCommitted)
             let new = Array(committed)
@@ -142,6 +189,7 @@ struct SystemKeyboardField: UIViewRepresentable {
             session.sendKey("Enter")
             textField.text = ""
             lastCommitted = ""
+            needsEndBeforeEdit = false
             return false
         }
 
@@ -157,21 +205,19 @@ struct SystemKeyboardField: UIViewRepresentable {
     }
 }
 
-/// v0.3.3 — 아이패드 키보드 바로 위에 붙는 글자 입력 바(`[키보드 열기]` 를 누르면 나타난다).
-/// ControlPanelView 의 `.safeAreaInset(edge: .bottom)` 에 놓여 키보드가 올라오면 키보드 바로 위에 붙는다.
+/// v0.3.3 — 글자 입력 바. v0.3.4 — 화면 아래 가운데에 뜨고(PlayerScreen), PC 입력칸을 누르면 그 글이 먼저 채워진다.
 struct KeyboardInputBar: View {
     @ObservedObject var session: DuckCastSession
-    @Binding var focused: Bool
+    @Binding var fieldFocused: Bool
+    var onClose: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            SystemKeyboardField(session: session, focused: $focused,
+            SystemKeyboardField(session: session, focused: $fieldFocused,
                                 placeholder: "PC로 보낼 글자 입력 (한글·Enter 가능)")
                 .frame(height: 38)
             Button {
-                focused = false
-                _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                    to: nil, from: nil, for: nil)
+                onClose()
             } label: {
                 Image(systemName: "keyboard.chevron.compact.down")
                     .font(.system(size: 18, weight: .semibold))
@@ -179,21 +225,21 @@ struct KeyboardInputBar: View {
                     .frame(width: 38, height: 38)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("키보드 닫기")
+            .accessibilityLabel("입력바 닫기")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color(.systemBackground))
-                .shadow(color: .black.opacity(0.12), radius: 6, y: -1)
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
         )
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
     }
 }
 
-/// 아이패드 외장 키보드(매직키보드 등)의 방향키·Esc·Tab 같은 특수 키를 PC로 보내기 위한 텍스트 필드.
+/// 아이패드 외장 키보드(매직키보드 · 블루투스 키보드)의 특수 키·조합키를 PC로 보내기 위한 텍스트 필드.
+/// v0.3.4 (#767) — 조합키(Ctrl+C/V/X/A/S/F/Z/Y·Ctrl+Shift+Z·Ctrl+Backspace·Alt+Tab·Shift/Ctrl+방향키·Home/End)를
+/// `UIKey.modifierFlags` 로 읽어 PC 규격(`{"t":"k","k":"Ctrl+C"}`)으로 보낸다. Cmd 는 Ctrl 로 바꾼다.
 final class DuckTextField: UITextField {
     var onHardwareKey: ((String) -> Void)?
 
@@ -201,7 +247,7 @@ final class DuckTextField: UITextField {
         var handled = false
         for press in presses {
             guard let key = press.key else { continue }
-            if let name = DuckTextField.serverKeyName(for: key.keyCode) {
+            if let name = DuckTextField.serverKeyName(for: key) {
                 onHardwareKey?(name)
                 handled = true
             }
@@ -211,7 +257,8 @@ final class DuckTextField: UITextField {
         }
     }
 
-    private static func serverKeyName(for usage: UIKeyboardHIDUsage) -> String? {
+    /// 일반 키(꾸밈 없는) — PC `KEYS` 에 있는 이름만.
+    private static func plainKeyName(for usage: UIKeyboardHIDUsage) -> String? {
         switch usage {
         case .keyboardLeftArrow: return "ArrowLeft"
         case .keyboardRightArrow: return "ArrowRight"
@@ -224,7 +271,56 @@ final class DuckTextField: UITextField {
         case .keyboardEnd: return "End"
         case .keyboardPageUp: return "PageUp"
         case .keyboardPageDown: return "PageDown"
+        case .keyboardF2: return "F2"
+        case .keyboardF5: return "F5"
+        case .keyboardF11: return "F11"
         default: return nil
         }
+    }
+
+    private static func letter(for usage: UIKeyboardHIDUsage) -> String? {
+        switch usage {
+        case .keyboardA: return "A"
+        case .keyboardC: return "C"
+        case .keyboardF: return "F"
+        case .keyboardS: return "S"
+        case .keyboardV: return "V"
+        case .keyboardX: return "X"
+        case .keyboardY: return "Y"
+        case .keyboardZ: return "Z"
+        default: return nil
+        }
+    }
+
+    /// v0.3.4 — 꾸밈 키(조합키)까지 보고 PC 가 받는 키 이름을 만든다. 없으면 nil(그대로 글자 입력).
+    static func serverKeyName(for key: UIKey) -> String? {
+        let flags = key.modifierFlags
+        let control = flags.contains(.control) || flags.contains(.command)   // Cmd → Ctrl
+        let shift = flags.contains(.shift)
+        let alt = flags.contains(.alternate)
+        let usage = key.keyCode
+        let plain = plainKeyName(for: usage)
+
+        if alt && usage == .keyboardTab { return "Alt+Tab" }
+
+        let arrows: Set<String> = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]
+        if control {
+            if usage == .keyboardBackspace { return "Ctrl+Backspace" }
+            if let plain = plain, arrows.contains(plain) {
+                return shift ? "Ctrl+Shift+\(plain)" : "Ctrl+\(plain)"
+            }
+            if let letter = letter(for: usage) {
+                if letter == "Z" && shift { return "Ctrl+Shift+Z" }
+                if shift { return nil }
+                if ["C", "X", "V", "A", "S", "F", "Z", "Y"].contains(letter) {
+                    return "Ctrl+\(letter)"
+                }
+            }
+            return nil
+        }
+        if shift, let plain = plain, arrows.contains(plain) {
+            return "Shift+\(plain)"
+        }
+        return plain
     }
 }

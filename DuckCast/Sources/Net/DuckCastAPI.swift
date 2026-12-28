@@ -8,6 +8,10 @@ enum DuckCastAPIError: LocalizedError {
     case denied(String, String)
     case http(Int, String)
     case network(String)
+    /// v0.3.4 · PC v0.10.3 — 밖 주소 문(`/outside/enter`)이 거절했다. `tries` 는 남은 기회(모르면 nil).
+    case outsideDenied(String, tries: Int?)
+    /// v0.3.4 — 밖 주소가 닫혔거나(410) token 이 만료됐다(401).
+    case outsideClosed(String)
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +19,18 @@ enum DuckCastAPIError: LocalizedError {
             return "주소를 만들지 못했어요."
         case .pinIncorrect:
             return "PIN이 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요."
+        case .outsideDenied(let message, let tries):
+            if let tries = tries {
+                if tries <= 0 {
+                    return "여러 번 틀려서 밖 주소가 닫혔어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요."
+                }
+                return "\(message) (남은 기회 \(tries)번)"
+            }
+            return message
+        case .outsideClosed(let message):
+            return message.isEmpty
+                ? "밖 주소가 닫혔어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요."
+                : message
         case .denied(let reason, let message):
             switch reason {
             case "full":
@@ -103,10 +119,10 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.3"
+    static let appVersion = "0.3.4"
 
     /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
-    /// 예: `DuckCast-iOS/0.3.3 (iPad)`
+    /// 예: `DuckCast-iOS/0.3.4 (iPad)`
     static let userAgent: String = {
         let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return "DuckCast-iOS/\(appVersion) (\(idiom))"
@@ -187,6 +203,78 @@ enum DuckCastAPI {
         }
     }
 
+    // MARK: - 밖 주소(PC v0.10.3 · #781 · #787)
+
+    /// `POST /outside/enter` — 8자 일회용 코드 + 화면 PIN 을 token 으로 바꾼다.
+    /// 요청 JSON `{"code","pin","key","name"}` (key 는 `/control-mode` 에 쓰는 그 열쇠).
+    /// 200 `{"ok","token","left","most"}` · 403 `tries` · 409 자리 없음 · 410 닫힘 · 503 송출/PIN 꺼짐.
+    struct OutsideEnterResult {
+        let token: String
+        let left: Int
+        let most: Int
+    }
+
+    static func outsideEnter(connection: DuckConnection) async throws -> OutsideEnterResult {
+        guard let url = connection.httpURL(path: "/outside/enter", includePin: false) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let body: [String: Any] = [
+            "code": connection.code,
+            "pin": connection.pin,
+            "key": ControlAuth.shared.keyHex,
+            "name": ControlAuth.shared.deviceName,
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DuckCastAPIError.network("응답이 없어요.")
+            }
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let message = json?["error"] as? String ?? ""
+            let tries: Int?
+            if let number = json?["tries"] as? NSNumber {
+                tries = number.intValue
+            } else if let text = json?["tries"] as? String {
+                tries = Int(text)
+            } else {
+                tries = nil
+            }
+            if http.statusCode == 200, let token = json?["token"] as? String, !token.isEmpty {
+                let left = (json?["left"] as? NSNumber)?.intValue ?? 0
+                let most = (json?["most"] as? NSNumber)?.intValue ?? 0
+                return OutsideEnterResult(token: token, left: left, most: most)
+            }
+            switch http.statusCode {
+            case 403:
+                throw DuckCastAPIError.outsideDenied(message.isEmpty ? "코드나 PIN이 맞지 않아요." : message, tries: tries)
+            case 409:
+                throw DuckCastAPIError.outsideDenied(message.isEmpty ? "지금 보고 있는 기기가 있어 자리가 없어요." : message, tries: nil)
+            case 410:
+                throw DuckCastAPIError.outsideClosed(message.isEmpty ? "닫힌 주소예요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요." : message)
+            case 503:
+                throw DuckCastAPIError.outsideDenied(message.isEmpty ? "PC에서 송출이나 PIN이 꺼져 있어요." : message, tries: nil)
+            default:
+                throw DuckCastAPIError.http(http.statusCode, message)
+            }
+        } catch let error as DuckCastAPIError {
+            throw error
+        } catch {
+            throw DuckCastAPIError.network(error.localizedDescription)
+        }
+    }
+
     static func parsePinCookie(_ response: HTTPURLResponse) -> String? {
         var headers: [String] = []
         for (key, value) in response.allHeaderFields {
@@ -239,7 +327,16 @@ enum DuckCastAPI {
             guard let http = response as? HTTPURLResponse else {
                 throw DuckCastAPIError.network("응답이 없어요.")
             }
-            if http.statusCode == 401 || http.statusCode == 403 {
+            if http.statusCode == 410 {
+                throw DuckCastAPIError.http(410, "주소가 닫혔어요.")
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.pinIncorrect
+            }
+            if http.statusCode == 403 {
                 if let denied = parseDenied(data), denied.reason != "pin" {
                     throw DuckCastAPIError.denied(denied.reason, denied.message)
                 }
@@ -288,7 +385,16 @@ enum DuckCastAPI {
             guard let http = response as? HTTPURLResponse else {
                 throw DuckCastAPIError.network("응답이 없어요.")
             }
-            if http.statusCode == 401 || http.statusCode == 403 {
+            if http.statusCode == 410 {
+                throw DuckCastAPIError.http(410, "주소가 닫혔어요.")
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.http(401, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 403 {
                 if let denied = parseDenied(data), denied.reason != "pin" {
                     throw DuckCastAPIError.denied(denied.reason, denied.message)
                 }

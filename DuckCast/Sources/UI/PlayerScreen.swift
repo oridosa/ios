@@ -3,15 +3,23 @@ import UIKit
 
 /// 영상 화면 + 도구.
 /// - 아이패드: 왼쪽 영상 + 오른쪽(우측) 접고 펼 수 있는 사이드바
-/// - 아이폰: 영상 위 컴팩트한 플로팅 버튼 + 도구 시트
+/// - 아이폰: 영상 위 플로팅 버튼 + 도구 시트
+///
+/// v0.3.4
+/// - 왼쪽 위에 **숨김 메뉴**(`새로고침 · 제어모드 · 마우스패드 · 잠금모드 · 대기모드 · 연결끊기`) 하나만 둔다.
+///   예전에는 이 버튼들이 화면·사이드바에 흩어져 있었다(#14·#16·#17).
+/// - 글자 입력 바는 화면 **아래 가운데**에 뜬다. PC 입력칸을 누르면(`typing:true`) 키보드는 안 올리고
+///   그 칸에 적혀 있던 글을 채운 입력바만 띄운다(블루투스 키보드가 붙어 있으면 바로 쳐진다).
 struct PlayerScreen: View {
     @EnvironmentObject var session: DuckCastSession
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var sidebarOpen = true
     @State private var showTools = false
+    /// v0.3.4 — 아래 가운데 글자 입력 바가 보이는지, 그 입력칸이 첫 응답자(키보드 연결)인지.
+    @State private var inputBarVisible = false
     @State private var keyboardFocused = false
-    /// 자동으로 띄운 키보드인지(사용자가 직접 연 키보드는 `typing:false` 에 닫지 않는다).
+    /// 자동으로 띄운 입력바인지(PC 가 글 쓰는 곳을 눌렀다고 알려 줄 때).
     @State private var keyboardAuto = false
 
     private var usesPadSidebar: Bool {
@@ -30,6 +38,16 @@ struct PlayerScreen: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             // v0.3.3 — 잠금모드 동안에는 아래 UI·영상 표면이 어떤 터치도 받지 않는다.
             .allowsHitTesting(!session.uiLocked)
+            // v0.3.4 — 글자 입력 바는 화면 아래 가운데.
+            .overlay(alignment: .bottom) {
+                if inputBarVisible {
+                    KeyboardInputBar(session: session, fieldFocused: $keyboardFocused, onClose: { closeInputBar() })
+                        .frame(maxWidth: usesPadSidebar ? 520 : .infinity)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, usesPadSidebar ? 14 : 84)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
         }
         .background(Color.black.ignoresSafeArea())
         .overlay(alignment: .top) { noticeOverlay }
@@ -49,26 +67,116 @@ struct PlayerScreen: View {
             }
         }
         .onReceive(session.$autoKeyboardShowTick) { _ in
-            // PC 커서가 글 쓰는 곳(IDC_IBEAM)이라 {"typing": true} 가 왔다 — 키보드를 자동으로 띄운다.
+            // PC 커서가 글 쓰는 곳(IDC_IBEAM)이라 {"typing": true} 가 왔다 —
+            // v0.3.4 · PC v0.10.3 — 키보드는 자동으로 올리지 않고, 아래 가운데 입력바에 적혀 있던 글을 채워 띄운다.
             guard session.controlEnabled else { return }
             if usesPadSidebar && !sidebarOpen {
                 withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
             }
             keyboardAuto = true
-            DispatchQueue.main.async {
-                keyboardFocused = true
-            }
+            withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = true }
+            // 블루투스 키보드가 붙어 있거나 가상키보드를 꺼 두었을 때만 입력칸에 포커스를 준다(하드웨어 키 입력용).
+            keyboardFocused = session.suppressVirtualKeyboard
         }
         .onReceive(session.$autoKeyboardHideTick) { _ in
-            // 글 쓰는 곳을 벗어났다 — 자동으로 띄운 키보드일 때만 닫는다.
-            if keyboardAuto && keyboardFocused {
+            // 글 쓰는 곳을 벗어났다 — 자동으로 띄운 입력바일 때만 닫는다.
+            if keyboardAuto {
                 keyboardAuto = false
+                withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = false }
                 keyboardFocused = false
             }
         }
-        .onChange(of: keyboardFocused) { focused in
-            if !focused { keyboardAuto = false }
+        .onChange(of: session.hardwareKeyboardConnected) { connected in
+            // 입력바가 떠 있을 때 블루투스 키보드가 붙으면 바로 하드웨어 키를 받게 한다.
+            if connected && inputBarVisible && !session.uiLocked {
+                keyboardFocused = true
+            }
         }
+    }
+
+    // MARK: - 입력바 · 잠금 · 메뉴
+
+    private func toggleInputBar() {
+        if inputBarVisible {
+            closeInputBar()
+            return
+        }
+        keyboardAuto = false
+        session.clearTypingPrefill()
+        withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = true }
+        keyboardFocused = true
+    }
+
+    private func closeInputBar() {
+        keyboardAuto = false
+        withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = false }
+        keyboardFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func lockNow() {
+        closeInputBar()
+        if showTools { showTools = false }
+        session.lockScreen()
+    }
+
+    /// v0.3.4 — 왼쪽 위 숨김 메뉴. 평소에는 작은 메뉴 버튼 하나만 보이고, 누르면 목록이 뜬다.
+    private var topMenu: some View {
+        Menu {
+            Button {
+                session.refreshAll()
+            } label: {
+                Label("새로고침", systemImage: "arrow.clockwise")
+            }
+            Button {
+                session.requestControl(on: !session.controlEnabled)
+            } label: {
+                Label(session.controlEnabled ? "제어 모드 끄기" : "제어 모드 켜기",
+                      systemImage: session.controlEnabled ? "hand.tap.fill" : "hand.tap")
+            }
+            Button {
+                session.touchpadMode.toggle()
+            } label: {
+                Label(session.touchpadMode ? "마우스 패드 끄기" : "마우스 패드 켜기",
+                      systemImage: "cursorarrow")
+            }
+            Button {
+                lockNow()
+            } label: {
+                Label("잠금모드", systemImage: "lock.fill")
+            }
+            Button {
+                closeInputBar()
+                session.goResting()
+            } label: {
+                Label("대기모드", systemImage: "pause.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                closeInputBar()
+                session.disconnect()
+            } label: {
+                Label("연결 끊기", systemImage: "xmark.circle")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 17, weight: .semibold))
+                if session.controlEnabled {
+                    Circle().fill(Color.green).frame(width: 7, height: 7)
+                }
+                if session.touchpadMode {
+                    Image(systemName: "cursorarrow")
+                        .font(.caption2.weight(.semibold))
+                }
+            }
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Capsule().fill(Color.black.opacity(0.55)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+        }
+        .accessibilityLabel("메뉴")
     }
 
     // MARK: - 알림 문구
@@ -90,12 +198,14 @@ struct PlayerScreen: View {
         HStack(spacing: 0) {
             VideoArea(showsTrackpadButtons: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topLeading) { padTopButtons }
+                .overlay(alignment: .topLeading) {
+                    topMenu.padding(12)
+                }
 
             if sidebarOpen {
                 Divider()
-                ControlPanelView(keyboardFocused: $keyboardFocused,
-                                 onManualKeyboard: { keyboardAuto = false },
+                ControlPanelView(inputBarVisible: $inputBarVisible,
+                                 onKeyboardButton: { toggleInputBar() },
                                  onCollapse: {
                                      withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = false }
                                  })
@@ -118,29 +228,6 @@ struct PlayerScreen: View {
         }
     }
 
-    private var padTopButtons: some View {
-        HStack(spacing: 8) {
-            FloatingIconButton(systemName: "chevron.left", label: "연결 끊기") {
-                keyboardFocused = false
-                session.disconnect()
-            }
-            FloatingIconButton(systemName: "arrow.clockwise", label: "새로고침") {
-                session.refreshAll()
-            }
-            FloatingIconButton(systemName: "hand.tap",
-                               label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
-                               active: session.controlEnabled) {
-                session.requestControl(on: !session.controlEnabled)
-            }
-            FloatingIconButton(systemName: "cursorarrow",
-                               label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
-                               active: session.touchpadMode) {
-                session.touchpadMode.toggle()
-            }
-        }
-        .padding(12)
-    }
-
     // MARK: - 아이폰: 플로팅 + 시트
 
     private var phoneLayout: some View {
@@ -154,11 +241,15 @@ struct PlayerScreen: View {
                 phoneBottomBar
             }
         }
-        .sheet(isPresented: $showTools, onDismiss: { keyboardFocused = false }) {
+        .sheet(isPresented: $showTools, onDismiss: { }) {
             NavigationStack {
-                ControlPanelView(keyboardFocused: $keyboardFocused,
-                                 onManualKeyboard: { keyboardAuto = false },
-                                 onLockRequested: { showTools = false })
+                ControlPanelView(inputBarVisible: $inputBarVisible,
+                                 onKeyboardButton: {
+                                     showTools = false
+                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                         toggleInputBar()
+                                     }
+                                 })
                     .background(Color(.secondarySystemBackground))
                     .navigationTitle("덕캐스트 도구")
                     .navigationBarTitleDisplayMode(.inline)
@@ -175,13 +266,7 @@ struct PlayerScreen: View {
 
     private var phoneTopBar: some View {
         HStack(spacing: 8) {
-            FloatingIconButton(systemName: "chevron.left", label: "연결 끊기") {
-                keyboardFocused = false
-                session.disconnect()
-            }
-            FloatingIconButton(systemName: "arrow.clockwise", label: "새로고침") {
-                session.refreshAll()
-            }
+            topMenu
             Spacer(minLength: 0)
             if session.status.isConnected {
                 Text(session.status.text)
@@ -201,18 +286,7 @@ struct PlayerScreen: View {
             if session.touchpadMode {
                 TrackpadClickButtons()
             }
-            // v0.3.3 — 글자 입력 칸은 키보드 바로 위 입력 바(ControlPanelView 의 safeAreaInset)로 옮겼다.
             HStack(spacing: 8) {
-                FloatingIconButton(systemName: "hand.tap",
-                                   label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
-                                   active: session.controlEnabled) {
-                    session.requestControl(on: !session.controlEnabled)
-                }
-                FloatingIconButton(systemName: "cursorarrow",
-                                   label: session.touchpadMode ? "마우스 패드 ON" : "마우스 패드",
-                                   active: session.touchpadMode) {
-                    session.touchpadMode.toggle()
-                }
                 if !session.touchpadMode {
                     FloatingIconButton(systemName: "cursorarrow.click",
                                        label: session.rightClickMode ? "우클릭 ON" : "우클릭",

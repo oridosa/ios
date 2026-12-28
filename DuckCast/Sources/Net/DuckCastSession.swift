@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import AVFoundation
 import Combine
+import GameController
 
 enum SessionStatus: Equatable {
     case idle
@@ -81,8 +82,23 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var bufferTargetMS = 0
     @Published var windows: [PCWindow] = []
     @Published var windowsLoaded = false
+    /// v0.3.4 · PC v0.10.3 — 한 번에 고를 수 있는 창 수(`/windows.max`, 기본 2)와 고른 차례·소리 창.
+    @Published var windowMax = 2
+    @Published var selectedWindowIDs: [String] = []
+    @Published var soundWindowID: String?
     /// 새로고침 버튼을 누를 때마다 하나씩 오른다 — 사이드바의 재생목록 카드가 이걸 보고 다시 불러온다.
     @Published var refreshTick = 0
+
+    // v0.3.4 — 영상 모드(부드러운/즉각)·가상키보드 끄기·블루투스 키보드·PC 입력칸 글
+    /// 기본값은 부드러운 영상 모드(인덕 님 결정). UserDefaults 에 기억한다.
+    @Published var streamMode: StreamMode = .smooth
+    /// 가상키보드 끄기 버튼(블루투스 키보드를 쓸 때 화면 키보드가 안 올라오게).
+    @Published var virtualKeyboardOff: Bool = false
+    /// `GCKeyboard.coalesced != nil` — 블루투스 키보드가 붙어 있는지.
+    @Published var hardwareKeyboardConnected: Bool = false
+    /// PC 가 같은 소켓으로 보낸 `{"typing":true,"field":{"text":"…"}}` 를 입력바에 비추기 위한 값.
+    @Published var typingPromptTick = 0
+    @Published var typingPrefill: String? = nil
 
     // v0.3.3 · PC v0.10.2 — PC 에서 복사한 링크(`GET /api/clipboard`)
     @Published var clipItems: [PCClipItem] = []
@@ -140,6 +156,10 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var pendingSeekTarget: Double?
     private var lastOpenedHLSURL: String?
     private var audioObservers: [NSObjectProtocol] = []
+    private var statsTimer: Timer?
+    private var hardwareObservers: [NSObjectProtocol] = []
+    /// v0.3.4 — 밖 주소가 닫혔다는 안내를 한 번만 하기 위한 표시.
+    private var outsideClosedHandled = false
 
     override init() {
         super.init()
@@ -161,14 +181,69 @@ final class DuckCastSession: NSObject, ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] active in self?.mediaActive = active }
             .store(in: &bag)
+        // v0.3.4 — 저장해 둔 영상 모드·가상키보드 설정.
+        if let saved = UserDefaults.standard.string(forKey: "duckcast.stream.mode"),
+           let mode = StreamMode(rawValue: saved) {
+            streamMode = mode
+        }
+        virtualKeyboardOff = UserDefaults.standard.bool(forKey: "duckcast.virtualKeyboardOff")
+        player.setMode(streamMode)
         externalDisplay.start(session: self)
         installAudioObservers()
+        installHardwareKeyboardObservers()
     }
 
     deinit {
         for observer in audioObservers {
             NotificationCenter.default.removeObserver(observer)
         }
+        for observer in hardwareObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - v0.3.4 설정 · 블루투스 키보드
+
+    /// 가상키보드를 끌지(수동으로 껐거나 블루투스 키보드가 붙어 있을 때).
+    var suppressVirtualKeyboard: Bool { virtualKeyboardOff || hardwareKeyboardConnected }
+
+    func setVirtualKeyboardOff(_ on: Bool) {
+        if virtualKeyboardOff != on { virtualKeyboardOff = on }
+        UserDefaults.standard.set(on, forKey: "duckcast.virtualKeyboardOff")
+    }
+
+    func setStreamMode(_ newMode: StreamMode) {
+        guard streamMode != newMode else { return }
+        streamMode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: "duckcast.stream.mode")
+        player.setMode(newMode)
+        if status.isConnected && pcState.mode != "media" {
+            // PC 가 보는 기기마다 모드를 정하므로 소켓을 새 모드로 다시 붙인다.
+            reopenSocketAfterRestart()
+        }
+        showNotice(newMode == .smooth ? "부드러운 영상 모드로 바꿨어요" : "즉각 모드로 바꿨어요")
+    }
+
+    private func installHardwareKeyboardObservers() {
+        refreshHardwareKeyboard()
+        let center = NotificationCenter.default
+        hardwareObservers.append(center.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshHardwareKeyboard()
+        })
+        hardwareObservers.append(center.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshHardwareKeyboard()
+        })
+    }
+
+    private func refreshHardwareKeyboard() {
+        let connected = GCKeyboard.coalesced != nil
+        if hardwareKeyboardConnected != connected { hardwareKeyboardConnected = connected }
+    }
+
+    /// PC 입력칸을 눌러 받은 기존 글을 지우고 빈 입력바로 연다(수동으로 [키보드 열기] 를 눌렀을 때).
+    func clearTypingPrefill() {
+        typingPrefill = nil
+        typingPromptTick += 1
     }
 
     /// v0.3.3 — 오디오 세션 중단(전화·시리 등)·출력 경로 변경(에어팟·스피커) 복구.
@@ -203,8 +278,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         guard !intentionalDisconnect, connection != nil else { return }
         let raw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
         guard let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        // v0.3.4 (#767 P2) — 새 기기 연결·뽑힘에서만 다시 잡는다. categoryChange 까지 받으면 다시 잡기가 알림을 또 불러 고리가 생긴다.
         switch reason {
-        case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange, .categoryChange:
+        case .newDeviceAvailable, .oldDeviceUnavailable:
             configureAudioSession()
             player.recoverAudio()
         default:
@@ -216,9 +292,20 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     func connect(_ connection: DuckConnection) {
         disconnectInternal(resetPlayer: true)
+        // v0.3.4 — 집 안 PC 로 연결하면 저장해 둔 밖 주소 세션은 지운다(밖 주소는 그것 하나만 기억).
+        if !connection.isOutside {
+            OutsideSessionStore.clear()
+        }
         self.connection = connection
         self.status = .connecting
         self.pcState = PCState()
+        self.outsideClosedHandled = false
+        self.windowMax = 2
+        self.selectedWindowIDs = []
+        self.soundWindowID = nil
+        self.typingPrefill = nil
+        self.typingPromptTick += 1
+        self.player.setMode(streamMode)
         self.videoSize = .zero
         self.hasAudio = false
         self.windows = []
@@ -271,10 +358,18 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     func disconnect(requestScan: Bool = false) {
         let shouldScan = requestScan
+        // v0.3.4 — 사용자가 직접 연결을 끊으면 기억한 밖 주소 세션도 지운다(다음 실행에 자동으로 안 붙게).
+        OutsideSessionStore.clear()
         disconnectInternal(resetPlayer: true)
         connection = nil
         status = .idle
         pcState = PCState()
+        outsideClosedHandled = false
+        windowMax = 2
+        selectedWindowIDs = []
+        soundWindowID = nil
+        typingPrefill = nil
+        typingPromptTick += 1
         videoSize = .zero
         hasAudio = false
         windows = []
@@ -349,35 +444,77 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func startConnection(_ connection: DuckConnection) async {
         do {
-            let token = try await DuckCastAPI.login(connection: connection)
+            let token: String?
+            if connection.isOutside {
+                if let saved = connection.token, !saved.isEmpty {
+                    // v0.3.4 (#787) — 이미 들어간 밖 주소. 저장해 둔 token 으로 로그인 없이 다시 붙는다.
+                    token = saved
+                } else {
+                    let entered = try await DuckCastAPI.outsideEnter(connection: connection)
+                    token = entered.token
+                    // v0.3.4 (#787) — 주소와 token 은 키체인(ThisDeviceOnly)에만 둔다(최근 연결 목록에는 안 남김).
+                    OutsideSessionStore.save(host: connection.host, token: entered.token,
+                                             left: entered.left, most: entered.most)
+                }
+            } else {
+                token = try await DuckCastAPI.login(connection: connection)
+            }
             let state = try await DuckCastAPI.fetchState(connection: connection, token: token,
                                                          query: currentStateQuery())
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.intentionalDisconnect, self.connection == connection else { return }
+                guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
                 self.token = token
+                if connection.isOutside { self.connection?.token = token }
                 self.applyState(state)
-                self.openSocket(connection: connection, token: token)
+                self.openSocket(connection: self.connection ?? connection, token: token)
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.intentionalDisconnect, self.connection == connection else { return }
+                guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
+                if connection.isOutside, DuckCastSession.isOutsideClosed(error) {
+                    self.handleOutsideClosed((error as? DuckCastAPIError)?.errorDescription, connectionID: connection.id)
+                    return
+                }
                 self.handleConnectFailure(error)
             }
         }
+    }
+
+    /// v0.3.4 — 밖 주소가 닫혔거나(410) token 이 만료됐다(401·시간 다 됨).
+    private static func isOutsideClosed(_ error: Error) -> Bool {
+        guard let api = error as? DuckCastAPIError else { return false }
+        switch api {
+        case .outsideClosed:
+            return true
+        case .http(let code, _):
+            return code == 401 || code == 410
+        default:
+            return false
+        }
+    }
+
+    /// v0.3.4 (#787) — 밖 주소가 끝나면 키체인의 주소·token 을 바로 지우고 안내한다.
+    private func handleOutsideClosed(_ message: String? = nil, connectionID: UUID? = nil) {
+        if let connectionID = connectionID, connection?.id != connectionID, connection != nil { return }
+        guard !outsideClosedHandled else { return }
+        outsideClosedHandled = true
+        OutsideSessionStore.clear()
+        connection?.token = nil
+        fail(message ?? "밖 주소가 닫혔어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
     }
 
     private func handleConnectFailure(_ error: Error) {
         let message = DuckCastSession.describe(error)
         if let apiError = error as? DuckCastAPIError {
             switch apiError {
-            case .pinIncorrect, .badURL:
+            case .pinIncorrect, .badURL, .outsideClosed, .outsideDenied:
                 fail(message)
                 return
             case .denied:
                 // full·kicked·wrong_pin 등 PC 가 알려 준 까닭을 그대로 보여 준다.
                 fail(message)
                 return
-            case .http(let code, _) where code == 401 || code == 403 || code == 429:
+            case .http(let code, _) where code == 401 || code == 403 || code == 410 || code == 429:
                 fail(message)
                 return
             default:
@@ -428,7 +565,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func openSocket(connection: DuckConnection, token: String?) {
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsSession?.invalidateAndCancel()
-        guard let url = connection.webSocketURL(page: pageId, token: token) else {
+        // v0.3.4 · PC v0.10.3 — `/state.api.modes == 1` 이면 보는 기기가 고른 모드를 싣는다.
+        let modeParam = pcState.hasStreamModes ? streamMode.rawValue : nil
+        guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam) else {
             fail("주소를 만들지 못했어요.")
             return
         }
@@ -512,9 +651,16 @@ final class DuckCastSession: NSObject, ObservableObject {
             DispatchQueue.main.async { self.showNotice(error) }
         }
         if let typing = object["typing"] as? Bool {
+            // v0.3.4 · PC v0.10.3 — `{"typing":true,"field":{"text":"…"}}` 이면 입력바에 그 글을 채운다.
+            var fieldText: String? = nil
+            if let field = object["field"] as? [String: Any], let text = field["text"] as? String {
+                fieldText = text
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if typing {
+                    self.typingPrefill = fieldText
+                    self.typingPromptTick += 1
                     if self.controlEnabled { self.autoKeyboardShowTick += 1 }
                 } else {
                     self.autoKeyboardHideTick += 1
@@ -559,11 +705,35 @@ final class DuckCastSession: NSObject, ObservableObject {
             self?.pollState()
         }
         pollTimer = timer
+        // v0.3.4 · PC v0.10.3 (#776) — 5초마다 재생 숫자 `{"t":"st", …}` 를 보낸다.
+        let stats = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.sendStatsIfNeeded()
+        }
+        statsTimer = stats
     }
 
     private func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
+        statsTimer?.invalidate()
+        statsTimer = nil
+    }
+
+    /// v0.3.4 — PC v0.10.3 진단 통계. 제어 모드가 꺼져 있어도 PC 가 받는다.
+    private func sendStatsIfNeeded() {
+        guard !intentionalDisconnect, status.isConnected, pcState.hasStreamStats, let task = wsTask else { return }
+        let s = player.snapshotStats()
+        let command: [String: Any] = [
+            "t": "st",
+            "buffer_ms": s.bufferMS,
+            "target_ms": s.targetMS,
+            "stalls": s.stalls,
+            "flushes": s.flushes,
+            "rate_changes": s.rateChanges,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: command),
+              let text = String(data: data, encoding: .utf8) else { return }
+        task.send(.string(text)) { _ in }
     }
 
     /// `/state` 에 함께 보내는 재생 정보(v0.10.0 자동 화질·HLS).
@@ -588,10 +758,19 @@ final class DuckCastSession: NSObject, ObservableObject {
         let token = self.token
         let query = currentStateQuery()
         Task { [weak self] in
-            guard let state = try? await DuckCastAPI.fetchState(connection: connection, token: token, query: query) else { return }
-            DispatchQueue.main.async {
-                guard let self = self, self.connection == connection, !self.intentionalDisconnect else { return }
-                self.applyState(state)
+            do {
+                let state = try await DuckCastAPI.fetchState(connection: connection, token: token, query: query)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection?.id == connection.id, !self.intentionalDisconnect else { return }
+                    self.applyState(state)
+                }
+            } catch {
+                guard connection.isOutside, DuckCastSession.isOutsideClosed(error) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.connection?.id == connection.id, !self.intentionalDisconnect else { return }
+                    let message = (error as? DuckCastAPIError)?.errorDescription
+                    self.handleOutsideClosed(message, connectionID: connection.id)
+                }
             }
         }
     }
@@ -626,7 +805,18 @@ final class DuckCastSession: NSObject, ObservableObject {
         // v0.3.3 — PC 영상(media)을 AVPlayer 로 보는 동안 실시간 스트림 소리는 음소거(PC 소리 겹침 방지).
         player.setMediaMuted(state.mode == "media")
 
-        // ── 지금 재생 중인 영상 URL 추적(앱이 시작했거나 클립보드·기억한 제목으로 찾음) ──
+        // v0.3.4 · PC v0.10.3 — 밖 주소: 남은 시간을 키체인에 적어 두고, 다 되면 바로 지우고 안내한다.
+        if state.outsideMost > 0 || state.outsideLeft > 0 {
+            if connection?.isOutside == true {
+                if state.outsideLeft <= 0 {
+                    handleOutsideClosed("밖 주소 시간이 다 됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                    return
+                }
+                OutsideSessionStore.touch(left: state.outsideLeft, most: state.outsideMost)
+            }
+        }
+
+        // ── 지금 재생 중인 영상 URL 추적(PC v0.10.3 `/state.source` → 앱이 시작했거나 클립보드·기억한 제목) ──
         if state.mode == "media" {
             if state.hasClipboardAPI && !clipLoaded && !clipLoading {
                 refreshClipboard(silent: true)
@@ -647,6 +837,13 @@ final class DuckCastSession: NSObject, ObservableObject {
             } else if currentPlayURL.isEmpty, !state.title.isEmpty {
                 currentPlayURL = matchClipURL(for: state.title)
             }
+            // v0.3.4 (#2) — PC 가 지금 트는 링크 주소를 직접 내려 준다(`source.url`). 파일이면 url 이 빈칸.
+            if !state.sourceURL.isEmpty {
+                if currentPlayURL != state.sourceURL { currentPlayURL = state.sourceURL }
+                if !state.title.isEmpty { rememberURL(state.sourceURL, title: state.title) }
+                pendingPlayURL = nil
+                pendingBasePlayId = -1
+            }
             if pendingPlayURL == nil, !currentPlayURL.isEmpty, !state.title.isEmpty {
                 rememberURL(currentPlayURL, title: state.title)
             }
@@ -656,7 +853,9 @@ final class DuckCastSession: NSObject, ObservableObject {
             if previousMode == "media" {
                 // v0.3.3 — VOD(AVPlayer) → 실시간 PC 화면: 오디오 세션을 다시 켜고
                 // 스트림 소켓을 새로 붙여 소리가 먹통이던 문제를 고친다.
+                // v0.3.4 — 음소거 풀고 최근 소리 조각(recentAudio)도 새로 채운다.
                 configureAudioSession()
+                player.recoverAudio()
                 reopenSocketAfterRestart()
             }
         }
@@ -1179,7 +1378,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             send(["t": "c", "x": x, "y": y, "b": "right"])
         } else {
             // v0.10.0 — 글 쓰는 곳을 눌렀는지 PC 가 같은 소켓으로 {"typing": true} 로 알려 준다.
-            send(["t": "c", "x": x, "y": y, "b": "left", "kb": 1])
+            // v0.3.4 · PC v0.10.3 — `kb:2` 면 그 입력칸에 적혀 있던 글까지 `field.text` 로 함께 받는다.
+            send(["t": "c", "x": x, "y": y, "b": "left", "kb": 2])
         }
     }
 
@@ -1194,17 +1394,17 @@ final class DuckCastSession: NSObject, ObservableObject {
         guard !uiLocked else { return }
         noteUserInteraction()
         guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
-        send(["t": "u", "x": x, "y": y, "b": "left", "kb": 1])
+        send(["t": "u", "x": x, "y": y, "b": "left", "kb": 2])
     }
 
-    func wheel(dx: Double, dy: Double) {
+    func wheel(dx: Double, dy: Double, fine: Bool = false) {
         guard !uiLocked else { return }
         noteUserInteraction()
         guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
         if abs(dy) >= abs(dx) {
-            send(["t": "w", "dy": dy])
+            send(fine ? ["t": "w", "dy": dy, "fine": 1] : ["t": "w", "dy": dy])
         } else {
-            send(["t": "w", "dx": dx])
+            send(fine ? ["t": "w", "dx": dx, "fine": 1] : ["t": "w", "dx": dx])
         }
     }
 
@@ -1223,8 +1423,14 @@ final class DuckCastSession: NSObject, ObservableObject {
             showNotice(controlHint())
             return
         }
-        let chunk = String(text.prefix(200))
-        send(["t": "s", "s": chunk])
+        // PC `TEXT_LIMIT` 는 200자씩 — 긴 글은 200자씩 나눠 보낸다.
+        let full = String(text.prefix(500))
+        var start = full.startIndex
+        while start < full.endIndex {
+            let end = full.index(start, offsetBy: 200, limitedBy: full.endIndex) ?? full.endIndex
+            send(["t": "s", "s": String(full[start..<end])])
+            start = end
+        }
     }
 
     // MARK: - 보낼 것 고르기(v0.9.0 /windows)
@@ -1242,7 +1448,26 @@ final class DuckCastSession: NSObject, ObservableObject {
                     let ok = json["ok"] as? Bool ?? false
                     self.windowsLoaded = true
                     if ok {
-                        self.windows = PCWindow.list(from: json)
+                        let list = PCWindow.list(from: json)
+                        self.windows = list
+                        // v0.3.4 · PC v0.10.3 — `max` (없으면 옛 PC 판이라 2개).
+                        if let maxValue = (json["max"] as? NSNumber)?.intValue, maxValue > 0 {
+                            self.windowMax = maxValue
+                        } else {
+                            self.windowMax = 2
+                        }
+                        // 지금 보내고 있는 창이 있으면 그 차례를 골라 둔 상태로 맞춘다.
+                        let sent = list.filter { ($0.sent ?? 0) > 0 }.sorted { ($0.sent ?? 0) < ($1.sent ?? 0) }
+                        if !sent.isEmpty {
+                            self.selectedWindowIDs = sent.map { $0.id }
+                            self.soundWindowID = list.first(where: { $0.sound })?.id ?? sent.first?.id
+                        } else {
+                            let ids = Set(list.map { $0.id })
+                            self.selectedWindowIDs = self.selectedWindowIDs.filter { ids.contains($0) }
+                            if let sound = self.soundWindowID, !self.selectedWindowIDs.contains(sound) {
+                                self.soundWindowID = self.selectedWindowIDs.first
+                            }
+                        }
                     } else {
                         self.windows = []
                         if !quiet {
@@ -1256,6 +1481,72 @@ final class DuckCastSession: NSObject, ObservableObject {
                     self?.windowsLoaded = true
                     self?.windows = []
                     if !quiet { self?.showNotice(DuckCastSession.describe(error)) }
+                }
+            }
+        }
+    }
+
+    // MARK: - v0.3.4 — 창 여러 개 고르기(최대 4개 · PC v0.10.3)
+
+    func toggleWindowSelection(_ id: String) {
+        guard !uiLocked else { return }
+        if let index = selectedWindowIDs.firstIndex(of: id) {
+            selectedWindowIDs.remove(at: index)
+            if soundWindowID == id {
+                soundWindowID = selectedWindowIDs.first
+            }
+            return
+        }
+        if selectedWindowIDs.count >= windowMax {
+            showNotice("창은 \(windowMax)개까지 고를 수 있어요.")
+            return
+        }
+        selectedWindowIDs.append(id)
+        if soundWindowID == nil || !(selectedWindowIDs.contains(soundWindowID ?? "")) {
+            soundWindowID = selectedWindowIDs.first
+        }
+    }
+
+    func setSoundWindow(_ id: String) {
+        guard selectedWindowIDs.contains(id) else { return }
+        soundWindowID = id
+    }
+
+    func sendSelectedWindows() {
+        let ids = selectedWindowIDs
+        guard !ids.isEmpty else {
+            showNotice("보낼 창을 먼저 골라 주세요.")
+            return
+        }
+        chooseWindow("pick", ids: ids, soundID: soundWindowID)
+    }
+
+    /// v0.3.4 — PC 화면 송출 설정(`POST /screen-settings`: res·fps·quality).
+    func setScreenSetting(_ key: String, _ value: String) {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/screen-settings",
+                                                      form: [key: value], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection?.id == connection.id else { return }
+                    if json["ok"] as? Bool ?? false {
+                        if let screen = json["screen"] as? [String: Any] {
+                            var state = self.pcState
+                            PCState.applyScreen(screen, to: &state)
+                            self.pcState = state
+                        }
+                        if let text = json["text"] as? String, !text.isEmpty { self.showNotice(text) }
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        self.showNotice(json["error"] as? String ?? "PC 화면 설정을 바꾸지 못했어요.")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showNotice(DuckCastSession.describe(error))
                 }
             }
         }
@@ -1345,20 +1636,16 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
-    func chooseWindow(_ how: String, id: String = "") {
+    func chooseWindow(_ how: String, id: String = "", ids: [String] = [], soundID: String? = nil) {
         guard !uiLocked, let connection = connection else { return }
         let token = self.token
         // v0.3.3 · PC v0.10.2 — 영상 재생 중 전체 화면·창 고르기(영상 플레이어를 닫고 바로 전환).
+        // v0.3.4 — 영상 중이면 먼저 PIN 만으로 `/view-link d=screen` (허락 불필요).
         let switchingFromMedia = pcState.mode == "media" && (how == "full" || how == "pick")
-        let canDirect = pcState.controlWindows
+        let controlOn = controlEnabled
         Task { [weak self] in
             do {
-                var form = ["d": how]
-                if !id.isEmpty {
-                    form["w"] = id
-                }
-                if switchingFromMedia && !canDirect {
-                    // 구형 PC(v0.10.1) — 영상 중에는 /windows 가 막혀 있어 먼저 /view-link 로 화면으로 돌린다.
+                if switchingFromMedia {
                     let screen = try await DuckCastAPI.post(connection: connection, path: "/view-link",
                                                             form: ["d": "screen"], token: token)
                     if !(screen["ok"] as? Bool ?? false) {
@@ -1366,25 +1653,48 @@ final class DuckCastSession: NSObject, ObservableObject {
                         DispatchQueue.main.async { [weak self] in self?.showNotice(message) }
                         return
                     }
-                    DispatchQueue.main.async { [weak self] in self?.closeMediaForScreenSwitch() }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.closeMediaForScreenSwitch()
+                        self?.pollState()
+                        self?.pollStateBurst()
+                    }
+                    if how == "full" {
+                        // 영상 재생 중 [PC 전체 화면] — 제어가 꺼져 있으면 /windows 없이 바로 PC 화면으로 복귀한다.
+                        // 제어가 켜져 있을 때만 /windows d=full 로 전체 화면 범위를 맞춘다.
+                        if controlOn {
+                            let json = try await DuckCastAPI.post(connection: connection, path: "/windows",
+                                                                  form: ["d": "full"], token: token)
+                            DispatchQueue.main.async { [weak self] in
+                                self?.handleWindowResult(json, switchingFromMedia: false)
+                            }
+                        } else {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.showNotice("PC 화면으로 돌아왔어요")
+                            }
+                        }
+                        return
+                    }
+                    if !controlOn {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self else { return }
+                            self.showNotice(self.controlHint())
+                        }
+                        return
+                    }
+                }
+                var form = ["d": how]
+                if !ids.isEmpty {
+                    form["w"] = ids.joined(separator: ",")
+                    if ids.count > 1, let sound = soundID, ids.contains(sound) {
+                        form["sound"] = sound
+                    }
+                } else if !id.isEmpty {
+                    form["w"] = id
                 }
                 let json = try await DuckCastAPI.post(connection: connection, path: "/windows",
                                                       form: form, token: token)
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if json["ok"] as? Bool ?? false {
-                        if switchingFromMedia { self.closeMediaForScreenSwitch() }
-                        if let text = json["text"] as? String, !text.isEmpty {
-                            self.showNotice(text)
-                        }
-                        self.pollState()
-                        self.pollStateBurst()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            self.refreshWindows()
-                        }
-                    } else {
-                        self.showNotice(json["error"] as? String ?? "바꾸지 못했어요.")
-                    }
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleWindowResult(json, switchingFromMedia: switchingFromMedia)
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
@@ -1392,6 +1702,112 @@ final class DuckCastSession: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    private func handleWindowResult(_ json: [String: Any], switchingFromMedia: Bool) {
+        if json["ok"] as? Bool ?? false {
+            if switchingFromMedia { closeMediaForScreenSwitch() }
+            if let text = json["text"] as? String, !text.isEmpty {
+                showNotice(text)
+            }
+            pollState()
+            pollStateBurst()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.refreshWindows()
+            }
+        } else {
+            showNotice(json["error"] as? String ?? "바꾸지 못했어요.")
+        }
+    }
+
+    /// v0.3.4 — 대기모드(PC 가 창을 PC 로 돌려보낸 쉬는 상태로).
+    /// 영상 재생 중이면 먼저 PIN 만으로 영상을 멈추고 PC 화면으로 돌아간다.
+    /// PC v0.10.3 은 보내던 창이 있어야 대기모드로 가므로, PC 전체 화면이면(보내는 창 없음)
+    /// 첫 창을 잠깐 고른 뒤 바로 돌려보내 대기모드로 만든다.
+    func goResting() {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        let wasMedia = pcState.mode == "media"
+        let controlOn = controlEnabled
+        Task { [weak self] in
+            do {
+                if wasMedia {
+                    let screen = try await DuckCastAPI.post(connection: connection, path: "/view-link",
+                                                            form: ["d": "screen"], token: token)
+                    if !(screen["ok"] as? Bool ?? false) {
+                        let message = screen["error"] as? String ?? "영상 재생을 멈추지 못했어요."
+                        DispatchQueue.main.async { [weak self] in self?.showNotice(message) }
+                        return
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.closeMediaForScreenSwitch()
+                        self?.pollState()
+                        self?.pollStateBurst()
+                    }
+                }
+                if !controlOn {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
+                        self.showNotice(self.controlHint())
+                    }
+                    return
+                }
+                let list = try await DuckCastAPI.post(connection: connection, path: "/windows",
+                                                      form: ["d": "list"], token: token)
+                if list["ok"] as? Bool ?? false {
+                    if list["resting"] as? Bool ?? false {
+                        DispatchQueue.main.async { [weak self] in self?.showNotice("이미 대기 모드예요") }
+                        return
+                    }
+                    if list["sending"] as? Bool ?? true {
+                        let back = try await DuckCastAPI.post(connection: connection, path: "/windows",
+                                                              form: ["d": "back"], token: token)
+                        DispatchQueue.main.async { [weak self] in
+                            self?.handleWindowResult(back, switchingFromMedia: false)
+                        }
+                        return
+                    }
+                    let rows = PCWindow.list(from: list)
+                    guard let pick = rows.first(where: { !$0.small }) ?? rows.first else {
+                        DispatchQueue.main.async { [weak self] in self?.showNotice("대기 모드로 돌려보낼 창이 없어요.") }
+                        return
+                    }
+                    let chosen = try await DuckCastAPI.post(connection: connection, path: "/windows",
+                                                            form: ["d": "pick", "w": pick.id], token: token)
+                    guard chosen["ok"] as? Bool ?? false else {
+                        let message = chosen["error"] as? String ?? "대기 모드로 전환하지 못했어요."
+                        DispatchQueue.main.async { [weak self] in self?.showNotice(message) }
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    let back = try await DuckCastAPI.post(connection: connection, path: "/windows",
+                                                          form: ["d": "back"], token: token)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleWindowResult(back, switchingFromMedia: false)
+                    }
+                } else {
+                    let message = list["error"] as? String ?? "대기 모드로 전환하지 못했어요."
+                    DispatchQueue.main.async { [weak self] in self?.showNotice(message) }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    // MARK: - v0.3.4 (#787) — 앱을 다시 켤 때 밖 주소로 자동 연결
+
+    /// 키체인에 유효한 밖 주소 세션이 있으면 바로 연결한다(만료됐으면 바로 지운다).
+    func restoreOutsideIfNeeded() {
+        guard connection == nil, status == .idle else { return }
+        guard let saved = OutsideSessionStore.load() else { return }
+        if saved.remaining <= 5 {
+            OutsideSessionStore.clear()
+            return
+        }
+        connect(saved.connection)
     }
 
     /// 영상 재생 중 전체 화면·창으로 바꿀 때 — 플레이어를 바로 닫고, 이 HLS 가 다시 열리지 않게 막는다.

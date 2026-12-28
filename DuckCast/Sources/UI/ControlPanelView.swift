@@ -1,6 +1,7 @@
 import SwiftUI
+import UIKit
 
-/// 카드 한 칸(제목 + 내용) 껍데기.
+/// 카드 한 칸(제목 + 내용) 껍데기. (v0.3.4 — 대부분의 카드는 오른쪽 위 컴팩트 탭이 있는 `CompactCard` 를 쓴다.)
 struct PanelCard<Content: View>: View {
     let title: String
     let systemImage: String
@@ -27,6 +28,7 @@ struct PanelCard<Content: View>: View {
 }
 
 /// v0.3.3 — 컴팩트 탭(접기/펼치기) 카드 껍데기. 제목 줄을 누르면 내용을 접거나 편다.
+/// v0.3.4 (#10) — 모든 카드가 이 모양을 쓴다: 접기 탭은 늘 **오른쪽 위**.
 struct CompactCard<Content: View>: View {
     let title: String
     let systemImage: String
@@ -80,13 +82,14 @@ struct CompactCard<Content: View>: View {
 }
 
 /// 아이패드 오른쪽 사이드바와 아이폰 도구 시트가 함께 쓰는 패널 내용.
+///
+/// v0.3.4 — 왼쪽 위 숨김 메뉴로 `새로고침·제어모드·마우스패드·잠금모드·대기모드·연결끊기` 가 옮겨 가서
+/// 여기 위쪽 도구 모음은 한 줄(`덕캐스트 도구   접기`)로 줄였다.
 struct ControlPanelView: View {
     @EnvironmentObject var session: DuckCastSession
-    @Binding var keyboardFocused: Bool
-    var onManualKeyboard: (() -> Void)? = nil
+    @Binding var inputBarVisible: Bool
+    var onKeyboardButton: (() -> Void)? = nil
     var onCollapse: (() -> Void)? = nil
-    /// v0.3.3 — 잠금모드를 켰을 때 시트(아이폰)를 닫기 위해 부른다.
-    var onLockRequested: (() -> Void)? = nil
     @State private var showFiles = false
     /// v0.3.3 — 재생목록 모델을 클립보드 카드와 영상 바로 재생 카드가 함께 쓴다.
     @StateObject private var playlistModel = MediaPlaylistModel()
@@ -94,34 +97,25 @@ struct ControlPanelView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                // v0.3.1 — 맨 위 [새로고침]: 스트림(WebSocket) 재연결 + PC `/state`·창 목록·재생목록 즉시 다시 불러오기.
+                // v0.3.4 — 한 줄 머리말: 제목 + [접기] 만 남긴다(새로고침은 왼쪽 위 메뉴로).
                 HStack(spacing: 8) {
-                    if onCollapse != nil {
-                        Text("덕캐스트 도구")
-                            .font(.headline)
-                    }
+                    Text("덕캐스트 도구")
+                        .font(.headline)
                     Spacer(minLength: 0)
-                    Button {
-                        session.refreshAll()
-                    } label: {
-                        Label("새로고침", systemImage: "arrow.clockwise")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(session.connection == nil)
                     if let onCollapse = onCollapse {
                         Button(action: onCollapse) {
-                            Label("사이드바 접기", systemImage: "chevron.right")
+                            Label("접기", systemImage: "chevron.right")
                                 .font(.footnote.weight(.semibold))
+                                .labelStyle(.titleAndIcon)
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
                 .padding(.horizontal, 2)
-                // v0.3.3 순서 — 맨 위 연결 정보(한 줄 컴팩트) → 제어(제일 위 카드) → 클립보드 → 영상 바로 재생 → …
+
                 ConnectionCard()
-                ControlCard(keyboardFocused: $keyboardFocused, onManualKeyboard: onManualKeyboard,
-                            onLockRequested: onLockRequested)
+                ControlCard(inputBarVisible: $inputBarVisible, onKeyboardButton: onKeyboardButton)
                 if session.pcState.hasClipboardAPI {
                     ClipboardCard(model: playlistModel)
                 }
@@ -129,42 +123,13 @@ struct ControlPanelView: View {
                 FilesCard(isPresented: $showFiles)
                 WindowsCard()
                 DisplayCard()
+                VideoModeCard()
                 SoundCard()
-                footerButtons
             }
             .padding(14)
         }
-        // v0.3.3 — [키보드 열기] 를 누르면 글자 입력 바가 키보드 바로 위에 붙는다.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if keyboardFocused {
-                KeyboardInputBar(session: session, focused: $keyboardFocused)
-            }
-        }
         .sheet(isPresented: $showFiles, onDismiss: { session.refreshTick += 1 }) {
             FilesSheet()
-        }
-    }
-
-    private var footerButtons: some View {
-        VStack(spacing: 8) {
-            Button(role: .destructive) {
-                keyboardFocused = false
-                session.disconnect()
-            } label: {
-                Label("연결 끊기", systemImage: "xmark.circle")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-
-            Button {
-                keyboardFocused = false
-                session.disconnect(requestScan: true)
-            } label: {
-                Label("QR 다시 찍기", systemImage: "qrcode.viewfinder")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
         }
     }
 }
@@ -219,6 +184,15 @@ struct ConnectionCard: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            if session.pcState.isOutside {
+                // v0.3.4 · PC v0.10.3 — 밖 주소는 남은 시간이 지나면 닫힌다.
+                Text("밖 주소 · 남은 시간 \(ConnectionCard.clock(session.pcState.outsideLeft)) (최대 \(max(1, session.pcState.outsideMost / 60))분)")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.orange)
+                Text("화면과 치는 글자는 클라우드플레어 서버를 거쳐요. 데이터는 1080p 30fps 한 시간에 1.7GB쯤(720p 0.75GB) 들어요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             Text(modeText)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -227,17 +201,46 @@ struct ConnectionCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 // v0.3.1 — 버퍼가 말라 시계가 선 횟수와 지금 목표 버퍼(디버깅·체감 확인용).
-                Text("멈춤 \(session.underrunCount)회 · 목표 \(session.bufferTargetMS)ms")
+                Text("멈춤 \(session.underrunCount)회 · 목표 \(session.bufferTargetMS)ms · 영상 모드 \(session.streamMode.shortLabel)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                if session.pcState.fpsReal > 0 {
+                    Text("PC 실제 송출 \(session.pcState.fpsReal)fps")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
+            Button {
+                session.disconnect(requestScan: true)
+            } label: {
+                Label("QR 다시 찍기", systemImage: "qrcode.viewfinder")
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .padding(.top, 4)
         }
+    }
+
+    static func clock(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
+        return String(format: "%d:%02d", m, sec)
     }
 
     private var compactText: String {
         if session.status.isConnected {
             let fps = session.receivedFPS > 0 ? session.receivedFPS : session.pcState.fps
-            if fps > 0 { return "\(session.status.text) · \(fps)fps" }
+            var text = session.status.text
+            if fps > 0 { text += " · \(fps)fps" }
+            if session.pcState.isOutside {
+                text += " · 밖 \(ConnectionCard.clock(session.pcState.outsideLeft))"
+            }
+            return text
         }
         return session.status.text
     }
@@ -274,27 +277,29 @@ struct ConnectionCard: View {
     }
 }
 
-// MARK: - 2. 제어 (제일 위 카드)
+// MARK: - 2. 제어 (컴팩트 탭 · 제어 모드/마우스 패드는 왼쪽 위 숨김 메뉴로 옮겼다)
 
 struct ControlCard: View {
     @EnvironmentObject var session: DuckCastSession
-    @Binding var keyboardFocused: Bool
-    var onManualKeyboard: (() -> Void)? = nil
-    var onLockRequested: (() -> Void)? = nil
+    @Binding var inputBarVisible: Bool
+    var onKeyboardButton: (() -> Void)? = nil
+    @State private var expanded = true
 
     private struct Shortcut: Identifiable {
         let id: String
         let title: String
         let key: String
         let accessible: String
+        let symbol: String?
     }
 
     /// v0.3.3 · PC v0.10.2 — `/state.control.keys` 에 있는 것만 보인다(지금 누를 수 있는 단축키).
+    /// v0.3.4 (#15) — 되돌리기·다시하기 아이콘을 직관적인 화살표(`arrow.uturn.*`)와 글자로 바꿨다.
     private let shortcuts: [Shortcut] = [
-        Shortcut(id: "Win+Shift+S", title: "📷 캡처", key: "Win+Shift+S", accessible: "화면 캡처 (Win+Shift+S)"),
-        Shortcut(id: "Escape", title: "Esc", key: "Escape", accessible: "Esc"),
-        Shortcut(id: "Ctrl+Z", title: "↶", key: "Ctrl+Z", accessible: "되돌리기 (Ctrl+Z)"),
-        Shortcut(id: "Ctrl+Y", title: "↷", key: "Ctrl+Y", accessible: "다시 하기 (Ctrl+Y)"),
+        Shortcut(id: "Win+Shift+S", title: "📷 캡처", key: "Win+Shift+S", accessible: "화면 캡처 (Win+Shift+S)", symbol: nil),
+        Shortcut(id: "Escape", title: "Esc", key: "Escape", accessible: "Esc", symbol: nil),
+        Shortcut(id: "Ctrl+Z", title: "되돌리기", key: "Ctrl+Z", accessible: "되돌리기 (Ctrl+Z)", symbol: "arrow.uturn.backward"),
+        Shortcut(id: "Ctrl+Y", title: "다시하기", key: "Ctrl+Y", accessible: "다시하기 (Ctrl+Y)", symbol: "arrow.uturn.forward"),
     ]
 
     private var availableShortcuts: [Shortcut] {
@@ -302,103 +307,124 @@ struct ControlCard: View {
         return shortcuts.filter { keys.contains($0.key) }
     }
 
+    private var summary: String {
+        if session.controlPending { return "허락 기다리는 중…" }
+        if session.controlEnabled { return "제어 켜짐" }
+        if session.pcState.controlLocked { return "PC에서 잠김" }
+        return "제어 꺼짐"
+    }
+
     var body: some View {
-        PanelCard(title: "제어", systemImage: "hand.tap") {
-            Toggle(isOn: Binding(get: { session.controlEnabled },
-                                 set: { session.requestControl(on: $0) })) {
-                Text("제어 모드")
-                    .font(.subheadline.weight(.medium))
-            }
-            .disabled(session.controlPending)
-            if session.controlPending {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(session.controlStatusText ?? "PC에 허락을 묻는 중…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if session.pcState.controlLocked {
-                Text("PC에서 꺼 두었어요. PC에서 켜 주세요")
-                    .font(.caption)
-                    .foregroundStyle(Color.orange)
-            } else if session.pcState.resting {
-                Text("PC가 대기 모드예요. [화면 전환]에서 PC 전체 화면이나 창을 고르면 이어져요.")
-                    .font(.caption)
-                    .foregroundStyle(Color.orange)
-            } else if session.pcState.mode == "media" {
-                if session.controlEnabled {
-                    Text("영상 재생 중에는 터치 조종을 잠시 쉬어요. [화면 전환]의 전체 화면·창을 누르면 영상을 닫고 바로 PC 화면으로 돌아가요.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if !session.pcState.controlAllowed {
-                Text(session.pcState.controlApp
-                     ? (session.pcState.hasScreenPlaylistAPI
-                        ? "제어 모드를 켜면 바로 켜져요(PC v0.10.1). PC에서 뺀 기기만 PC에서 허락을 물어요."
-                        : "PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요.")
-                     : "PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜야 눌러서 조종할 수 있어요.")
-                    .font(.caption)
-                    .foregroundStyle(session.controlEnabled ? Color.orange : Color.secondary)
-            }
-
-            Toggle(isOn: $session.touchpadMode) {
-                Text("마우스 패드 모드")
-                    .font(.subheadline.weight(.medium))
-            }
-            if session.touchpadMode {
-                Text("한 손가락 끌기: 커서 이동 · 탭: 좌클릭 · 두 손가락 탭: 우클릭 · 두 손가락 끌기: 휠 스크롤 · 길게 누른 뒤 밀기: 드래그")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("탭: 클릭 · 한 손가락 스와이프: 휠 스크롤 · 0.35초 길게 누른 뒤 끌기: 드래그 · 두 손가락 핀치: 1~4배 확대")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    onManualKeyboard?()
-                    keyboardFocused.toggle()
-                } label: {
-                    Label(keyboardFocused ? "키보드 닫기" : "키보드 열기", systemImage: "keyboard")
-                        .font(.footnote.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Spacer(minLength: 0)
-
-                // v0.3.3 — 잠금모드: 켜면 화면 터치·PC 조종·사이드바 조작을 막고, 구석 자물쇠를 옆으로 밀어야 풀린다.
-                Button {
-                    keyboardFocused = false
-                    onLockRequested?()
-                    session.lockScreen()
-                } label: {
-                    Label("잠금모드", systemImage: "lock.fill")
-                        .font(.footnote.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            if !availableShortcuts.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(availableShortcuts) { item in
-                        Button(item.title) {
-                            session.sendKey(item.key)
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel(item.accessible)
+        CompactCard(title: "제어", systemImage: "hand.tap", summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                if session.controlPending {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(session.controlStatusText ?? "PC에 허락을 묻는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-            } else if session.controlEnabled && session.pcState.mode != "media" && !session.pcState.resting {
-                Text("PC v0.10.2 에서 제어를 켜면 📷 캡처 · Esc · ↶ · ↷ 단축키가 여기 나타나요.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if session.pcState.controlLocked {
+                    Text("PC에서 꺼 두었어요. PC에서 켜 주세요")
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                } else if session.pcState.resting {
+                    Text("PC가 대기 모드예요. 왼쪽 위 메뉴의 [대기모드]나 [PC 전체 화면]·창을 고르면 이어져요.")
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                } else if session.pcState.mode == "media" {
+                    if session.controlEnabled {
+                        Text("영상 재생 중에는 터치 조종을 잠시 쉬어요. 영상의 [🖥 전체 화면]이나 창을 누르면 영상을 닫고 바로 PC 화면으로 돌아가요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !session.pcState.controlAllowed {
+                    Text(session.pcState.controlApp
+                         ? (session.pcState.hasScreenPlaylistAPI
+                            ? "왼쪽 위 메뉴에서 [제어 모드 켜기]를 누르면 바로 켜져요(PC v0.10.1). PC에서 뺀 기기만 PC에서 허락을 물어요."
+                            : "왼쪽 위 메뉴에서 [제어 모드 켜기]를 누르면 PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요.")
+                         : "PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜야 눌러서 조종할 수 있어요.")
+                        .font(.caption)
+                        .foregroundStyle(session.controlEnabled ? Color.orange : Color.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        onKeyboardButton?()
+                    } label: {
+                        Label(inputBarVisible ? "입력바 닫기" : "키보드 열기", systemImage: "keyboard")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    // v0.3.4 (#9) — 가상키보드 끄기(블루투스 키보드로 쓸 때 화면 키보드가 안 올라오게).
+                    Button {
+                        session.setVirtualKeyboardOff(!session.virtualKeyboardOff)
+                    } label: {
+                        Label(session.virtualKeyboardOff ? "가상키보드 켜기" : "가상키보드 끄기",
+                              systemImage: session.virtualKeyboardOff ? "keyboard" : "keyboard.badge.ellipsis")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(session.virtualKeyboardOff ? Color.accentColor : Color.secondary)
+                    Spacer(minLength: 0)
+                }
+                if session.virtualKeyboardOff {
+                    Text("가상키보드를 꺼 두었어요. 블루투스 키보드로 바로 쳐요.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if session.hardwareKeyboardConnected {
+                    Text("블루투스 키보드가 연결돼 있어요 · PC 입력칸을 눌러도 가상키보드는 안 올라오고 아래 입력바만 떠요")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if session.touchpadMode {
+                    Text("한 손가락 끌기: 커서 이동 · 탭: 좌클릭 · 두 손가락 탭·마우스 오른쪽 단추: 우클릭 · 휠/두 손가락 끌기: 스크롤 · 길게 누른 뒤 밀기: 드래그")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("탭: 클릭 · 한 손가락 스와이프: 휠 스크롤 · 0.35초 길게 누른 뒤 끌기: 드래그 · 두 손가락 핀치: 1~4배 확대(손가락 중심)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !availableShortcuts.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(availableShortcuts) { item in
+                            Button {
+                                session.sendKey(item.key)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    if let symbol = item.symbol {
+                                        Image(systemName: symbol)
+                                            .font(.system(size: 15, weight: .semibold))
+                                        Text(item.title)
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    } else {
+                                        Text(item.title)
+                                            .font(.footnote.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(item.accessible)
+                        }
+                    }
+                } else if session.controlEnabled && session.pcState.mode != "media" && !session.pcState.resting {
+                    Text("PC v0.10.2 에서 제어를 켜면 📷 캡처 · Esc · 되돌리기 · 다시하기 단축키가 여기 나타나요.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -521,6 +547,17 @@ struct ClipboardCard: View {
                 .controlSize(.small)
                 .disabled(model.busy)
 
+                // v0.3.4 (#6) — 클립보드의 링크를 이 기기 클립보드로 복사한다.
+                Button {
+                    UIPasteboard.general.string = item.url
+                    session.showNotice("링크를 복사했어요")
+                } label: {
+                    Label("복사", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Spacer(minLength: 0)
             }
         }
@@ -573,11 +610,17 @@ struct ClipboardCard: View {
 struct FilesCard: View {
     @EnvironmentObject var session: DuckCastSession
     @Binding var isPresented: Bool
+    @State private var expanded = false
 
     var body: some View {
-        PanelCard(title: "재생목록 · 파일", systemImage: "folder") {
+        CompactCard(title: "재생목록 · 파일", systemImage: "folder",
+                    summary: session.pcState.filesPort > 0 ? "파일 서버 켜짐" : "", expanded: $expanded) {
             if session.pcState.filesPort > 0 {
                 Text("PC 파일 서버가 켜져 있어요 (포트 \(session.pcState.filesPort)).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if session.connection?.isOutside == true {
+                Text("밖 주소에서는 파일 주고받기는 안 돼요. 재생목록·링크는 그대로 돼요.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -597,8 +640,7 @@ struct FilesCard: View {
     }
 }
 
-// MARK: - 5. 화면 전환 (구 보낼 것 고르기 · PC v0.9.0+)
-// v0.3.3 — [🖥 전체 화면] [↩ 대기모드] [↻] 한 줄 + 컴팩트 탭(접으면 창 목록을 숨긴다).
+// MARK: - 5. 화면 전환 (구 보낼 것 고르기 · PC v0.9.0+ · v0.3.4 창 최대 4개)
 
 struct WindowsCard: View {
     @EnvironmentObject var session: DuckCastSession
@@ -607,7 +649,10 @@ struct WindowsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    expanded.toggle()
+                    if expanded && !session.windowsLoaded { session.refreshWindows(quiet: true) }
+                }
             } label: {
                 HStack(spacing: 8) {
                     Label("화면 전환", systemImage: "macwindow")
@@ -634,14 +679,14 @@ struct WindowsCard: View {
                 .accessibilityLabel("PC 전체 화면으로 전환")
 
                 Button {
-                    session.chooseWindow("back")
+                    session.goResting()
                 } label: {
                     Text("↩ 대기모드")
                         .font(.footnote.weight(.medium))
                         .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.bordered)
-                .accessibilityLabel("창을 PC로 돌려보내기 (대기모드)")
+                .accessibilityLabel("대기모드로 전환")
 
                 Button {
                     session.refreshWindows()
@@ -657,7 +702,7 @@ struct WindowsCard: View {
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("PC에서 'TV에서 이 PC 조종'을 켜고 PIN을 쓰면 PC 전체 화면과 창을 바꿀 수 있어요. 영상을 보는 중에도 전체 화면·창을 고르면 영상이 멈추고 바로 바뀌어요.")
+                    Text("PC에서 'TV에서 이 PC 조종'을 켜고 PIN을 쓰면 PC 전체 화면과 창을 바꿀 수 있어요. 영상 보는 중에도 전체 화면·창을 고르면 영상이 멈추고 바로 바뀌어요. 창은 최대 \(session.windowMax)개까지 고를 수 있어요(고른 차례가 자리).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -669,34 +714,21 @@ struct WindowsCard: View {
                         } else {
                             VStack(spacing: 6) {
                                 ForEach(session.windows) { window in
-                                    Button {
-                                        session.chooseWindow("pick", id: window.id)
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(window.title.isEmpty ? window.name : window.title)
-                                                    .font(.footnote)
-                                                    .lineLimit(1)
-                                                    .foregroundStyle(.primary)
-                                                Text(window.name + (window.small ? " · 최소화됨" : ""))
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            if window.now {
-                                                Text("지금")
-                                                    .font(.caption2.weight(.bold))
-                                                    .foregroundStyle(.blue)
-                                            }
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemBackground))
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
+                                    windowRow(window)
                                 }
+                            }
+                            if !session.selectedWindowIDs.isEmpty {
+                                soundPicker
+                                Button {
+                                    session.sendSelectedWindows()
+                                } label: {
+                                    Label("선택한 창 \(session.selectedWindowIDs.count)개 보내기",
+                                          systemImage: "rectangle.split.2x2")
+                                        .font(.footnote.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 34)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityLabel("선택한 창 보내기")
                             }
                         }
                     } else {
@@ -714,9 +746,92 @@ struct WindowsCard: View {
             RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
         )
     }
+
+    private func selectionIndex(_ id: String) -> Int? {
+        session.selectedWindowIDs.firstIndex(of: id)
+    }
+
+    private func windowRow(_ window: PCWindow) -> some View {
+        let index = selectionIndex(window.id)
+        return Button {
+            session.toggleWindowSelection(window.id)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: index != nil ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(index != nil ? Color.blue : Color.secondary)
+                if let index = index {
+                    Text("\(index + 1)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(Color.blue))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(window.title.isEmpty ? window.name : window.title)
+                        .font(.footnote)
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    Text(window.name + (window.small ? " · 최소화됨" : ""))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if let sent = window.sent, sent > 0 {
+                    Text("자리 \(sent)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.blue)
+                } else if window.now {
+                    Text("지금")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.blue)
+                }
+                if window.sound {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(index != nil ? Color.blue.opacity(0.10) : Color(.secondarySystemBackground))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var soundPicker: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("소리는 어느 창으로?")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(session.selectedWindowIDs.indices), id: \.self) { index in
+                        let id = session.selectedWindowIDs[index]
+                        let title = session.windows.first(where: { $0.id == id })?.title ?? ""
+                        Button {
+                            session.setSoundWindow(id)
+                        } label: {
+                            Text("\(index + 1). \(title.isEmpty ? "창" : String(title.prefix(12)))")
+                                .font(.caption.weight(session.soundWindowID == id ? .bold : .regular))
+                                .foregroundStyle(session.soundWindowID == id ? Color.white : Color.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule().fill(session.soundWindowID == id ? Color.blue : Color(.secondarySystemBackground))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
 }
 
-// MARK: - 6. 화면 (원본 비율 · 가득 채우기 · 늘리기 + 회전, 컴팩트 탭)
+// MARK: - 6. 화면 (원본 비율 · 가득 채우기 · 늘리기 + 회전 + PC 화면 송출 설정, 컴팩트 탭)
 
 struct DisplayCard: View {
     @EnvironmentObject var session: DuckCastSession
@@ -734,110 +849,201 @@ struct DisplayCard: View {
         RotationOption(id: 180, label: "180°"),
     ]
 
+    private var summary: String {
+        var parts = [session.fitMode.label]
+        if !session.pcState.screenRes.isEmpty { parts.append(session.pcState.screenRes) }
+        if session.pcState.screenFps > 0 { parts.append("\(session.pcState.screenFps)fps") }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         CompactCard(title: "화면", systemImage: "rectangle.inset.filled",
-                    summary: session.fitMode.label, expanded: $expanded) {
-            Picker("화면 비율", selection: $session.fitMode) {
-                ForEach(VideoFitMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
+                    summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("화면 비율", selection: $session.fitMode) {
+                    ForEach(VideoFitMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // v0.3.4 (#5) — PC 화면(screen) 송출 화질 조절(`/screen-settings` · PC v0.10.2+).
+                if !session.pcState.screenResPresets.isEmpty {
+                    screenSettingsSection
+                }
+
+                Text("PC 화면 회전 (지금 \(session.pcState.rotate)°)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(rotations) { item in
+                        Button(item.label) {
+                            session.rotateScreen(item.id)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .buttonStyle(.bordered)
+                        .tint(session.pcState.rotate == item.id ? Color.blue : Color.secondary)
+                    }
                 }
             }
-            .pickerStyle(.segmented)
+        }
+    }
 
-            Text("PC 화면 회전 (지금 \(session.pcState.rotate)°)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var screenSettingsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                ForEach(rotations) { item in
-                    Button(item.label) {
-                        session.rotateScreen(item.id)
+                Text("PC 화면 송출 설정")
+                    .font(.caption.weight(.semibold))
+                if session.pcState.fpsReal > 0 {
+                    Text("· 실제 \(session.pcState.fpsReal)fps")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            if !session.pcState.screenResPresets.isEmpty {
+                presetRow(title: "해상도",
+                          options: session.pcState.screenResPresets,
+                          selected: session.pcState.screenRes) { value in
+                    session.setScreenSetting("res", value)
+                }
+            }
+            if !session.pcState.screenFpsPresets.isEmpty {
+                presetRow(title: "FPS",
+                          options: session.pcState.screenFpsPresets.map { String($0) },
+                          selected: String(session.pcState.screenFps)) { value in
+                    session.setScreenSetting("fps", value)
+                }
+            }
+            if !session.pcState.screenQualityPresets.isEmpty {
+                presetRow(title: "화질",
+                          options: session.pcState.screenQualityPresets,
+                          selected: session.pcState.screenQuality) { value in
+                    session.setScreenSetting("quality", value)
+                }
+            }
+            Text("PC 화면은 보는 기기가 다 같이 써서, 바꾸면 잠깐 깜빡이고 TV 도 같이 바뀌어요. TV 가 보고 있으면 거절돼요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func presetRow(title: String, options: [String], selected: String,
+                           onPick: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(options, id: \.self) { option in
+                        Button {
+                            if option != selected { onPick(option) }
+                        } label: {
+                            Text(option)
+                                .font(.caption.weight(selected == option ? .bold : .regular))
+                                .foregroundStyle(selected == option ? Color.white : Color.primary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(selected == option ? Color.blue : Color(.secondarySystemBackground))
+                                )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .font(.footnote.weight(.medium))
-                    .frame(maxWidth: .infinity, minHeight: 32)
-                    .buttonStyle(.bordered)
-                    .tint(session.pcState.rotate == item.id ? Color.blue : Color.secondary)
                 }
             }
         }
     }
 }
 
-// MARK: - 7. 소리 (평소 음소거 버튼만 + 컴팩트 탭)
+// MARK: - 6b. 영상 모드 (부드러운 · 즉각 · PC v0.10.3)
+
+struct VideoModeCard: View {
+    @EnvironmentObject var session: DuckCastSession
+    @State private var expanded = false
+
+    var body: some View {
+        CompactCard(title: "영상 모드", systemImage: "speedometer",
+                    summary: session.streamMode.shortLabel, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("영상 모드", selection: Binding(get: { session.streamMode },
+                                                    set: { session.setStreamMode($0) })) {
+                    ForEach(StreamMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(session.streamMode == .smooth
+                     ? "부드러운 영상 모드 — 0.5초쯤 모아 두고 소리를 끊지 않아요. 조작 반응은 0.5초쯤 늦어요. (기본·추천)"
+                     : "즉각 모드 — 0.1초만 모아 바로 보여 줘요. 와이파이가 흔들리면 화면이 건너뛰거나 소리가 끊길 수 있어요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if !session.pcState.hasStreamModes {
+                    Text("PC v0.10.3 부터 고를 수 있어요. 지금 PC 는 이 설정을 모르면 예전 방식대로 보내요.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 7. 소리 (컴팩트 탭 · 음소거는 카드 안 왼쪽에)
 
 struct SoundCard: View {
     @EnvironmentObject var session: DuckCastSession
     @State private var expanded = false
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Label("소리", systemImage: "speaker.wave.2")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        if !session.hasAudio {
-                            Text("PC 소리 없음")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+    private var summary: String {
+        if session.muted { return "음소거됨" }
+        if !session.hasAudio { return "PC 소리 없음" }
+        return ""
+    }
 
+    var body: some View {
+        CompactCard(title: "소리", systemImage: "speaker.wave.2", summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
                 Button {
                     session.muted.toggle()
                 } label: {
                     Label(session.muted ? "음소거 해제" : "음소거",
                           systemImage: session.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.footnote.weight(.medium))
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
                 .tint(session.muted ? Color.red : Color.accentColor)
-            }
 
-            if expanded {
-                VStack(alignment: .leading, spacing: 10) {
-                    if !session.hasAudio {
-                        Text("PC 덕캐스트에서 'PC 소리도 함께 보내기'를 켜면 소리가 영상과 함께 와요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 8) {
-                        Image(systemName: "speaker.fill")
-                            .foregroundStyle(.secondary)
-                        Slider(value: $session.volume, in: 0...1)
-                        Image(systemName: "speaker.wave.3.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .disabled(session.muted)
-
-                    HStack {
-                        Text("AirPlay (스피커 · 링크 영상은 TV 화면까지)")
-                            .font(.footnote)
-                        Spacer()
-                        AirPlayButton()
-                            .frame(width: 44, height: 34)
-                    }
-                    Text("영상 전체를 TV로 보내려면 iOS/iPadOS 제어센터의 '화면 미러링'을 쓰세요.")
-                        .font(.caption2)
+                if !session.hasAudio {
+                    Text("PC 덕캐스트에서 'PC 소리도 함께 보내기'를 켜면 소리가 영상과 함께 와요.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.top, 10)
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.fill")
+                        .foregroundStyle(.secondary)
+                    Slider(value: $session.volume, in: 0...1)
+                    Image(systemName: "speaker.wave.3.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(session.muted)
+
+                HStack {
+                    Text("AirPlay — 소리는 스피커로 · 링크 영상은 TV 화면까지")
+                        .font(.footnote)
+                    Spacer()
+                    AirPlayButton()
+                        .frame(width: 44, height: 34)
+                }
+                Text("영상 전체를 TV로 보내려면 iOS/iPadOS 제어센터의 '화면 미러링'을 쓰세요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
-        )
     }
 }

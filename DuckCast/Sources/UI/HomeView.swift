@@ -10,6 +10,11 @@ struct HomeView: View {
     @State private var port = "8765"
     @State private var pin = ""
     @State private var errorMessage: String?
+    /// v0.3.4 — 밖 주소(`https://….trycloudflare.com/#dc=1&c=코드`)는 코드와 화면 PIN 이 따로다.
+    @State private var outsideCode = ""
+    @State private var outsidePin = ""
+    @State private var pendingOutside: DuckConnection?
+    @State private var showOutsidePinPrompt = false
 
     var body: some View {
         NavigationStack {
@@ -40,6 +45,19 @@ struct HomeView: View {
                     showScanner = true
                 }
             }
+        }
+        .alert("화면 PIN 입력", isPresented: $showOutsidePinPrompt) {
+            TextField("PC 화면에 뜬 PIN", text: $outsidePin)
+                .keyboardType(.numberPad)
+            Button("연결") {
+                connectPendingOutside()
+            }
+            Button("취소", role: .cancel) {
+                pendingOutside = nil
+                outsidePin = ""
+            }
+        } message: {
+            Text("밖 주소 QR 에는 PIN 이 없어요. PC 덕캐스트 화면의 PIN 을 넣어 주세요. (8자리 코드는 QR에 이미 들어 있어요)")
         }
     }
 
@@ -115,6 +133,26 @@ struct HomeView: View {
                 .keyboardType(.numberPad)
                 .textFieldStyle(.roundedBorder)
 
+            // v0.3.4 — PC v0.10.3 밖 주소: https 주소와 8자 코드, 화면 PIN 세 칸.
+            Divider().padding(.vertical, 2)
+            Label("밖 주소(임시 외부 주소)로 연결", systemImage: "globe")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text("PC 화면의 밖 주소 QR 에 있는 https://… 주소를 위에 넣고, QR 의 8자리 코드와 PC 화면 PIN 을 넣어 주세요. 집 밖 데이터로도 덕캐스트 전체를 써요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                TextField("8자리 코드 (QR의 c=…)", text: $outsideCode)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled(true)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                TextField("화면 PIN", text: $outsidePin)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 110)
+            }
+
             if let errorMessage = errorMessage {
                 Text(errorMessage)
                     .font(.caption)
@@ -188,7 +226,7 @@ struct HomeView: View {
     }
 
     private var footerNote: some View {
-        Text("같은 와이파이에 있어야 하며, PC 덕캐스트 앱에서 '송출 시작'을 켜 둬야 해요. PC 화면의 QR 코드에는 주소와 PIN이 함께 들어 있어요.")
+        Text("집 안에서는 같은 와이파이에서 PC 덕캐스트 앱의 '송출 시작'을 켜 두면 돼요. 밖에서는 PC 가 연 임시 외부 주소의 QR 을 찍으세요.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -198,6 +236,16 @@ struct HomeView: View {
     private func handleScanned(_ code: String) -> String? {
         do {
             let connection = try DuckConnection.parse(code)
+            if connection.isOutside {
+                // v0.3.4 — 밖 주소 QR 에는 PIN 이 없다. 본 뒤 화면 PIN 을 물어 들어간다(최근 연결에는 안 남김).
+                pendingOutside = connection
+                outsidePin = ""
+                showScanner = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    showOutsidePinPrompt = true
+                }
+                return nil
+            }
             store.add(connection)
             showScanner = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -209,14 +257,32 @@ struct HomeView: View {
         }
     }
 
+    private func connectPendingOutside() {
+        guard var connection = pendingOutside else { return }
+        let pinText = DuckConnection.sanitizePin(outsidePin)
+        guard pinText.count >= 4 else {
+            errorMessage = "PC 화면에 뜬 PIN 을 4자리 이상 넣어 주세요."
+            pendingOutside = nil
+            outsidePin = ""
+            return
+        }
+        connection.pin = pinText
+        pendingOutside = nil
+        outsidePin = ""
+        session.connect(connection)
+    }
+
     private func connectManual() {
         errorMessage = nil
-        var hostText = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawHost.lowercased().hasPrefix("https://") {
+            connectOutsideManual(rawHost)
+            return
+        }
+        var hostText = rawHost
         let lower = hostText.lowercased()
         if lower.hasPrefix("http://") {
             hostText = String(hostText.dropFirst("http://".count))
-        } else if lower.hasPrefix("https://") {
-            hostText = String(hostText.dropFirst("https://".count))
         }
         if let slash = hostText.firstIndex(of: "/") {
             hostText = String(hostText[..<slash])
@@ -249,5 +315,51 @@ struct HomeView: View {
                                         pin: DuckConnection.sanitizePin(pin))
         store.add(connection)
         session.connect(connection)
+    }
+
+    /// v0.3.4 — 밖 주소(`https://…`)를 손으로 넣어 연결한다. 주소·8자 코드·화면 PIN 세 칸.
+    private func connectOutsideManual(_ rawHost: String) {
+        // QR 문자열을 통째로 붙여 넣어도 받는다(예: https://…/#dc=1&c=ABCD1234).
+        if rawHost.contains("dc=1") || rawHost.lowercased().contains("c=") {
+            do {
+                var parsed = try DuckConnection.parse(rawHost)
+                let codeText = DuckConnection.sanitizePin(outsidePin)
+                if codeText.count >= 4 { parsed.pin = codeText }
+                else if !pin.isEmpty { parsed.pin = DuckConnection.sanitizePin(pin) }
+                if parsed.code.count == 8, parsed.pin.count >= 4 {
+                    session.connect(parsed)
+                } else {
+                    errorMessage = "밖 주소는 8자리 코드와 PC 화면 PIN 이 둘 다 있어야 해요."
+                }
+                return
+            } catch {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? "밖 주소를 읽지 못했어요."
+                return
+            }
+        }
+        var hostText = String(rawHost.dropFirst("https://".count))
+        if let slash = hostText.firstIndex(of: "/") {
+            hostText = String(hostText[..<slash])
+        }
+        hostText = hostText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let colon = hostText.lastIndex(of: ":"), let _ = Int(hostText[hostText.index(after: colon)...]) {
+            hostText = String(hostText[..<colon])
+        }
+        let codeText = DuckConnection.sanitizeCode(outsideCode)
+        let pinText = DuckConnection.sanitizePin(outsidePin)
+        guard !hostText.isEmpty, !hostText.contains(" ") else {
+            errorMessage = "밖 주소의 https:// 주소를 넣어 주세요."
+            return
+        }
+        guard codeText.count == 8 else {
+            errorMessage = "QR 에 있는 8자리 코드를 넣어 주세요."
+            return
+        }
+        guard pinText.count >= 4 else {
+            errorMessage = "PC 화면의 PIN 을 넣어 주세요."
+            return
+        }
+        session.connect(DuckConnection(host: hostText, port: 443, pin: pinText, name: "밖 주소",
+                                       outside: true, code: codeText))
     }
 }

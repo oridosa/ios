@@ -7,12 +7,13 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 초저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침 · 사이드바 영상 바로 재생/재생목록 · 8765 화면 PIN 재생목록 · 클립보드 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.3 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 초저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침 · 사이드바 영상 바로 재생/재생목록 · 8765 화면 PIN 재생목록 · 클립보드 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.4 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.3)
+## DuckCast iOS/iPadOS 수신기 (v0.3.4)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.4 개편 (PC v0.10.3)**: 소리 끊김 원인이던 시계 배율 변경(1.0↔0.97↔1.03) 제거 + 최근 1초 소리 보관·자동 flush 복구 + VOD→화면 복귀 시 오디오 세션·렌더러 복구 · `부드러운 영상 모드`(기본·0.5초 버퍼)/`즉각 모드`(0.1초 버퍼) 선택(`/ws?mode=`) · 블루투스 마우스 오른쪽 단추(`buttonMaskRequired = .secondary`)·휠(`allowedScrollTypesMask = .all`, `fine`) · 블루투스 키보드 조합키(`Ctrl+C/V/X/A/S/F/Z/Y`, `Ctrl+Shift+Z`, `Ctrl+Backspace`, `Alt+Tab`, `Shift/Ctrl+방향키`, `F2`/`F11`, Cmd→Ctrl) · 가상키보드 끄기(`GCKeyboard.coalesced`·`inputView` 빈 화면) · PC 입력칸 글 읽기(`kb:2` → `field.text`, 첫 수정 전 `End`) · 핀치 줌 손가락 중심 보정·확대 중 드래그 튀는 현상 수정 · 왼쪽 위 숨김 메뉴(`새로고침·제어모드·마우스패드·잠금모드·대기모드·연결끊기`) · 사이드바 모든 카드 오른쪽 위 컴팩트 탭·`접기` 1줄화 · 제어 카드에서 제어모드/마우스패드 제거 · 되돌리기/다시하기 아이콘 교체 · 클립보드 복사 버튼 · PC 화면 화질 조절(`/screen-settings` res·fps·quality) · 창 최대 4개 고르기(`/windows d=pick&w=…&sound=`, 자리·소리 창) · 현재 재생 링크 자동 채움(`/state.source`) · 영상 재생 중 `PC 전체 화면`은 `/view-link d=screen` 만으로 허락 없이 복귀 · 대기모드는 PC 전체 화면에서도 첫 창을 잠깐 거쳐 대기모드로 전환 · 외부 주소(`#dc=1&c=…` → `POST /outside/enter` 코드+PIN, 키체인 `ThisDeviceOnly` 자동 재연결, 401/410/만료 시 즉시 삭제, `/relay/…` 영상 중계) · 5초 주기 `{"t":"st",…}` 통계 전송.
 - **v0.3.3 개편 (PC v0.10.2)**: 사이드바를 컴팩트 탭으로 정리(연결 정보 `● 연결됨 · 60fps ▾` 한 줄, 제어가 제일 위 카드) · 제어 카드에 `제어 모드`·`마우스 패드 모드`·`[키보드 열기]`(키보드 바로 위 입력 바) + `/state.control.keys` 에 있는 `[📷 캡처] [Esc] [↶] [↷]` 단축키 + `🔒 잠금모드`(화면 구석 자물쇠를 옆으로 밀어 해제) · `클립보드` 컴팩트 탭(`/state.api.clipboard == 1` → `GET /api/clipboard`, 전체 주소·제목 표시, 톡 누르면 링크 칸 채움·바로 재생·재생목록 추가) · `[유튜브·영상 링크]` 칸에 현재 재생 중인 URL 자동 채움(`✕` 지우기) · 링크 추가 후 `"wait": true` 항목은 3초마다 최대 1분 재조회해 제목 자동 갱신 · `MediaPlayerOverlay` 화질 선택(`자동` + `4K`·`1440p`·`1080p` 등, `ok == false` 는 흐리게 + `why` 안내, `POST /quality`) · `ct = vod.start + currentTime` 전송·시간 표시, 전체 길이는 `/state.duration`, `vod.start` 이전·안 만든 구간 시크는 `POST /vod-seek` · 영상 재생 중에도 `[🖥 전체 화면]`/창을 누르면 `/windows` 로 영상을 닫고 바로 전환(구형 PC는 `/view-link d=screen` 후 `/windows`) · `화면 전환`(구 보낼 것 고르기, `대기모드`) · 화면 `[원본 비율] [가득 채우기] [늘리기]` + 회전 · 소리 음소거 버튼 + 컴팩트 탭(`AirPlay (스피커 · 링크 영상은 TV 화면까지)`) · `[재생목록 · 파일]` 창 왼쪽 `로그아웃`·오른쪽 `✕`, `[재생목록]` 먼저, `[ 내 재생목록 ] [ 2 ] [ ＋ ]` 탭 → `1, 2, 3…` 리스트 → 맨 아래 `＋ 링크 붙여넣기` · VOD→실시간 화면 복귀 시 오디오 세션 재활성화 + 소켓 재연결, 오디오 렌더러 자동 flush·중단·경로 변경 복구, media 재생 중 실시간 소리 음소거, 장시간 지터 버퍼 보강.
 
 - **Vision QR 스캐너**: `AVCaptureVideoDataOutput` + `VNDetectBarcodesRequest` 로 프레임마다 QR을 읽어 0.1초 안팎에 바로 잡힌다. 화면 회전에도 미리보기·Vision 방향을 맞춘다.
@@ -37,7 +38,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 
 ### 빌드
 
-Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.3-unsigned.ipa`로 묶습니다.
+Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.4-unsigned.ipa`로 묶습니다.
 
 ```bash
 brew install xcodegen
@@ -47,7 +48,7 @@ xcodebuild -project DuckCast.xcodeproj -scheme DuckCast -configuration Release -
   -archivePath build/DuckCast.xcarchive archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 mkdir -p build/Payload && cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
-cd build && zip -r DuckCast-0.3.3-unsigned.ipa Payload
+cd build && zip -r DuckCast-0.3.4-unsigned.ipa Payload
 ```
 
 ## hello-duck 빌드

@@ -53,6 +53,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var padTapRecognizer: UITapGestureRecognizer!
     private var padTwoFingerTapRecognizer: UITapGestureRecognizer!
     private var padTwoFingerPanRecognizer: UIPanGestureRecognizer!
+    /// v0.3.4 (#767) — 블루투스 마우스 오른쪽 단추(secondary click).
+    private var secondaryTapRecognizer: UITapGestureRecognizer!
+    /// 핀치가 도는 동안에는 pan 이 확대 화면을 함부로 밀지 않는다(확대 중 화면이 튀던 원인).
+    private var pinching = false
+    private var lastPinchEnd = Date.distantPast
 
     // 이동 명령 쓰로틀(약 30ms) — 손을 뗀 마지막 좌표는 버리지 않고 반드시 보낸다.
     private var pendingMove: CGPoint?
@@ -344,7 +349,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private func cancelActiveGestures() {
         let all: [UIGestureRecognizer?] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer, panRecognizer,
                                            pinchRecognizer, padPanRecognizer, padLongPressRecognizer,
-                                           padTapRecognizer, padTwoFingerTapRecognizer, padTwoFingerPanRecognizer]
+                                           padTapRecognizer, padTwoFingerTapRecognizer, padTwoFingerPanRecognizer,
+                                           secondaryTapRecognizer]
+        pinching = false
+        lastPinchEnd = Date()
         for recognizer in all.compactMap({ $0 }) where recognizer.state == .began || recognizer.state == .changed {
             recognizer.isEnabled = false
             recognizer.isEnabled = true
@@ -371,6 +379,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         panRecognizer.minimumNumberOfTouches = 1
         panRecognizer.maximumNumberOfTouches = 2
+        // v0.3.4 · PC v0.10.3 (#767) — 블루투스 마우스 휠·트랙패드 두 손가락 스크롤을 받는다.
+        panRecognizer.allowedScrollTypesMask = .all
 
         pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinchRecognizer.delegate = self
@@ -390,11 +400,22 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         padTwoFingerPanRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePadTwoFingerPan(_:)))
         padTwoFingerPanRecognizer.minimumNumberOfTouches = 2
         padTwoFingerPanRecognizer.maximumNumberOfTouches = 2
+        // v0.3.4 — 마우스 패드 모드에서도 마우스 휠(스크롤)을 받는다.
+        padTwoFingerPanRecognizer.allowedScrollTypesMask = .all
 
         padTwoFingerTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handlePadTwoFingerTap(_:)))
         padTwoFingerTapRecognizer.numberOfTapsRequired = 1
         padTwoFingerTapRecognizer.numberOfTouchesRequired = 2
         padTwoFingerTapRecognizer.require(toFail: padTwoFingerPanRecognizer)
+
+        // v0.3.4 (#767) — 블루투스 마우스 오른쪽 단추(secondary). 두 모드 모두에서 쓴다.
+        secondaryTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleSecondaryTap(_:)))
+        secondaryTapRecognizer.numberOfTapsRequired = 1
+        secondaryTapRecognizer.numberOfTouchesRequired = 1
+        secondaryTapRecognizer.buttonMaskRequired = .secondary
+        secondaryTapRecognizer.cancelsTouchesInView = false
+        secondaryTapRecognizer.delegate = self
+        addGestureRecognizer(secondaryTapRecognizer)
 
         let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer,
                                                         panRecognizer, pinchRecognizer]
@@ -607,6 +628,22 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// v0.3.4 (#767) — 블루투스 마우스 오른쪽 단추(또는 트랙패드 secondary click).
+    @objc private func handleSecondaryTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, let session = session else { return }
+        if Date().timeIntervalSince(lastDragEnd) < 0.35 { return }
+        if session.controlEnabled {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        if touchpadMode {
+            let point = session.cursorPoint
+            session.click(x: Double(point.x), y: Double(point.y), right: true)
+        } else {
+            let (x, y) = normalized(recognizer.location(in: self))
+            session.click(x: x, y: y, right: true)
+        }
+    }
+
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard let session = session else { return }
         let point = recognizer.location(in: self)
@@ -639,6 +676,13 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard session != nil else { return }
         let dragActive = longPressRecognizer.state == .began || longPressRecognizer.state == .changed
+        // v0.3.4 (#1) — 핀치 중에는 pan 이 확대 화면을 밀지 않는다(핀치와 pan 이 같이 돌면 화면이 마구 움직였다).
+        if pinching || Date().timeIntervalSince(lastPinchEnd) < 0.12 {
+            recognizer.setTranslation(.zero, in: self)
+            return
+        }
+        // 스크롤 이벤트(마우스 휠·트랙패드 스크롤)는 손가락이 없다 — numberOfTouches 가 0 이다.
+        let scrollDriven = recognizer.numberOfTouches == 0
         switch recognizer.state {
         case .began:
             recognizer.setTranslation(.zero, in: self)
@@ -652,12 +696,17 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
                 // 핀치가 확대를 맡는다.
                 return
             }
-            if zoomScale > 1.0001 && recognizer.numberOfTouches >= 2 {
+            if !scrollDriven && zoomScale > 1.0001 && recognizer.numberOfTouches >= 2 {
                 // 확대 중 두 손가락 끌기 → 확대 화면 팬 이동.
                 let translation = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
                 let next = CGPoint(x: zoomPan.x + translation.x, y: zoomPan.y + translation.y)
                 applyZoom(zoomScale, pan: next, publish: true)
+            } else if scrollDriven {
+                // v0.3.4 (#7) — 블루투스 마우스 휠·트랙패드 스크롤은 잘게(`fine`) 보낸다.
+                let translation = recognizer.translation(in: self)
+                recognizer.setTranslation(.zero, in: self)
+                scrollWheel(delta: translation, threshold: 1, scale: 1.0, fine: true)
             } else {
                 // 한 손가락 스와이프(또는 확대 전 두 손가락 끌기) → PC 휠 스크롤.
                 let translation = recognizer.translation(in: self)
@@ -674,12 +723,15 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
         guard !touchpadMode, let session = session else { return }
         session.noteUserInteraction()
-        let location = recognizer.location(in: self)
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // v0.3.4 — 트랙패드 핀치(손가락 없음)는 가운데를 중심으로 확대한다. 손가락이 있으면 손가락 사이 중간점.
+        let location = recognizer.numberOfTouches > 0 ? recognizer.location(in: self) : center
         switch recognizer.state {
         case .began:
+            pinching = true
             pinchStartZoom = max(1, zoomScale)
             pinchStartPan = zoomPan
+            panRecognizer.setTranslation(.zero, in: self)
         case .changed:
             let startZoom = max(1, pinchStartZoom)
             let newScale = min(maxZoom, max(1.0, pinchStartZoom * recognizer.scale))
@@ -694,6 +746,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             }
             applyZoom(newScale, pan: CGPoint(x: px, y: py), publish: true)
         case .ended, .cancelled, .failed:
+            pinching = false
+            lastPinchEnd = Date()
+            panRecognizer.setTranslation(.zero, in: self)
             if zoomScale < 1.05 {
                 resetZoom()
             } else {
@@ -792,12 +847,17 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     @objc private func handlePadTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
         guard let session = session else { return }
         session.noteUserInteraction()
+        let scrollDriven = recognizer.numberOfTouches == 0
         switch recognizer.state {
         case .began:
             recognizer.setTranslation(.zero, in: self)
             scrollAccumulator = .zero
         case .changed:
-            scrollWheel(delta: recognizer.translation(in: self), threshold: 20, scale: 5.0)
+            if scrollDriven {
+                scrollWheel(delta: recognizer.translation(in: self), threshold: 1, scale: 1.0, fine: true)
+            } else {
+                scrollWheel(delta: recognizer.translation(in: self), threshold: 20, scale: 5.0)
+            }
             recognizer.setTranslation(.zero, in: self)
         default:
             break
@@ -805,7 +865,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// 두 손가락(또는 직접 터치 한 손가락) 끌기 → 휠 스크롤(위로 밀면 아래로 스크롤).
-    private func scrollWheel(delta: CGPoint, threshold: CGFloat, scale: Double) {
+    private func scrollWheel(delta: CGPoint, threshold: CGFloat, scale: Double, fine: Bool = false) {
         guard let session = session else { return }
         session.noteUserInteraction()
         scrollAccumulator.x += delta.x
@@ -813,7 +873,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         if abs(scrollAccumulator.y) >= threshold || abs(scrollAccumulator.x) >= threshold {
             let dy = Double(-scrollAccumulator.y) * scale
             let dx = Double(-scrollAccumulator.x) * scale
-            session.wheel(dx: dx, dy: dy)
+            session.wheel(dx: dx, dy: dy, fine: fine)
             scrollAccumulator = .zero
         }
     }

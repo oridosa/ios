@@ -71,8 +71,8 @@ struct PCState: Equatable {
     var controlApp: Bool = false
     var controlWindows: Bool = false
     var controlStopKey: String = ""
-    /// v0.3.3 · PC v0.10.2 — `/state.control.keys`: 지금 누를 수 있는 단축키 이름
-    /// (`Win+Shift+S`·`Escape`·`Ctrl+Z`·`Ctrl+Y`).
+    /// `/state.control.keys`: 지금 누를 수 있는 단축키 이름
+    /// (`Win+Shift+S`·`Escape`·`Ctrl+Z`·`Ctrl+Y` … PC v0.10.3 은 조합키도).
     var controlKeys: [String] = []
     var resting: Bool = false
     var streaming: Bool = true
@@ -80,11 +80,13 @@ struct PCState: Equatable {
     var streamSize: String = ""
     var rotate: Int = 0
     var fps: Int = 0
+    /// v0.3.4 · PC v0.10.3 — `/state.screen.fps_real`: PC 가 실제로 내보내는 fps.
+    var fpsReal: Int = 0
     var width: Int = 0
     var height: Int = 0
     var kind: String = ""
     var duration: Double = 0
-    /// PC 파일 주고받기 https 포트(v0.7.0+). 꺼져 있으면 0.
+    /// PC 파일 주고받기 https 포트(v0.7.0+). 꺼져 있으면 0. 밖 주소에서는 늘 0.
     var filesPort: Int = 0
     /// v0.10.0 — 영상 링크 조각의 HLS 목록 주소(AVPlayer 로 바로 재생). 없으면 빈 문자열.
     var vodHLS: String = ""
@@ -105,9 +107,34 @@ struct PCState: Equatable {
     /// v0.3.3 · PC v0.10.2 — `/state.api.clipboard == 1` 이면 `GET /api/clipboard` 로
     /// PC 에서 복사한 링크를 볼 수 있다.
     var apiClipboard: Int = 0
+    /// v0.3.4 · PC v0.10.3 — `/state.api.modes == 1` 이면 `/ws?mode=smooth|instant` 를 쓸 수 있다.
+    var apiModes: Int = 0
+    /// v0.3.4 · PC v0.10.3 — `/state.api.stats == 1` 이면 5초마다 `{"t":"st",…}` 를 보낸다.
+    var apiStats: Int = 0
+
+    /// v0.3.4 · PC v0.10.3 — `/state.source`: 지금 트는 링크(`kind`="link"·`url`·`host`) 또는 PC 파일(`kind`="file").
+    var sourceKind: String = ""
+    var sourceURL: String = ""
+    var sourceHost: String = ""
+
+    /// v0.3.4 — PC 화면 송출 설정(`/state.screen` 의 res·fps·quality·presets).
+    var screenRes: String = ""
+    var screenFps: Int = 0
+    var screenQuality: String = ""
+    var screenResPresets: [String] = []
+    var screenFpsPresets: [Int] = []
+    var screenQualityPresets: [String] = []
+
+    /// v0.3.4 · PC v0.10.3 — 밖 주소(`/state.outside`): 남은 초(`left`)와 열어 둔 전체 초(`most`).
+    /// 0 이면 집 안 주소다.
+    var outsideLeft: Int = 0
+    var outsideMost: Int = 0
 
     var hasScreenPlaylistAPI: Bool { apiPlaylists >= 1 }
     var hasClipboardAPI: Bool { apiClipboard >= 1 }
+    var hasStreamModes: Bool { apiModes >= 1 }
+    var hasStreamStats: Bool { apiStats >= 1 }
+    var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
     var isPlayingLink: Bool { mode == "media" }
 
@@ -152,6 +179,29 @@ struct PCState: Equatable {
         }
     }
 
+    /// `/state.screen` (또는 `POST /screen-settings` 답의 `screen`)에서 PC 화면 송출 설정을 읽는다.
+    static func applyScreen(_ dict: [String: Any], to state: inout PCState) {
+        if let res = dict["res"] as? String, !res.isEmpty { state.screenRes = res }
+        if let fps = pcIntValue(dict["fps"]) { state.screenFps = fps }
+        if let quality = dict["quality"] as? String, !quality.isEmpty { state.screenQuality = quality }
+        if let fpsReal = pcIntValue(dict["fps_real"]) { state.fpsReal = max(0, fpsReal) }
+        if let presets = dict["presets"] as? [String: Any] {
+            if let resList = presets["res"] as? [String] {
+                state.screenResPresets = resList
+            } else if let resList = presets["res"] as? [Any] {
+                state.screenResPresets = resList.compactMap { $0 as? String }
+            }
+            if let fpsList = presets["fps"] as? [Any] {
+                state.screenFpsPresets = fpsList.compactMap { pcIntValue($0) }
+            }
+            if let qualityList = presets["quality"] as? [String] {
+                state.screenQualityPresets = qualityList
+            } else if let qualityList = presets["quality"] as? [Any] {
+                state.screenQualityPresets = qualityList.compactMap { $0 as? String }
+            }
+        }
+    }
+
     static func parse(_ data: Data) -> PCState? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
@@ -185,6 +235,7 @@ struct PCState: Equatable {
             state.captureSize = screen["capture"] as? String ?? ""
             state.streamSize = screen["stream"] as? String ?? ""
             state.fps = pcIntValue(screen["fps"]) ?? 0
+            applyScreen(screen, to: &state)
             let parts = state.streamSize.lowercased().split(separator: "x")
             if parts.count == 2 {
                 state.width = Int(parts[0]) ?? 0
@@ -197,6 +248,17 @@ struct PCState: Equatable {
         if let api = root["api"] as? [String: Any] {
             state.apiPlaylists = pcIntValue(api["playlists"]) ?? 0
             state.apiClipboard = pcIntValue(api["clipboard"]) ?? 0
+            state.apiModes = pcIntValue(api["modes"]) ?? 0
+            state.apiStats = pcIntValue(api["stats"]) ?? 0
+        }
+        if let source = root["source"] as? [String: Any] {
+            state.sourceKind = source["kind"] as? String ?? ""
+            state.sourceURL = source["url"] as? String ?? ""
+            state.sourceHost = source["host"] as? String ?? ""
+        }
+        if let outside = root["outside"] as? [String: Any] {
+            state.outsideLeft = max(0, pcIntValue(outside["left"]) ?? 0)
+            state.outsideMost = max(0, pcIntValue(outside["most"]) ?? 0)
         }
         if let vod = root["vod"] as? [String: Any] {
             state.vodHLS = vod["hls"] as? String ?? ""
@@ -226,13 +288,17 @@ struct PCState: Equatable {
     }
 }
 
-/// v0.9.0 `/windows` 응답의 창 한 칸.
+/// v0.9.0 `/windows` 응답의 창 한 칸 (v0.3.4 — 최대 4개 고르기: `sent` 자리·`sound` 소리 창).
 struct PCWindow: Identifiable, Equatable {
     let id: String
     let name: String
     let title: String
     let small: Bool
     let now: Bool
+    /// v0.10.3 — 지금 보내는 차례(1부터). 보내지 않는 창이면 nil.
+    let sent: Int?
+    /// v0.10.3 — 소리가 나는 창인지.
+    let sound: Bool
 
     static func list(from json: [String: Any]) -> [PCWindow] {
         guard let rows = json["windows"] as? [[String: Any]] else { return [] }
@@ -244,7 +310,9 @@ struct PCWindow: Identifiable, Equatable {
                 name: row["name"] as? String ?? "",
                 title: row["title"] as? String ?? "",
                 small: row["small"] as? Bool ?? false,
-                now: row["now"] as? Bool ?? false
+                now: row["now"] as? Bool ?? false,
+                sent: pcIntValue(row["sent"]),
+                sound: row["sound"] as? Bool ?? false
             ))
         }
         return result

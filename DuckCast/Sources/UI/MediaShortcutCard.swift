@@ -17,7 +17,9 @@ struct MediaShortcutCard: View {
     @State private var pinText = ""
     @State private var pendingURL: String?
     @State private var opening = false
-    @State private var expanded = false
+    /// v0.3.4 — 카드 컴팩트 탭(오른쪽 위). 리스트를 다 보이는 토글은 `showAllItems`.
+    @State private var cardExpanded = false
+    @State private var showAllItems = false
     @State private var showScanner = false
     /// v0.3.3 — 지금 재생 중인 영상 URL 자동 채움(✕로 지우면 이 재생에서는 다시 채우지 않는다).
     @State private var lastAutoFilledURL = ""
@@ -27,8 +29,21 @@ struct MediaShortcutCard: View {
     private var trimmedLink: String { session.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var pinDigits: Int { pinText.filter { $0.isNumber }.count }
 
+    /// v0.3.4 — 컴팩트 탭 요약(지금 트는 영상 / 재생 중).
+    private var cardSummary: String {
+        if opening { return "여는 중…" }
+        if session.pcState.mode == "media" {
+            let title = session.pcState.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "재생 중" : String(title.prefix(14))
+        }
+        if !session.currentPlayURL.isEmpty { return "링크 있음" }
+        if !model.playlists.isEmpty { return "\(model.playlists.count)개 목록" }
+        return ""
+    }
+
     var body: some View {
-        PanelCard(title: "영상 바로 재생 & 재생목록", systemImage: "play.rectangle.on.rectangle") {
+        CompactCard(title: "영상 바로 재생 & 재생목록", systemImage: "play.rectangle.on.rectangle",
+                    summary: cardSummary, expanded: $cardExpanded) {
             linkRow
             if !session.pcState.streaming {
                 Text("PC 덕캐스트에서 [화면 보내기]가 꺼져 있어요. 재생목록 재생·링크 바로 재생은 화면 보내기를 켠 상태에서 돼요.")
@@ -54,6 +69,12 @@ struct MediaShortcutCard: View {
         .onAppear {
             prepare()
             applyAutoFillIfNeeded(force: true)
+        }
+        .onChange(of: cardExpanded) { open in
+            if open {
+                prepare()
+                Task { await model.syncAndRefresh() }
+            }
         }
         .onChange(of: session.connection?.id) { _ in prepare() }
         .onChange(of: session.pcState.filesPort) { _ in prepare() }
@@ -437,8 +458,8 @@ struct MediaShortcutCard: View {
                     }
                 }
                 if model.items.count > 5 {
-                    Button(expanded ? "접기" : "\(model.items.count)편 모두 보기") {
-                        expanded.toggle()
+                    Button(showAllItems ? "접기" : "\(model.items.count)편 모두 보기") {
+                        showAllItems.toggle()
                     }
                     .font(.caption.weight(.medium))
                     .buttonStyle(.borderless)
@@ -448,7 +469,7 @@ struct MediaShortcutCard: View {
     }
 
     private var visibleItems: [PlaylistItem] {
-        if expanded || model.items.count <= 5 { return model.items }
+        if showAllItems || model.items.count <= 5 { return model.items }
         return Array(model.items.prefix(5))
     }
 
