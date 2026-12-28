@@ -305,7 +305,7 @@ final class DuckTextField: UITextField {
 
         let arrows: Set<String> = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]
         if control {
-            if usage == .keyboardBackspace { return "Ctrl+Backspace" }
+            if usage == .keyboardDeleteOrBackspace { return "Ctrl+Backspace" }
             if let plain = plain, arrows.contains(plain) {
                 return shift ? "Ctrl+Shift+\(plain)" : "Ctrl+\(plain)"
             }
