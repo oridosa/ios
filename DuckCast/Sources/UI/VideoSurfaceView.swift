@@ -22,11 +22,12 @@ struct VideoSurfaceView: UIViewRepresentable {
 
     func updateUIView(_ uiView: PlayerSurfaceView, context: Context) {
         uiView.session = session
-        uiView.setFitFill(session.fitFill)
+        uiView.setFitMode(session.fitMode)
         uiView.setVideoSize(session.videoSize)
         uiView.setTouchpad(session.touchpadMode)
         uiView.setZoom(scale: session.zoomScale, pan: session.zoomPan)
         uiView.setVideoDetached(session.externalDisplayConnected)
+        uiView.setLocked(session.uiLocked)
         uiView.refreshCursor()
     }
 }
@@ -34,10 +35,11 @@ struct VideoSurfaceView: UIViewRepresentable {
 final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     weak var session: DuckCastSession?
     private let displayLayer: AVSampleBufferDisplayLayer
-    private var fitFill = false
+    private var fitMode: VideoFitMode = .aspectFit
     private var videoSize: CGSize = .zero
     private var touchpadMode = false
     private var videoDetached = false
+    private var locked = false
 
     // 직접 터치 모드 제스처
     private var tapRecognizer: UITapGestureRecognizer!
@@ -133,10 +135,18 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             if displayLayer.superlayer == nil {
                 layer.insertSublayer(displayLayer, at: 0)
             }
-            displayLayer.videoGravity = fitFill ? .resizeAspectFill : .resizeAspect
+            displayLayer.videoGravity = fitMode.gravity
             layoutDisplayLayer()
             applyTransform()
         }
+    }
+
+    /// v0.3.3 — 잠금모드면 영상 표면도 터치를 받지 않는다(위에 잠금막이 덮인다).
+    func setLocked(_ on: Bool) {
+        guard locked != on else { return }
+        locked = on
+        isUserInteractionEnabled = !on
+        if on { cancelActiveGestures() }
     }
 
     // MARK: - 손가락 닿음 → 조작 감지(저지연)
@@ -427,11 +437,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         return false
     }
 
-    func setFitFill(_ fill: Bool) {
-        if fitFill == fill { return }
-        fitFill = fill
+    func setFitMode(_ mode: VideoFitMode) {
+        if fitMode == mode { return }
+        fitMode = mode
         if !videoDetached {
-            displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+            displayLayer.videoGravity = mode.gravity
         }
         positionCursorLayer()
     }
@@ -521,7 +531,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         let boundsSize = bounds.size
         guard boundsSize.width > 0, boundsSize.height > 0 else { return bounds }
         let size = (videoSize.width > 0 && videoSize.height > 0) ? videoSize : boundsSize
-        let scale = fitFill
+        if fitMode == .fill {
+            // 늘리기 — 영상 비율을 무시하고 화면 전체에 꽉 채운다.
+            return bounds
+        }
+        let scale = fitMode == .aspectFill
             ? max(boundsSize.width / size.width, boundsSize.height / size.height)
             : min(boundsSize.width / size.width, boundsSize.height / size.height)
         let width = size.width * scale

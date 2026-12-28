@@ -17,9 +17,27 @@ final class MediaPlayerController: NSObject, ObservableObject {
     @Published var duration: Double = 0
     @Published var failedMessage: String?
     @Published var isLoading = false
+    /// v0.3.3 · PC v0.10.2 — 조각 0초가 원본의 몇 초인지(`/state.vod.start`).
+    @Published var startOffset: Double = 0
+    /// 만들어 둔 조각 길이(`/state.vod.media`). 이 너머로 시크할 때는 PC 에 다시 요청한다.
+    @Published var mediaSpan: Double = 0
+    /// 전체 영상 길이(`/state.duration`).
+    @Published var totalDuration: Double = 0
+
+    /// 플레이어에 보여 줄 시간 — HLS 는 `vod.start + currentTime`.
+    var displayTime: Double {
+        max(0, (isHLS ? startOffset : 0) + currentTime)
+    }
+
+    /// 전체 길이는 `/state.duration`(없으면 플레이어가 읽은 길이).
+    var displayDuration: Double {
+        totalDuration > 0 ? totalDuration : duration
+    }
 
     /// 지금 재생 위치에서 앞으로 받아 둔 양(초). `/state` 의 ahead 로 보낸다.
     private(set) var playbackAhead: Double = 0
+    /// 새 HLS 가 준비(:readyToPlay)되면 자동으로 옮겨 갈 자리(로컬 초).
+    private var pendingStartSeek: Double?
 
     private var timeObserver: Any?
     private var timeControlObservation: NSKeyValueObservation?
@@ -98,6 +116,13 @@ final class MediaPlayerController: NSObject, ObservableObject {
         self.currentTime = 0
         self.duration = 0
         self.playbackAhead = 0
+        self.pendingStartSeek = nil
+        if !hls {
+            // PC 화면 파일 바로 재생 — /state 의 vod 시작점·전체 길이는 쓰지 않는다.
+            self.startOffset = 0
+            self.mediaSpan = 0
+            self.totalDuration = 0
+        }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                                object: item, queue: .main) { [weak self] _ in
             self?.isPlaying = false
@@ -108,6 +133,11 @@ final class MediaPlayerController: NSObject, ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.isLoading = false
+                    // v0.3.3 — 시크한 자리로 새 조각이 열리면 그 자리로 옮겨 간다.
+                    if let pending = self.pendingStartSeek {
+                        self.pendingStartSeek = nil
+                        self.seekLocal(to: pending)
+                    }
                 case .failed:
                     self.isLoading = false
                     self.failedMessage = item.error?.localizedDescription ?? "영상을 열지 못했어요."
@@ -133,6 +163,13 @@ final class MediaPlayerController: NSObject, ObservableObject {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         start(item: item, title: title.isEmpty ? "PC 영상" : title, hls: true, url: url)
+    }
+
+    /// v0.3.3 — `/state.vod` 의 시작점·만들어 둔 길이·전체 길이를 반영한다(PC v0.10.2).
+    func updateVodMeta(start: Double, media: Double, total: Double) {
+        if abs(startOffset - start) > 0.005 { startOffset = start }
+        if abs(mediaSpan - media) > 0.005 { mediaSpan = media }
+        if abs(totalDuration - total) > 0.005 { totalDuration = total }
     }
 
     /// PC 가 화면 송출로 돌아가면 HLS 재생을 멈춘다(직접 트는 파일은 건드리지 않는다).
@@ -180,6 +217,10 @@ final class MediaPlayerController: NSObject, ObservableObject {
         currentTime = 0
         duration = 0
         playbackAhead = 0
+        startOffset = 0
+        mediaSpan = 0
+        totalDuration = 0
+        pendingStartSeek = nil
     }
 
     func togglePlay() {
@@ -196,7 +237,25 @@ final class MediaPlayerController: NSObject, ObservableObject {
 
     func seek(to seconds: Double) {
         guard player.currentItem != nil else { return }
-        let target = max(0, min(seconds, max(0, duration)))
+        let target = max(0, min(seconds, max(0, displayDuration)))
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+    }
+
+    /// HLS 조각 안의 로컬 위치(0 = `vod.start`)로 옮긴다. 범위 확인은 부르는 쪽(DuckCastSession)이 한다.
+    func seekLocal(to seconds: Double) {
+        guard player.currentItem != nil else { return }
+        let target = max(0, seconds)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    /// 새 조각이 준비되면 옮겨 갈 자리. 준비 전이면 readyToPlay 에서 실행한다.
+    func seekWhenReady(to seconds: Double) {
+        guard seconds > 0.05 else { return }
+        if player.currentItem?.status == .readyToPlay {
+            seekLocal(to: seconds)
+        } else {
+            pendingStartSeek = seconds
+        }
     }
 }

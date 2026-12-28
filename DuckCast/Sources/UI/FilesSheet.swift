@@ -3,17 +3,26 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// PC 파일 주고받기(https 8766) + 영상 재생목록 + 바로 재생을 한 시트에서 다룬다.
+///
+/// v0.3.3 개편
+/// - 상단 바: 왼쪽 `로그아웃` · 오른쪽 `✕` 아이콘.
+/// - 탭 순서 `[재생목록]` · `[파일]` — 열자마자 재생목록 탭이 먼저 보인다.
+/// - 재생목록 탭: 위 `[ 내 재생목록 ] [ 2 ] [ ＋ ]` 탭 → 가운데 `1, 2, 3…` 리스트(스와이프로 삭제·순서)
+///   → 리스트 맨 아래 `＋ 링크 붙여넣기`. 현재 재생 바는 사이드바에만 둔다.
 struct FilesSheet: View {
     @EnvironmentObject var session: DuckCastSession
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = FilesModel()
 
+    /// 0 = 재생목록(기본), 1 = 파일
     @State private var tab = 0
     @State private var showScanner = false
     @State private var pinInput = ""
     @State private var showImporter = false
     @State private var newListName = ""
     @State private var newURL = ""
+    @State private var showNewListAlert = false
+    @State private var showAddLinkAlert = false
 
     var body: some View {
         NavigationStack {
@@ -22,33 +31,41 @@ struct FilesSheet: View {
                     loginView
                 } else {
                     Picker("", selection: $tab) {
-                        Text("파일").tag(0)
-                        Text("재생목록").tag(1)
+                        Text("재생목록").tag(0)
+                        Text("파일").tag(1)
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
                     if tab == 0 {
-                        filesView
-                    } else {
                         playlistsView
+                    } else {
+                        filesView
                     }
                 }
                 messageBar
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("파일 · 재생목록")
+            .navigationTitle("재생목록 · 파일")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     if model.loggedIn {
-                        Button("나가기") { model.logout() }
-                            .font(.footnote)
+                        Button("로그아웃") {
+                            model.logout()
+                        }
+                        .font(.footnote)
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("닫기") { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .accessibilityLabel("닫기")
                 }
             }
         }
@@ -82,6 +99,35 @@ struct FilesSheet: View {
         .sheet(item: $model.sharePayload) { payload in
             ActivityView(items: [payload.url])
                 .presentationDetents([.medium, .large])
+        }
+        .alert("새 재생목록", isPresented: $showNewListAlert) {
+            TextField("목록 이름", text: $newListName)
+            Button("만들기") {
+                let name = newListName
+                newListName = ""
+                Task { await model.createPlaylist(name) }
+            }
+            Button("취소", role: .cancel) {
+                newListName = ""
+            }
+        } message: {
+            Text("새 재생목록 이름을 넣어 주세요.")
+        }
+        .alert("링크 붙여넣기", isPresented: $showAddLinkAlert) {
+            TextField("https://…", text: $newURL)
+            Button("추가") {
+                let url = newURL
+                newURL = ""
+                Task {
+                    await model.addURL(url)
+                    session.pollState()
+                }
+            }
+            Button("취소", role: .cancel) {
+                newURL = ""
+            }
+        } message: {
+            Text(model.playlistName.isEmpty ? "어느 재생목록에 넣을지 먼저 골라 주세요." : "'\(model.playlistName)' 재생목록에 넣어요.")
         }
     }
 
@@ -362,170 +408,139 @@ struct FilesSheet: View {
         }
     }
 
-    // MARK: - 재생목록 탭
+    // MARK: - 재생목록 탭 (v0.3.3 개편)
 
     private var playlistsView: some View {
-        List {
-            Section {
-                if model.playlists.isEmpty {
-                    Text("재생목록이 없어요. 아래에서 이름을 넣고 만들어 주세요.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(model.playlists, id: \.self) { name in
-                                Button {
-                                    Task { await model.selectPlaylist(name) }
-                                } label: {
-                                    Text(name)
-                                        .font(.footnote.weight(model.playlistName == name ? .bold : .regular))
-                                        .foregroundStyle(model.playlistName == name ? Color.white : Color.primary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            Capsule().fill(model.playlistName == name ? Color.blue : Color(.secondarySystemBackground))
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
+        VStack(spacing: 0) {
+            // 상단 [ 내 재생목록 ] [ 2 ] [ ＋ ] 탭 방식
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    TextField("새 재생목록 이름", text: $newListName)
-                        .textFieldStyle(.roundedBorder)
-                    Button("만들기") {
-                        let name = newListName
-                        newListName = ""
-                        Task { await model.createPlaylist(name) }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(newListName.trimmingCharacters(in: .whitespaces).isEmpty || model.busy)
-                }
-                HStack(spacing: 8) {
-                    TextField("https:// 영상 링크 붙여넣기", text: $newURL)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    Button("추가") {
-                        let url = newURL
-                        newURL = ""
-                        Task {
-                            await model.addURL(url)
-                            session.pollState()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(newURL.trimmingCharacters(in: .whitespaces).isEmpty || model.busy)
-                }
-            }
-
-            Section {
-                if let now = model.playlistNow, !now.name.isEmpty || now.count > 0 {
-                    HStack(spacing: 8) {
+                    ForEach(model.playlists, id: \.self) { name in
                         Button {
-                            Task {
-                                await model.prev()
-                                session.pollState()
-                            }
+                            Task { await model.selectPlaylist(name) }
                         } label: {
-                            Image(systemName: "backward.end.fill")
+                            Text(name)
+                                .font(.footnote.weight(model.playlistName == name ? .bold : .regular))
+                                .foregroundStyle(model.playlistName == name ? Color.white : Color.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    Capsule().fill(model.playlistName == name ? Color.blue : Color(.secondarySystemBackground))
+                                )
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(!now.hasPrev || model.busy)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(now.title.isEmpty ? now.name : now.title)
-                                .font(.footnote.weight(.semibold))
-                                .lineLimit(1)
-                            Text("\(now.name) · \(now.number)/\(now.count) 재생 중")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            Task {
-                                await model.next()
-                                session.pollState()
-                            }
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(!now.hasNext || model.busy)
+                        .buttonStyle(.plain)
                     }
-                } else if model.playlistBusy {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("PC 가 앞 영상을 여는 중…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Button {
+                        showNewListAlert = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(.blue)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(Color(.secondarySystemBackground)))
                     }
+                    .buttonStyle(.plain)
+                    .disabled(model.busy)
+                    .accessibilityLabel("새 재생목록 만들기")
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 2)
             }
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
-            Section(header: Text(model.playlistName.isEmpty ? "항목" : "\(model.playlistName) · \(model.playlistItems.count)편")) {
+            List {
                 if model.playlistItems.isEmpty {
-                    Text("아직 항목이 없어요. 링크를 붙여넣거나 파일 탭에서 영상 파일을 [재생목록에 추가]해 주세요.")
+                    Text("아직 항목이 없어요. 맨 아래 ＋ 로 링크를 붙여넣어 주세요.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 ForEach(model.playlistItems) { item in
-                    HStack(spacing: 8) {
-                        Button {
-                            Task {
-                                await model.play(item.index)
-                                session.pollState()
-                            }
-                        } label: {
-                            Image(systemName: "play.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.blue)
-                        }
-                        .buttonStyle(.plain)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title.isEmpty ? "(제목 없음)" : item.title)
-                                .font(.footnote)
-                                .lineLimit(1)
-                            Text(item.isFile ? "PC 파일: \(item.path)" : "인터넷 링크")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            Task { await model.move(item.index, by: -1) }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(item.index == 0 || model.busy)
-                        Button {
-                            Task { await model.move(item.index, by: 1) }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(item.index >= model.playlistItems.count - 1 || model.busy)
-                        Button(role: .destructive) {
-                            Task { await model.remove(item.index) }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(model.busy)
+                    playlistRow(item)
+                }
+                // 리스트 맨 아래 ＋ 링크 붙여넣기 버튼
+                Section {
+                    Button {
+                        showAddLinkAlert = true
+                    } label: {
+                        Label("링크 붙여넣기", systemImage: "plus.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .disabled(model.busy || model.playlistName.isEmpty)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .refreshable {
+                await model.loadPlaylists()
+            }
+        }
+    }
+
+    private func playlistRow(_ item: PlaylistItem) -> some View {
+        Button {
+            Task {
+                await model.play(item.index)
+                session.pollState()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Text("\(item.index + 1).")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 26, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title.isEmpty ? (item.wait ? "제목 찾는 중…" : "(제목 없음)") : item.title)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if item.isFile {
+                        Text("PC 파일: \(item.path)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if item.wait {
+                        Text("PC 가 제목을 찾고 있어요 · 잠시 뒤 저절로 바뀌어요")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if item.wait {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            await model.loadPlaylists()
+        .buttonStyle(.plain)
+        .disabled(model.busy)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                Task {
+                    await model.remove(item.index)
+                    session.pollState()
+                }
+            } label: {
+                Label("삭제", systemImage: "trash")
+            }
+            Button {
+                Task { await model.move(item.index, by: -1) }
+            } label: {
+                Label("위로", systemImage: "arrow.up")
+            }
+            .tint(.gray)
+            .disabled(item.index == 0 || model.busy)
+            Button {
+                Task { await model.move(item.index, by: 1) }
+            } label: {
+                Label("아래로", systemImage: "arrow.down")
+            }
+            .tint(.gray)
+            .disabled(item.index >= model.playlistItems.count - 1 || model.busy)
         }
     }
 

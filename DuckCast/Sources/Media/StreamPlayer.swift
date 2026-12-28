@@ -20,6 +20,9 @@ import UIKit
 ///   · 버퍼가 마르면 목표를 50ms 씩 올리고(최대 400ms), 3분(180초) 동안 안 마르면 25ms 씩 완만하게 내린다.
 ///   · lowWater 는 8ms — 버퍼가 20ms 아래로 내려가면 시계를 세우기 전에 0.97배로 늦춰 부드럽게 채운다.
 ///   · 목표+0.15초를 넘으면 시계를 1.03배로 살짝 빨리 돌려 따라잡고, 목표+0.5초를 넘을 때만 건너뛴다.
+///   · v0.3.3 — 장시간 시청: 소리 렌더러가 시스템에 의해 자동으로 비워지면(flushed automatically) 바로 복구하고,
+///     오디오 세션 중단·출력 경로 변경 때도 소리를 새로 채운다. PC 영상(media)을 AVPlayer 로 보는 동안은
+///     실시간 소리를 음소거해 PC 소리가 겹치지 않게 한다. 소켓 재연결에서도 다듬은 목표 버퍼를 유지한다.
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -76,6 +79,8 @@ final class StreamPlayer {
     private var interactiveUntil: TimeInterval = 0
     private var wasInteractive = false
     private var currentRate: Float = 1.0
+    /// v0.3.3 — 우리가 시계 배율(1.03·0.97 등)을 바꾼 시각. 시스템 자동 flush 가 이 때문인지 가른다.
+    private var lastRateChangeAt: TimeInterval = 0
     private var lastUnderrunAt: TimeInterval = CACurrentMediaTime()
     /// 지금 시계와 버퍼 끝 사이(초). PC 자동 화질에 ahead 로 보낸다.
     private var aheadUS: Int64 = 0
@@ -94,6 +99,11 @@ final class StreamPlayer {
     }
 
     private var checkTimer: DispatchSourceTimer?
+    /// v0.3.3 — 시스템이 소리 렌더러를 자동으로 비우는 알림(AVSampleBufferAudioRendererWasFlushedAutomatically).
+    private var audioFlushedObserver: NSObjectProtocol?
+    /// 사용자가 켠 음소거와, PC 영상 재생 중 자동으로 거는 음소거를 따로 둔다.
+    private var userMuted = false
+    private var mediaMuted = false
 
     private(set) var hasAudioTrack = false
 
@@ -110,23 +120,45 @@ final class StreamPlayer {
         // 지터 버퍼가 찬 뒤 `setRate(1.0, time:)`으로 직접 출발하므로, 미디어가 적다고 시작을 미루지 않게 한다.
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         startCheckTimer()
+        // v0.3.3 — 장시간 시청 중 시스템이 소리 렌더러를 비워 버리면(전화·출력 경로 변경 등) 다시 채운다.
+        let flushedName = Notification.Name("AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification")
+        audioFlushedObserver = NotificationCenter.default.addObserver(
+            forName: flushedName, object: audioRenderer, queue: nil) { [weak self] _ in
+            guard let self = self else { return }
+            self.renderQueue.async { [weak self] in self?.handleAudioFlushed() }
+        }
     }
 
     deinit {
         checkTimer?.cancel()
+        if let observer = audioFlushedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - 밖으로 여는 조작
 
-    func setVideoGravity(fill: Bool) {
+    func setVideoGravity(mode: VideoFitMode) {
         DispatchQueue.main.async { [weak self] in
-            self?.displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+            self?.displayLayer.videoGravity = mode.gravity
         }
     }
 
     func setMuted(_ muted: Bool) {
         renderQueue.async { [weak self] in
-            self?.audioRenderer.isMuted = muted
+            guard let self = self else { return }
+            self.userMuted = muted
+            self.audioRenderer.isMuted = self.userMuted || self.mediaMuted
+        }
+    }
+
+    /// v0.3.3 — PC 가 영상 링크(media)를 재생하는 동안은 실시간 화면의 소리를 음소거해
+    /// AVPlayer 소리와 겹치지 않게 한다.
+    func setMediaMuted(_ muted: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.mediaMuted = muted
+            self.audioRenderer.isMuted = self.userMuted || self.mediaMuted
         }
     }
 
@@ -187,7 +219,8 @@ final class StreamPlayer {
 
     private func handleInit(_ data: Data) {
         let ok = parser.parseInit(data)
-        resetStreamState()
+        // 소켓 재연결·화질 변경에서도 그동안 다듬은 목표 버퍼(steadyTargetUS)를 유지한다.
+        resetStreamState(keepTarget: true)
 
         let size = parser.videoSize
         let hasAudio = parser.hasAudio
@@ -211,7 +244,7 @@ final class StreamPlayer {
 
     private func handleRestart() {
         parser.reset()
-        resetStreamState()
+        resetStreamState(keepTarget: true)
         if hasAudioTrack {
             hasAudioTrack = false
             DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
@@ -219,7 +252,8 @@ final class StreamPlayer {
     }
 
     /// 스트림 상태·버퍼·시계를 모두 처음으로 되돌린다(renderQueue 위).
-    private func resetStreamState() {
+    /// `keepTarget` — 소켓이 새로 붙을 때(0x03·init)는 장시간 다듬은 목표 버퍼를 그대로 둔다.
+    private func resetStreamState(keepTarget: Bool = false) {
         stopPollingLocked()
         playbackState = .idle
         waitingForKeyframe = true
@@ -227,8 +261,13 @@ final class StreamPlayer {
         firstPTSUS = nil
         maxEndUS = 0
         aheadUS = 0
-        steadyTargetUS = minTargetBufferUS
-        currentTargetUS = minTargetBufferUS
+        if keepTarget {
+            steadyTargetUS = min(maxTargetBufferUS, max(minTargetBufferUS, steadyTargetUS))
+            currentTargetUS = steadyTargetUS
+        } else {
+            steadyTargetUS = minTargetBufferUS
+            currentTargetUS = minTargetBufferUS
+        }
         currentRate = 0.0
         wasInteractive = CACurrentMediaTime() < interactiveUntil
         lastUnderrunAt = CACurrentMediaTime()
@@ -236,7 +275,7 @@ final class StreamPlayer {
         audioQueue.removeAll()
         displayLayer.flush()
         audioRenderer.flush()
-        synchronizer.setRate(0.0, time: .zero)
+        changeRate(0.0, time: .zero)
     }
 
     private func resetLocked() {
@@ -313,6 +352,13 @@ final class StreamPlayer {
         checkTimer = timer
     }
 
+
+    /// v0.3.3 — 시계 배율을 바꾼다. AVSampleBufferAudioRenderer 는 배율 변경 때도 소리를 자동으로 비울 수 있어 시각을 남긴다.
+    private func changeRate(_ rate: Float, time: CMTime) {
+        lastRateChangeAt = CACurrentMediaTime()
+        synchronizer.setRate(rate, time: time)
+    }
+
     /// 시계의 지금 시각(마이크로초). 시계가 멈춰 있으면 멈춘 시각을 돌려준다.
     private func clockUS() -> Int64 {
         let seconds = CMTimeGetSeconds(synchronizer.currentTime())
@@ -363,7 +409,7 @@ final class StreamPlayer {
             aheadUS = max(0, maxEndUS - firstPTS)
             if maxEndUS - firstPTS >= target {
                 playbackState = .playing
-                synchronizer.setRate(1.0, time: CMTime(value: firstPTS, timescale: 1_000_000))
+                changeRate(1.0, time: CMTime(value: firstPTS, timescale: 1_000_000))
                 currentRate = 1.0
             }
         case .playing:
@@ -374,7 +420,7 @@ final class StreamPlayer {
                 // 버퍼가 말기 전에 시계를 세운다. 시계가 미디어 끝을 넘어서 있으면 끝보다 앞쪽에 다시 세운다.
                 let pauseAt = clock <= maxEndUS ? clock : max(0, maxEndUS - lowWater)
                 playbackState = .buffering
-                synchronizer.setRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
+                changeRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
                 currentRate = 0.0
                 underrunCount += 1
                 steadyTargetUS = min(maxTargetBufferUS, steadyTargetUS + targetStepUS)
@@ -383,28 +429,28 @@ final class StreamPlayer {
                 // 목표+0.5초 이상 밀렸을 때만 시계를 최신 쪽으로 앞당겨 건너뛴다.
                 let newTime = maxEndUS - target
                 if newTime > clock {
-                    synchronizer.setRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                    changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
                     currentRate = 1.0
                 }
             } else if currentRate == easeRate {
                 // 감속 중 — 목표만큼 다시 찼으면 1.0배로 돌아온다(찼을 때까지는 0.97배 유지).
                 if ahead >= target {
-                    synchronizer.setRate(1.0, time: synchronizer.currentTime())
+                    changeRate(1.0, time: synchronizer.currentTime())
                     currentRate = 1.0
                 }
             } else if ahead < easeThreshold {
                 // 시계를 0으로 세우기 전에 0.97배로 천천히 — 버퍼가 자연스럽게 차오른다.
-                synchronizer.setRate(easeRate, time: synchronizer.currentTime())
+                changeRate(easeRate, time: synchronizer.currentTime())
                 currentRate = easeRate
             } else if ahead > target + (interactive ? interactiveLeadUS : rateUpLeadUS) {
                 // 목표를 넘으면 1.03배로 살짝 빨리 돌려 끊김 없이 따라잡는다.
                 // v0.3.2 — 조작 중에는 목표+40ms 부터(#730), 감상 중에는 목표+150ms 부터 따라잡는다.
                 if currentRate != rateUp {
-                    synchronizer.setRate(rateUp, time: synchronizer.currentTime())
+                    changeRate(rateUp, time: synchronizer.currentTime())
                     currentRate = rateUp
                 }
             } else if currentRate != 1.0 {
-                synchronizer.setRate(1.0, time: synchronizer.currentTime())
+                changeRate(1.0, time: synchronizer.currentTime())
                 currentRate = 1.0
             }
         case .buffering:
@@ -413,7 +459,7 @@ final class StreamPlayer {
             aheadUS = max(0, maxEndUS - clock)
             if maxEndUS - clock >= target {
                 playbackState = .playing
-                synchronizer.setRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
+                changeRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
                 currentRate = 1.0
             }
         }
@@ -493,6 +539,41 @@ final class StreamPlayer {
         audioQueue.removeAll()
     }
 
+    /// v0.3.3 — 오디오 세션 중단이 끝나거나 출력 경로가 바뀌었을 때(DuckCastSession 이 부른다).
+    /// 쌓여 있던 옛 소리를 버리고 다음 소리부터 새 장치로 채운다(영상 시계는 그대로).
+    func recoverAudio() {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.audioPolling {
+                self.audioPolling = false
+                self.audioRenderer.stopRequestingMediaData()
+            }
+            self.audioRenderer.flush()
+            self.audioQueue.removeAll()
+            if self.playbackState == .playing {
+                self.steadyTargetUS = min(self.maxTargetBufferUS, self.steadyTargetUS + self.recoverStepUS)
+                self.lastUnderrunAt = CACurrentMediaTime()
+            }
+        }
+    }
+
+    /// v0.3.3 — 시스템이 소리 렌더러를 자동으로 비웠을 때(AVSampleBufferAudioRendererWasFlushedAutomatically).
+    /// 이미 비워졌으니 우리가 들고 있던 옛 소리만 버리고, 다음 샘플부터 다시 채운다.
+    private func handleAudioFlushed() {
+        if audioPolling {
+            audioPolling = false
+            audioRenderer.stopRequestingMediaData()
+        }
+        audioQueue.removeAll()
+        audioRenderer.flush()
+        // 우리가 시계 배율을 바꿔서 생긴 flush(1.0↔1.03·0.97)는 흔한 일이라 목표를 올리지 않는다.
+        // 전화·경로 변경처럼 바깥 이유로 비워졌을 때만 여유를 조금 늘린다.
+        if playbackState == .playing, CACurrentMediaTime() - lastRateChangeAt > 0.6 {
+            steadyTargetUS = min(maxTargetBufferUS, steadyTargetUS + recoverStepUS)
+            lastUnderrunAt = CACurrentMediaTime()
+        }
+    }
+
     private func pumpAudio() {
         drainAudio()
         guard !audioQueue.isEmpty, !audioPolling, !audioRenderer.isReadyForMoreMediaData else { return }
@@ -516,7 +597,8 @@ final class StreamPlayer {
         while audioRenderer.isReadyForMoreMediaData, !audioQueue.isEmpty {
             let buffer = audioQueue.removeFirst()
             // 재생 중 시계보다 이미 한참 지난 소리는 건너뛴다(앞당기기 뒤 소리가 몰려 나오지 않게).
-            if playbackState == .playing, bufferEndUS(buffer) < nowUS - 20_000 {
+            // v0.3.3 — 20ms 는 너무 빡빡해 작은 흔들림에도 소리 조각을 버려 끊김처럼 들렸다. 50ms 로 늘린다.
+            if playbackState == .playing, bufferEndUS(buffer) < nowUS - 50_000 {
                 continue
             }
             audioRenderer.enqueue(buffer)

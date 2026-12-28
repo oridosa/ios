@@ -11,18 +11,20 @@ import SwiftUI
 ///   한 번 로그인한다(토큰은 키체인에 남아 다음부터 자동).
 struct MediaShortcutCard: View {
     @EnvironmentObject var session: DuckCastSession
-    @StateObject private var model = MediaPlaylistModel()
+    /// v0.3.3 — ControlPanelView 가 만든 재생목록 모델을 클립보드 카드와 함께 쓴다.
+    @ObservedObject var model: MediaPlaylistModel
 
-    @State private var linkText = ""
     @State private var pinText = ""
     @State private var pendingURL: String?
     @State private var opening = false
     @State private var expanded = false
     @State private var showScanner = false
+    /// v0.3.3 — 지금 재생 중인 영상 URL 자동 채움(✕로 지우면 이 재생에서는 다시 채우지 않는다).
+    @State private var lastAutoFilledURL = ""
+    @State private var autoFillDismissed = false
 
-    private var filePort: Int { session.pcState.filesPort > 0 ? session.pcState.filesPort : 8766 }
     private var nowPlaying: PlaylistNow? { session.pcState.playlistNow }
-    private var trimmedLink: String { linkText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedLink: String { session.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var pinDigits: Int { pinText.filter { $0.isNumber }.count }
 
     var body: some View {
@@ -49,10 +51,22 @@ struct MediaShortcutCard: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .onAppear { prepare() }
+        .onAppear {
+            prepare()
+            applyAutoFillIfNeeded(force: true)
+        }
         .onChange(of: session.connection?.id) { _ in prepare() }
         .onChange(of: session.pcState.filesPort) { _ in prepare() }
         .onChange(of: session.pcState.apiPlaylists) { _ in prepare() }
+        .onChange(of: session.currentPlayURL) { url in
+            // v0.3.3 — 영상이 바뀌면 새 URL 을 링크 칸에 자동으로 채운다.
+            if url.isEmpty {
+                lastAutoFilledURL = ""
+                autoFillDismissed = false
+            } else {
+                applyAutoFillIfNeeded()
+            }
+        }
         .onReceive(session.$refreshTick.dropFirst()) { _ in
             Task { await model.syncAndRefresh() }
         }
@@ -87,24 +101,25 @@ struct MediaShortcutCard: View {
     }
 
     private func prepare() {
-        guard let connection = session.connection else { return }
-        if session.pcState.hasScreenPlaylistAPI {
-            // PC v0.10.1 — 8765 화면 PIN 쿠키만으로 재생목록·링크 바로 재생을 쓴다(8766/파일 PIN 불필요).
-            let sessionRef = session
-            model.useScreen(
-                fetch: { [weak sessionRef] name in
-                    guard let session = sessionRef else { throw ScreenPlaylistError.notConnected }
-                    return try await session.screenPlaylists(name: name)
-                },
-                act: { [weak sessionRef] body in
-                    guard let session = sessionRef else { throw ScreenPlaylistError.notConnected }
-                    return try await session.screenPlaylistAct(body)
-                }
-            )
-        } else {
-            model.useFiles()
-            model.prepare(host: connection.host, port: filePort)
+        guard session.connection != nil else { return }
+        model.prepareForScreenOrFiles(session: session)
+    }
+
+    /// 지금 재생 중인 영상 URL 이 바뀌었으면 링크 칸에 자동으로 채운다(✕로 지운 뒤에는 안 채운다).
+    private func applyAutoFillIfNeeded(force: Bool = false) {
+        let url = session.currentPlayURL
+        guard !url.isEmpty else { return }
+        if !force && url == lastAutoFilledURL { return }
+        lastAutoFilledURL = url
+        guard !autoFillDismissed else { return }
+        if session.linkDraft != url {
+            session.linkDraft = url
         }
+    }
+
+    private func clearLinkField() {
+        session.linkDraft = ""
+        autoFillDismissed = true
     }
 
     // MARK: - 링크 바로 재생
@@ -112,12 +127,24 @@ struct MediaShortcutCard: View {
     private var linkRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                TextField("유튜브·영상 링크 (https://…)", text: $linkText)
+                TextField("유튜브·영상 링크 (https://…)", text: $session.linkDraft)
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .font(.footnote)
+                if !session.linkDraft.isEmpty {
+                    // v0.3.3 — 지우기(✕) 버튼.
+                    Button {
+                        clearLinkField()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("링크 지우기")
+                }
                 Button {
                     playTapped()
                 } label: {
@@ -151,18 +178,21 @@ struct MediaShortcutCard: View {
         guard !url.isEmpty else { return }
         prepare()
         if model.loggedIn {
-            Task { await beginPlay(url) }
+            let basePlayId = session.pcState.playId
+            Task { await beginPlay(url, fromPlayId: basePlayId) }
         } else {
             pendingURL = url
             model.errorMessage = "한 번만 8자리 파일 PIN(또는 파일 QR)으로 연결하면 PC 에서 바로 틀어요."
         }
     }
 
-    private func beginPlay(_ url: String) async {
+    private func beginPlay(_ url: String, fromPlayId: Int) async {
         let ok = await model.playLink(url: url)
         await MainActor.run {
             if ok {
+                session.notePlayedURL(url, fromPlayId: fromPlayId)
                 opening = true
+                session.pollState()
                 session.pollStateBurst()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
                     if opening { opening = false }
@@ -174,7 +204,8 @@ struct MediaShortcutCard: View {
     private func startOpeningIfNeeded() {
         guard let pending = pendingURL, model.loggedIn else { return }
         pendingURL = nil
-        Task { await beginPlay(pending) }
+        let basePlayId = session.pcState.playId
+        Task { await beginPlay(pending, fromPlayId: basePlayId) }
     }
 
     // MARK: - 8자리 파일 PIN / QR
@@ -353,7 +384,7 @@ struct MediaShortcutCard: View {
                         .buttonStyle(.plain)
                         .disabled(model.busy)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title.isEmpty ? "(제목 없음)" : item.title)
+                            Text(item.title.isEmpty ? (item.wait ? "제목 찾는 중…" : "(제목 없음)") : item.title)
                                 .font(.caption)
                                 .lineLimit(1)
                             if item.isFile {
@@ -362,6 +393,11 @@ struct MediaShortcutCard: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                            } else if item.wait {
+                                Text("PC 가 제목을 찾고 있어요 · 잠시 뒤 저절로 바뀌어요")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         }
                         Spacer(minLength: 0)

@@ -75,15 +75,15 @@ struct FailureOverlay: View {
     }
 }
 
-/// PC가 '쉬는 중'(창을 PC로 돌려보낸 상태)일 때 영상 위에 뜨는 띠.
+/// PC가 '대기 모드'(창을 PC로 돌려보낸 상태)일 때 영상 위에 뜨는 띠.
 struct RestingBanner: View {
     var body: some View {
         VStack(spacing: 6) {
             Image(systemName: "pause.circle")
                 .font(.system(size: 34))
-            Text("PC가 쉬는 중이에요")
+            Text("PC가 대기 모드예요")
                 .font(.subheadline.weight(.semibold))
-            Text("오른쪽 도구에서 'PC 전체 화면'이나 창을 골라 주세요.")
+            Text("오른쪽 도구의 '화면 전환'에서 'PC 전체 화면'이나 창을 골라 주세요.")
                 .font(.caption)
                 .multilineTextAlignment(.center)
         }

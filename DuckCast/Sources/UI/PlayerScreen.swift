@@ -28,9 +28,17 @@ struct PlayerScreen: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
+            // v0.3.3 — 잠금모드 동안에는 아래 UI·영상 표면이 어떤 터치도 받지 않는다.
+            .allowsHitTesting(!session.uiLocked)
         }
         .background(Color.black.ignoresSafeArea())
         .overlay(alignment: .top) { noticeOverlay }
+        // v0.3.3 — 잠금모드: 화면 구석에 작은 자물쇠를 띄우고, 옆으로 밀어야 풀린다.
+        .overlay {
+            if session.uiLocked {
+                LockShieldView(onUnlock: { session.unlockScreen() })
+            }
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             session.refreshExternalDisplay()
@@ -86,8 +94,7 @@ struct PlayerScreen: View {
 
             if sidebarOpen {
                 Divider()
-                ControlPanelView(showKeyboardField: true,
-                                 keyboardFocused: $keyboardFocused,
+                ControlPanelView(keyboardFocused: $keyboardFocused,
                                  onManualKeyboard: { keyboardAuto = false },
                                  onCollapse: {
                                      withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = false }
@@ -147,10 +154,11 @@ struct PlayerScreen: View {
                 phoneBottomBar
             }
         }
-        .sheet(isPresented: $showTools) {
+        .sheet(isPresented: $showTools, onDismiss: { keyboardFocused = false }) {
             NavigationStack {
-                ControlPanelView(showKeyboardField: false, keyboardFocused: $keyboardFocused,
-                                 onManualKeyboard: { keyboardAuto = false })
+                ControlPanelView(keyboardFocused: $keyboardFocused,
+                                 onManualKeyboard: { keyboardAuto = false },
+                                 onLockRequested: { showTools = false })
                     .background(Color(.secondarySystemBackground))
                     .navigationTitle("덕캐스트 도구")
                     .navigationBarTitleDisplayMode(.inline)
@@ -193,16 +201,7 @@ struct PlayerScreen: View {
             if session.touchpadMode {
                 TrackpadClickButtons()
             }
-            if session.controlEnabled {
-                SystemKeyboardField(session: session,
-                                    focused: $keyboardFocused,
-                                    placeholder: "PC로 보낼 글자 입력 (시스템 키보드)")
-                    .frame(height: 40)
-                    .padding(.horizontal, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12).fill(Color(.systemBackground).opacity(0.95))
-                    )
-            }
+            // v0.3.3 — 글자 입력 칸은 키보드 바로 위 입력 바(ControlPanelView 의 safeAreaInset)로 옮겼다.
             HStack(spacing: 8) {
                 FloatingIconButton(systemName: "hand.tap",
                                    label: session.controlPending ? "허락 기다리는 중…" : (session.controlEnabled ? "제어 ON" : "제어 OFF"),
@@ -325,5 +324,80 @@ private struct ExternalDisplayHint: View {
         .padding(18)
         .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.55)))
         .allowsHitTesting(false)
+    }
+}
+
+/// v0.3.3 — 잠금모드 막. 화면 전체를 덮어 영상 터치·사이드바·버튼을 모두 막고,
+/// 화면 구석의 작은 자물쇠를 옆 방향으로 밀어야(±70pt) 풀린다.
+struct LockShieldView: View {
+    let onUnlock: () -> Void
+    @State private var dragOffset: CGFloat = 0
+    private let unlockDistance: CGFloat = 70
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            // 뒤로 터치가 새지 않게 화면 전체를 덮고 모든 터치를 잡는다.
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in }
+                        .onEnded { _ in }
+                )
+
+            VStack(alignment: .trailing, spacing: 8) {
+                Text("🔒 잠금 중 · 자물쇠를 옆으로 밀어 해제")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.black.opacity(0.6)))
+
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.5))
+                    ZStack {
+                        Capsule()
+                            .fill(Color.black.opacity(0.6))
+                            .frame(width: 104, height: 48)
+                            .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                        HStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(Circle().fill(Color.blue.opacity(0.9)))
+                                .offset(x: dragOffset)
+                        }
+                        .frame(width: 104, height: 48)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            dragOffset = value.translation.width
+                        }
+                        .onEnded { value in
+                            if abs(value.translation.width) >= unlockDistance {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                dragOffset = 0
+                                onUnlock()
+                            } else {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
+                                    dragOffset = 0
+                                }
+                            }
+                        }
+                )
+            }
+            .padding(18)
+        }
     }
 }

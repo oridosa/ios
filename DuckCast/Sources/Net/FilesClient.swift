@@ -527,6 +527,8 @@ struct PlaylistItem: Identifiable, Equatable {
     let kind: String
     let title: String
     let path: String
+    /// v0.3.3 · PC v0.10.2 — 링크의 제목을 뒤에서 찾는 중이면 true(3초마다 다시 물어 갱신).
+    var wait: Bool = false
     var id: Int { index }
     var isFile: Bool { kind == "file" }
 }
@@ -563,7 +565,8 @@ struct PlaylistShow: Equatable {
                 let title = row["title"] as? String ?? ""
                 let kind = row["kind"] as? String ?? "link"
                 let path = row["path"] as? String ?? ""
-                items.append(PlaylistItem(index: index, kind: kind, title: title, path: path))
+                let wait = row["wait"] as? Bool ?? false
+                items.append(PlaylistItem(index: index, kind: kind, title: title, path: path, wait: wait))
             }
         }
         show.items = items

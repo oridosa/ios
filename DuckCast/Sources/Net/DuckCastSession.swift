@@ -55,11 +55,15 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var rightClickMode = false
     /// 마우스 패드(트랙패드) 모드. 기본값은 지금처럼 화면을 직접 누르는 방식(false)이다.
     @Published var touchpadMode = false
+    /// v0.3.3 — 화면 비율 모드(원본 비율 / 가득 채우기 / 늘리기).
+    @Published var fitMode: VideoFitMode = .aspectFit {
+        didSet { player.setVideoGravity(mode: fitMode) }
+    }
+    /// v0.3.3 — 잠금모드. 켜면 화면 터치·PC 조종·사이드바 조작을 모두 막고,
+    /// 화면 구석의 자물쇠를 옆으로 밀어야 풀린다.
+    @Published var uiLocked = false
     /// 마우스 패드 모드의 가상 커서 위치(0.0~1.0). 매 이동마다 SwiftUI 화면을 다시 그리지 않도록 Published 로 두지 않는다.
     var cursorPoint = CGPoint(x: 0.5, y: 0.5)
-    @Published var fitFill = false {
-        didSet { player.setVideoGravity(fill: fitFill) }
-    }
     @Published var muted = false {
         didSet { player.setMuted(muted) }
     }
@@ -79,6 +83,17 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var windowsLoaded = false
     /// 새로고침 버튼을 누를 때마다 하나씩 오른다 — 사이드바의 재생목록 카드가 이걸 보고 다시 불러온다.
     @Published var refreshTick = 0
+
+    // v0.3.3 · PC v0.10.2 — PC 에서 복사한 링크(`GET /api/clipboard`)
+    @Published var clipItems: [PCClipItem] = []
+    @Published var clipOn = false
+    @Published var clipLoaded = false
+    @Published var clipLoading = false
+    @Published var clipError: String?
+    /// 사이드바 `[유튜브·영상 링크]` 칸에 채워 넣을 글(클립보드 항목·현재 재생 링크가 채운다).
+    @Published var linkDraft: String = ""
+    /// 지금 PC 가 재생 중인 영상의 주소(앱이 시작했거나 클립보드에서 찾음 — `/state` 에는 주소가 없다).
+    @Published var currentPlayURL: String = ""
 
     // 화면 확대(핀치 1~4배)
     @Published var zoomScale: CGFloat = 1.0
@@ -115,6 +130,16 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var bag = Set<AnyCancellable>()
     private var lastVodGeneration = -1
     private var hlsSuppressedURL: String?
+    /// v0.3.3 — app 이 방금 시작한 링크(다음 `/state.play` 변경 때 그 영상의 주소로 확정).
+    private var pendingPlayURL: String?
+    /// 그 링크를 시작하기 전의 `/state.play` 번호(이보다 커진 상태가 오면 그 영상이 시작된 것).
+    private var pendingBasePlayId = -1
+    private var urlPlayId = -1
+    private var urlByTitle: [String: String] = [:]
+    /// v0.3.3 — `/vod-seek` 으로 PC 가 새 조각을 만들면 그 자리로 옮겨 가기 위한 값.
+    private var pendingSeekTarget: Double?
+    private var lastOpenedHLSURL: String?
+    private var audioObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()
@@ -137,6 +162,54 @@ final class DuckCastSession: NSObject, ObservableObject {
             .sink { [weak self] active in self?.mediaActive = active }
             .store(in: &bag)
         externalDisplay.start(session: self)
+        installAudioObservers()
+    }
+
+    deinit {
+        for observer in audioObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// v0.3.3 — 오디오 세션 중단(전화·시리 등)·출력 경로 변경(에어팟·스피커) 복구.
+    private func installAudioObservers() {
+        let center = NotificationCenter.default
+        audioObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                                object: nil, queue: .main) { [weak self] note in
+            self?.handleAudioInterruption(note)
+        })
+        audioObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                                object: nil, queue: .main) { [weak self] note in
+            self?.handleAudioRouteChange(note)
+        })
+    }
+
+    private func handleAudioInterruption(_ note: Notification) {
+        guard !intentionalDisconnect, connection != nil else { return }
+        let raw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
+        guard let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .began {
+            return
+        }
+        // .ended — 오디오 세션을 다시 켜고, 소리 렌더러를 새로 채우고, 소켓으로 새 키프레임부터 받는다.
+        configureAudioSession()
+        player.recoverAudio()
+        if status.isConnected {
+            reopenSocketAfterRestart()
+        }
+    }
+
+    private func handleAudioRouteChange(_ note: Notification) {
+        guard !intentionalDisconnect, connection != nil else { return }
+        let raw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+        guard let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange, .categoryChange:
+            configureAudioSession()
+            player.recoverAudio()
+        default:
+            break
+        }
     }
 
     // MARK: - 연결 / 끊기
@@ -156,6 +229,20 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.controlPending = false
         self.controlStatusText = nil
         self.rightClickMode = false
+        self.uiLocked = false
+        self.clipItems = []
+        self.clipOn = false
+        self.clipLoaded = false
+        self.clipLoading = false
+        self.clipError = nil
+        self.linkDraft = ""
+        self.currentPlayURL = ""
+        self.pendingPlayURL = nil
+        self.pendingBasePlayId = -1
+        self.urlPlayId = -1
+        self.urlByTitle = [:]
+        self.pendingSeekTarget = nil
+        self.lastOpenedHLSURL = nil
         self.pageId = DuckConnection.makePageId()
         self.cursorPoint = CGPoint(x: 0.5, y: 0.5)
         self.reconnectAttempt = 0
@@ -196,6 +283,18 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlPending = false
         controlStatusText = nil
         rightClickMode = false
+        uiLocked = false
+        clipItems = []
+        clipOn = false
+        clipLoaded = false
+        clipLoading = false
+        clipError = nil
+        currentPlayURL = ""
+        pendingPlayURL = nil
+        pendingBasePlayId = -1
+        urlPlayId = -1
+        pendingSeekTarget = nil
+        lastOpenedHLSURL = nil
         cursorPoint = CGPoint(x: 0.5, y: 0.5)
         receivedFPS = 0
         totalFragments = 0
@@ -473,7 +572,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         query.gen = lastVodGeneration
         query.vp9 = false
         if mediaPlayer.isActive && mediaPlayer.isHLS {
-            query.ct = mediaPlayer.currentTime
+            // v0.3.3 · PC v0.10.2 — ct 는 원본 시간(vod.start + 플레이어 시간)이어야
+            // 화질을 바꿔도 보던 자리에서 잇는다.
+            query.ct = pcState.vodStart + mediaPlayer.currentTime
             query.ahead = mediaPlayer.playbackAhead
         } else {
             query.ct = 0
@@ -499,7 +600,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func setPCState(_ state: PCState) {
         let wasAllowed = pcState.controlAllowed
         pcState = state
-        if state.controlApp && wasAllowed && !state.controlAllowed {
+        // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
+        // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
+        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" {
             autoDisableControlAfterPCRevoked()
         }
     }
@@ -518,7 +621,45 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     private func applyState(_ state: PCState) {
+        let previousMode = pcState.mode
         setPCState(state)
+        // v0.3.3 — PC 영상(media)을 AVPlayer 로 보는 동안 실시간 스트림 소리는 음소거(PC 소리 겹침 방지).
+        player.setMediaMuted(state.mode == "media")
+
+        // ── 지금 재생 중인 영상 URL 추적(앱이 시작했거나 클립보드·기억한 제목으로 찾음) ──
+        if state.mode == "media" {
+            if state.hasClipboardAPI && !clipLoaded && !clipLoading {
+                refreshClipboard(silent: true)
+            }
+            if let pending = pendingPlayURL, state.playId > pendingBasePlayId {
+                // 앱이 시작한 영상이 실제로 열렸다 — 그 주소로 확정하고 기다리던 값을 지운다.
+                urlPlayId = state.playId
+                currentPlayURL = pending
+                pendingPlayURL = nil
+                pendingBasePlayId = -1
+            } else if state.playId != urlPlayId {
+                urlPlayId = state.playId
+                if pendingPlayURL == nil {
+                    currentPlayURL = matchClipURL(for: state.title)
+                }
+            } else if let pending = pendingPlayURL, currentPlayURL.isEmpty {
+                currentPlayURL = pending
+            } else if currentPlayURL.isEmpty, !state.title.isEmpty {
+                currentPlayURL = matchClipURL(for: state.title)
+            }
+            if pendingPlayURL == nil, !currentPlayURL.isEmpty, !state.title.isEmpty {
+                rememberURL(currentPlayURL, title: state.title)
+            }
+        } else {
+            urlPlayId = -1
+            if !currentPlayURL.isEmpty { currentPlayURL = "" }
+            if previousMode == "media" {
+                // v0.3.3 — VOD(AVPlayer) → 실시간 PC 화면: 오디오 세션을 다시 켜고
+                // 스트림 소켓을 새로 붙여 소리가 먹통이던 문제를 고친다.
+                configureAudioSession()
+                reopenSocketAfterRestart()
+            }
+        }
         if state.vodGeneration >= 0 {
             lastVodGeneration = state.vodGeneration
         } else if state.mode != "media" {
@@ -527,11 +668,193 @@ final class DuckCastSession: NSObject, ObservableObject {
         // PC 가 영상 링크를 조각(HLS)으로 내보내면 AVPlayer 로 바로 재생한다.
         if state.mode == "media", !state.vodHLS.isEmpty, let url = URL(string: state.vodHLS) {
             if state.vodHLS != hlsSuppressedURL {
+                let isNewURL = state.vodHLS != lastOpenedHLSURL
+                if isNewURL { lastOpenedHLSURL = state.vodHLS }
                 mediaPlayer.playHLS(url: url, title: state.title)
+                mediaPlayer.updateVodMeta(start: state.vodStart, media: state.vodMedia, total: state.duration)
+                if isNewURL, let target = pendingSeekTarget {
+                    pendingSeekTarget = nil
+                    let local = target - state.vodStart
+                    if local > 0.05 {
+                        mediaPlayer.seekWhenReady(to: local)
+                    }
+                }
+            } else {
+                mediaPlayer.updateVodMeta(start: state.vodStart, media: state.vodMedia, total: state.duration)
             }
         } else {
-            if state.mode != "media" { hlsSuppressedURL = nil }
+            if state.mode != "media" {
+                hlsSuppressedURL = nil
+                lastOpenedHLSURL = nil
+                pendingSeekTarget = nil
+            }
             mediaPlayer.stopHLS()
+        }
+    }
+
+    // MARK: - 잠금모드 · 화질 · 시크 · 클립보드 (v0.3.3 · PC v0.10.2)
+
+    /// 잠금모드 켜기 — 화면 터치·PC 조종·사이드바 조작을 모두 막는다.
+    /// 풀기는 화면 구석의 자물쇠를 옆으로 밀어야 한다(PlayerScreen 이 그 자물쇠를 그린다).
+    func lockScreen() {
+        if uiLocked { return }
+        uiLocked = true
+    }
+
+    func unlockScreen() {
+        guard uiLocked else { return }
+        uiLocked = false
+        showNotice("잠금을 풀었어요")
+    }
+
+    /// `POST /quality` (`q=auto` 또는 `q=높이`). 응답의 `quality_state` 로 화질 칸을 바로 바꾼다.
+    func setQuality(_ value: String) {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        let q = value.isEmpty ? "auto" : value
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/quality",
+                                                      form: ["q": q], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection == connection else { return }
+                    if json["ok"] as? Bool ?? false {
+                        var state = self.pcState
+                        PCState.applyQuality(json, to: &state)
+                        self.pcState = state
+                        if let notice = json["notice"] as? String, !notice.isEmpty {
+                            self.showNotice(notice)
+                        }
+                        self.pollStateBurst()
+                    } else {
+                        self.showNotice(json["error"] as? String ?? "화질을 바꾸지 못했어요.")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// 플레이어에서 고른 원본 시간(초)으로 옮긴다. `vod.start` 이전·아직 안 만든 구간이면 PC 에 `/vod-seek`.
+    func seekVodAbsolute(_ target: Double) {
+        guard !uiLocked else { return }
+        let t = max(0, target)
+        let start = pcState.vodStart
+        let span = pcState.vodMedia
+        let needPc: Bool
+        if t < start - 0.05 {
+            needPc = true
+        } else if span > 0 {
+            needPc = t > start + span - 0.15
+        } else {
+            needPc = t > start + 0.5
+        }
+        if !needPc {
+            mediaPlayer.seekLocal(to: max(0, t - start))
+            return
+        }
+        seekVod(to: t)
+    }
+
+    /// `POST /vod-seek t=초` — PC 가 그 지점부터 새 조각을 만든다.
+    func seekVod(to seconds: Double) {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        let target = max(0, seconds)
+        mediaPlayer.isLoading = true
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/vod-seek",
+                                                      form: ["t": String(format: "%.1f", target)], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection == connection else { return }
+                    if json["ok"] as? Bool ?? false {
+                        if json["native"] as? Bool ?? false {
+                            // 이미 만든 조각 안 — 플레이어가 그 자리로 바로 옮긴다.
+                            self.mediaPlayer.seekLocal(to: max(0, target - self.pcState.vodStart))
+                            self.mediaPlayer.isLoading = false
+                        } else {
+                            self.pendingSeekTarget = target
+                        }
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        self.mediaPlayer.isLoading = false
+                        self.showNotice(json["error"] as? String ?? "그 위치로 옮기지 못했어요.")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.mediaPlayer.isLoading = false
+                    self?.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// `GET /api/clipboard` — PC 에서 복사한 링크 최근 5개.
+    func refreshClipboard(silent: Bool = false) {
+        guard !intentionalDisconnect, pcState.hasClipboardAPI, let connection = connection else { return }
+        if clipLoading { return }
+        let token = self.token
+        clipLoading = true
+        if !silent { clipError = nil }
+        Task { [weak self] in
+            do {
+                let snapshot = try await DuckCastAPI.clipboard(connection: connection, token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection == connection else { return }
+                    self.clipLoading = false
+                    self.clipOn = snapshot.on
+                    self.clipItems = snapshot.items
+                    self.clipLoaded = true
+                    self.clipError = nil
+                    if self.pcState.mode == "media", self.currentPlayURL.isEmpty {
+                        self.currentPlayURL = self.matchClipURL(for: self.pcState.title)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection == connection else { return }
+                    self.clipLoading = false
+                    if !silent { self.clipError = DuckCastSession.describe(error) }
+                }
+            }
+        }
+    }
+
+    /// 앱이 링크를 시작했을 때 부른다 — PC `/state.play` 가 `fromPlayId` 보다 커지면 그 영상의 주소로 확정한다.
+    func notePlayedURL(_ url: String, fromPlayId: Int) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingPlayURL = trimmed
+        pendingBasePlayId = fromPlayId
+        currentPlayURL = trimmed
+        // 레이스 — 응답이 오기 전에 이미 새 play 번호를 받아 두었을 수 있어 그대로 두고,
+        // 다음 /state 에서 `state.playId > fromPlayId` 이면 확정한다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            if self?.pendingPlayURL == trimmed { self?.pendingPlayURL = nil }
+        }
+    }
+
+    private func matchClipURL(for title: String) -> String {
+        let key = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return "" }
+        if let item = clipItems.first(where: { $0.title == key && !$0.url.isEmpty }) {
+            return item.url
+        }
+        return urlByTitle[key] ?? ""
+    }
+
+    private func rememberURL(_ url: String, title: String) {
+        let key = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty, !key.isEmpty else { return }
+        if urlByTitle[key] != url {
+            if urlByTitle.count >= 300 { urlByTitle.removeAll() }
+            urlByTitle[key] = url
         }
     }
 
@@ -591,6 +914,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     // MARK: - 제어 명령
 
     private func send(_ command: [String: Any]) {
+        guard !uiLocked else { return }
         guard status.isConnected, let task = wsTask else {
             showNotice("아직 PC와 연결되지 않았어요.")
             return
@@ -638,6 +962,7 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// Toggle·버튼에서 부른다. 켜는 길은 PC 판에 따라 다르다.
     func requestControl(on: Bool) {
+        guard !uiLocked else { return }
         guard on else {
             turnOffControl()
             return
@@ -839,6 +1164,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func pointerMove(x: Double, y: Double) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         // PC 가 조종을 허락하지 않았으면 이동도 보내지 않는다(거절 안내가 줄줄이 뜨지 않게).
         guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
@@ -846,6 +1172,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func click(x: Double, y: Double, right: Bool) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard requireControl() else { return }
         if right {
@@ -857,18 +1184,21 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func dragDown(x: Double, y: Double) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard requireControl() else { return }
         send(["t": "d", "x": x, "y": y, "b": "left"])
     }
 
     func dragUp(x: Double, y: Double) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
         send(["t": "u", "x": x, "y": y, "b": "left", "kb": 1])
     }
 
     func wheel(dx: Double, dy: Double) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard controlEnabled, status.isConnected, pcState.controlAllowed else { return }
         if abs(dy) >= abs(dx) {
@@ -879,12 +1209,14 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func sendKey(_ name: String) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard requireControl() else { return }
         send(["t": "k", "k": name])
     }
 
     func sendText(_ text: String) {
+        guard !uiLocked else { return }
         noteUserInteraction()
         guard !text.isEmpty, controlEnabled, status.isConnected else { return }
         if !pcState.controlAllowed {
@@ -936,7 +1268,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 끊기거나 실패한 상태일 때만 처음부터 다시 연결(`retry`)한다.
     /// 재생목록 카드는 `refreshTick` 이 오르면 스스로 다시 불러온다.
     func refreshAll() {
-        guard connection != nil else { return }
+        guard !uiLocked, connection != nil else { return }
         if status.isConnected {
             reopenSocketAfterRestart()
             pollState()
@@ -953,7 +1285,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// PC 재생목록의 다음/이전(v0.6.7+ `POST /playlist` 8765) — 화면 PIN 세션만으로 된다(파일 PIN 불필요).
     /// PC 가 TV 로 보고 있을 때는 PC 가 거절한다(그건 파일 8766 쪽 `do=next/prev` 가 맡는다).
     func stepPlaylist(_ direction: String) {
-        guard direction == "next" || direction == "prev" else { return }
+        guard !uiLocked, direction == "next" || direction == "prev" else { return }
         guard let connection = connection else { return }
         let token = self.token
         Task { [weak self] in
@@ -1014,22 +1346,39 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func chooseWindow(_ how: String, id: String = "") {
-        guard let connection = connection else { return }
+        guard !uiLocked, let connection = connection else { return }
         let token = self.token
+        // v0.3.3 · PC v0.10.2 — 영상 재생 중 전체 화면·창 고르기(영상 플레이어를 닫고 바로 전환).
+        let switchingFromMedia = pcState.mode == "media" && (how == "full" || how == "pick")
+        let canDirect = pcState.controlWindows
         Task { [weak self] in
             do {
                 var form = ["d": how]
                 if !id.isEmpty {
                     form["w"] = id
                 }
+                if switchingFromMedia && !canDirect {
+                    // 구형 PC(v0.10.1) — 영상 중에는 /windows 가 막혀 있어 먼저 /view-link 로 화면으로 돌린다.
+                    let screen = try await DuckCastAPI.post(connection: connection, path: "/view-link",
+                                                            form: ["d": "screen"], token: token)
+                    if !(screen["ok"] as? Bool ?? false) {
+                        let message = screen["error"] as? String ?? "영상 재생을 멈추지 못했어요."
+                        DispatchQueue.main.async { [weak self] in self?.showNotice(message) }
+                        return
+                    }
+                    DispatchQueue.main.async { [weak self] in self?.closeMediaForScreenSwitch() }
+                }
                 let json = try await DuckCastAPI.post(connection: connection, path: "/windows",
                                                       form: form, token: token)
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if json["ok"] as? Bool ?? false {
+                        if switchingFromMedia { self.closeMediaForScreenSwitch() }
                         if let text = json["text"] as? String, !text.isEmpty {
                             self.showNotice(text)
                         }
+                        self.pollState()
+                        self.pollStateBurst()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                             self.refreshWindows()
                         }
@@ -1045,10 +1394,19 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    /// 영상 재생 중 전체 화면·창으로 바꿀 때 — 플레이어를 바로 닫고, 이 HLS 가 다시 열리지 않게 막는다.
+    private func closeMediaForScreenSwitch() {
+        if !pcState.vodHLS.isEmpty {
+            hlsSuppressedURL = pcState.vodHLS
+        }
+        mediaPlayer.stopHLS()
+        if !currentPlayURL.isEmpty { currentPlayURL = "" }
+    }
+
     // MARK: - 회전
 
     func rotateScreen(_ degrees: Int) {
-        guard let connection = connection else { return }
+        guard !uiLocked, let connection = connection else { return }
         let token = self.token
         Task { [weak self] in
             do {

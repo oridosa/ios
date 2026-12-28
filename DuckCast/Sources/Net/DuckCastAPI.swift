@@ -95,12 +95,18 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+/// PC v0.10.2 `GET /api/clipboard` 응답(복사한 링크 최근 5개).
+struct ClipboardSnapshot: Equatable {
+    var on: Bool = false
+    var items: [PCClipItem] = []
+}
+
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.2"
+    static let appVersion = "0.3.3"
 
     /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
-    /// 예: `DuckCast-iOS/0.3.2 (iPad)`
+    /// 예: `DuckCast-iOS/0.3.3 (iPad)`
     static let userAgent: String = {
         let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return "DuckCast-iOS/\(appVersion) (\(idiom))"
@@ -380,6 +386,54 @@ enum DuckCastAPI {
                 throw ScreenPlaylistError.network("응답이 없어요.")
             }
             return try decodeScreenPlaylist(data, http)
+        } catch let error as ScreenPlaylistError {
+            throw error
+        } catch {
+            throw ScreenPlaylistError.network(error.localizedDescription)
+        }
+    }
+
+    // MARK: - 클립보드 (PC v0.10.2 · 8765 화면 서버, 화면 PIN 쿠키만)
+
+    /// PC v0.10.2 `GET /api/clipboard` — PC 에서 복사한 링크 최근 5개(30분 뒤 사라짐).
+    /// 응답 `{"ok":true,"on":true,"items":[{"id","url","host","title","age"}]}`.
+    /// 오류(404 이 PC 에서는 볼 수 없음 등)는 JSON `error` 를 그대로 담아 던진다.
+    static func clipboard(connection: DuckConnection, token: String?) async throws -> ClipboardSnapshot {
+        guard let url = connection.httpURL(path: "/api/clipboard", includePin: token == nil) else {
+            throw ScreenPlaylistError.notConnected
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ScreenPlaylistError.network("응답이 없어요.")
+            }
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(http.statusCode), let json = json, json["ok"] as? Bool != false {
+                return ClipboardSnapshot(on: json["on"] as? Bool ?? false,
+                                         items: PCClipItem.list(from: json))
+            }
+            var message = ""
+            if let json = json, let error = json["error"] as? String {
+                message = error
+            } else if let text = String(data: data, encoding: .utf8) {
+                message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if message.count > 300 { message = String(message.prefix(300)) }
+            }
+            throw ScreenPlaylistError.http(http.statusCode, message)
         } catch let error as ScreenPlaylistError {
             throw error
         } catch {

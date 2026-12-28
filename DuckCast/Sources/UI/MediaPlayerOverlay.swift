@@ -49,8 +49,26 @@ struct AirPlayVideoButton: UIViewRepresentable {
 
 /// PC 영상 링크(HLS) / PC 파일 바로 재생을 AVPlayer 로 보여 주는 덮개.
 /// 원본 비율(`resizeAspect`)로 꽉 차게 그리고, AirPlay 로 TV 에 그대로 보낼 수 있다.
+///
+/// v0.3.3 · PC v0.10.2
+/// - 화질 선택 UI: `/state` 의 `qualities`·`quality_mode` → `자동` + 지원하는 최대 화질(4K·1440p·1080p…).
+///   `ok == false` 는 흐리게 두고 누르면 `why` 를 안내한다. 고르면 `POST /quality`.
+/// - 시간 표시: `vod.start + currentTime` / 전체 길이는 `/state.duration`.
+/// - 시크: 만든 구간 안이면 플레이어가 바로 옮기고, `vod.start` 이전·아직 안 만든 곳이면 `POST /vod-seek`.
 struct MediaPlayerOverlay: View {
+    @EnvironmentObject var session: DuckCastSession
     @ObservedObject var controller: MediaPlayerController
+
+    @State private var isScrubbing = false
+    @State private var scrubTime: Double = 0
+
+    private var displayTime: Double {
+        isScrubbing ? scrubTime : controller.displayTime
+    }
+
+    private var displayDuration: Double {
+        controller.displayDuration
+    }
 
     var body: some View {
         ZStack {
@@ -118,17 +136,104 @@ struct MediaPlayerOverlay: View {
                         .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.7)))
                         .padding(.horizontal, 24)
                 }
-                if controller.duration > 0 {
-                    Text("\(MediaPlayerOverlay.clock(controller.currentTime)) / \(MediaPlayerOverlay.clock(controller.duration))")
+
+                Spacer(minLength: 0)
+
+                bottomControls
+                    .padding(.bottom, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bottomControls: some View {
+        VStack(spacing: 8) {
+            // v0.3.3 — 화질 선택(자동 + 지원하는 최대 화질까지).
+            if controller.isHLS && !session.pcState.qualities.isEmpty {
+                qualityRow
+            }
+            if displayDuration > 0 {
+                VStack(spacing: 4) {
+                    Slider(value: scrubBinding, in: 0...max(1, displayDuration)) { editing in
+                        if editing {
+                            scrubTime = controller.displayTime
+                            isScrubbing = true
+                        } else if isScrubbing {
+                            isScrubbing = false
+                            commitScrub(scrubTime)
+                        }
+                    }
+                    .tint(.white)
+                    .padding(.horizontal, 18)
+
+                    Text("\(MediaPlayerOverlay.clock(displayTime)) / \(MediaPlayerOverlay.clock(displayDuration))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(Color.black.opacity(0.5)))
-                        .padding(.bottom, 12)
                 }
             }
         }
+    }
+
+    private var scrubBinding: Binding<Double> {
+        Binding(get: { isScrubbing ? scrubTime : controller.displayTime },
+                set: { value in
+                    if !isScrubbing { isScrubbing = true }
+                    scrubTime = value
+                })
+    }
+
+    private func commitScrub(_ value: Double) {
+        let limit = displayDuration > 0 ? displayDuration : value
+        let target = max(0, min(value, limit))
+        if controller.isHLS {
+            session.seekVodAbsolute(target)
+        } else {
+            controller.seek(to: target)
+        }
+    }
+
+    private var qualityRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                qualityChip(title: "자동",
+                            selected: session.pcState.qualityMode != "manual",
+                            enabled: true) {
+                    session.setQuality("auto")
+                }
+                ForEach(session.pcState.qualities) { quality in
+                    qualityChip(title: quality.displayLabel,
+                                selected: session.pcState.qualityMode == "manual" && quality.current,
+                                enabled: quality.ok) {
+                        if quality.ok {
+                            session.setQuality(String(quality.height))
+                        } else {
+                            session.showNotice(quality.why.isEmpty
+                                               ? "이 화질은 지금 이 PC 에서 틀 수 없어요."
+                                               : quality.why)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func qualityChip(title: String, selected: Bool, enabled: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(selected ? .bold : .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(selected ? Color.blue.opacity(0.9) : Color.black.opacity(0.55)))
+                .overlay(Capsule().stroke(Color.white.opacity(selected ? 0.0 : 0.22), lineWidth: 1))
+                .opacity(enabled ? 1 : 0.4)
+        }
+        .buttonStyle(.plain)
     }
 
     static func clock(_ seconds: Double) -> String {

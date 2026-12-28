@@ -32,8 +32,14 @@ final class MediaPlaylistModel: ObservableObject {
     @Published var screenMode = false
     private var screenFetch: ((String) async throws -> PlaylistShow)?
     private var screenAct: (([String: Any]) async throws -> PlaylistShow)?
+    /// v0.3.3 — 링크의 제목을 PC 가 찾는 동안(`wait: true`) 3초마다 최대 1분간 다시 물어본다.
+    private var waitTask: Task<Void, Never>?
 
     private var configuredKey = ""
+
+    deinit {
+        waitTask?.cancel()
+    }
 
     var hostPort: String {
         host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
@@ -156,8 +162,31 @@ final class MediaPlaylistModel: ObservableObject {
         Task { [weak self] in await self?.refresh() }
     }
 
+    /// v0.3.3 — 지금 연결·PC 판에 맞는 길(8765 화면 PIN / 구버전 8766 파일)을 고른다.
+    func prepareForScreenOrFiles(session: DuckCastSession) {
+        guard let connection = session.connection else { return }
+        if session.pcState.hasScreenPlaylistAPI {
+            useScreen(
+                fetch: { [weak session] name in
+                    guard let session = session else { throw ScreenPlaylistError.notConnected }
+                    return try await session.screenPlaylists(name: name)
+                },
+                act: { [weak session] body in
+                    guard let session = session else { throw ScreenPlaylistError.notConnected }
+                    return try await session.screenPlaylistAct(body)
+                }
+            )
+        } else {
+            useFiles()
+            let port = session.pcState.filesPort > 0 ? session.pcState.filesPort : 8766
+            prepare(host: connection.host, port: port)
+        }
+    }
+
     /// 옛 PC(v0.10.0 이하) 또는 화면 PIN 길이 사라지면 8766 파일 서버 길로 돌아간다.
     func useFiles() {
+        waitTask?.cancel()
+        waitTask = nil
         guard screenMode else { return }
         screenMode = false
         screenFetch = nil
@@ -194,13 +223,48 @@ final class MediaPlaylistModel: ObservableObject {
         return nil
     }
 
-    private func apply(_ show: PlaylistShow) {
+    private func apply(_ show: PlaylistShow, rescheduleWait: Bool = true) {
         playlists = show.lists
         if !show.name.isEmpty { playlistName = show.name }
         items = show.items
         mark = show.mark
         now = show.now
         playlistBusy = show.busy
+        if rescheduleWait { scheduleWaitPollIfNeeded() }
+    }
+
+    /// v0.3.3 · PC v0.10.2 — 링크를 넣은 뒤 PC 가 제목을 찾는 중(`wait: true`)이면
+    /// 3초마다 최대 1분(20번) 다시 물어 제목을 자동으로 채운다.
+    private func scheduleWaitPollIfNeeded() {
+        waitTask?.cancel()
+        waitTask = nil
+        guard items.contains(where: { $0.wait }) else { return }
+        let isScreen = screenMode
+        waitTask = Task { [weak self] in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { return }
+                guard let self = self else { return }
+                do {
+                    let show: PlaylistShow
+                    if isScreen {
+                        guard let fetch = self.screenFetch else { return }
+                        show = try await fetch(self.playlistName)
+                    } else {
+                        guard self.client.hasToken() else { return }
+                        show = try await self.client.playlists(name: self.playlistName)
+                    }
+                    let done: Bool = await MainActor.run {
+                        guard self.screenMode == isScreen else { return true }
+                        self.apply(show, rescheduleWait: false)
+                        return !self.items.contains(where: { $0.wait })
+                    }
+                    if done { return }
+                } catch {
+                    // 실패하면 다음 차례(3초 뒤)에 다시 묻는다.
+                }
+            }
+        }
     }
 
     func refresh(silent: Bool = false) async {
@@ -374,7 +438,8 @@ final class MediaPlaylistModel: ObservableObject {
 
     /// 링크를 지금 고른 재생목록(없으면 PC 기본 목록 '내 재생목록')에 넣고 곧바로 재생한다.
     /// 성공하면 PC 가 링크를 여는 중이고, 잠시 뒤 `/state.vod.hls` 로 AVPlayer 가 열린다.
-    func playLink(url: String) async -> Bool {
+    /// `clipId` — PC 클립보드 항목 번호(`POST /api/playlist` 의 `clip` 필드, PC v0.10.2).
+    func playLink(url: String, clipId: String? = nil) async -> Bool {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let scheme = URL(string: trimmed)?.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -402,13 +467,20 @@ final class MediaPlaylistModel: ObservableObject {
             self.statusMessage = "PC 에 링크를 보내는 중…"
         }
         do {
+            var addBody: [String: Any] = ["do": "add", "name": playlistName]
+            if let clipId = clipId, isScreen {
+                addBody["clip"] = clipId
+            } else {
+                addBody["url"] = trimmed
+            }
             var added: PlaylistShow
             do {
-                added = try await perform(["do": "add", "name": playlistName, "url": trimmed])
+                added = try await perform(addBody)
             } catch {
                 // 고른 목록이 PC 에서 바뀌었으면 PC 기본 목록으로 넣어 본다.
                 guard conflictMessage(error) != nil else { throw error }
-                added = try await perform(["do": "add", "name": "", "url": trimmed])
+                addBody["name"] = ""
+                added = try await perform(addBody)
             }
             guard !added.items.isEmpty else {
                 throw ScreenPlaylistError.http(500, "재생목록에 넣지 못했어요. PC 재생목록 화면을 확인해 주세요.")
@@ -441,6 +513,46 @@ final class MediaPlaylistModel: ObservableObject {
             }
             return false
         }
+    }
+
+    /// 클립보드 항목을 재생하지 않고 지금 고른 재생목록에만 넣는다(PC v0.10.2 `clip` 필드).
+    func addClipToPlaylist(clipId: String, fallbackURL: String) async -> Bool {
+        await MainActor.run {
+            if !self.busy { self.busy = true }
+            self.errorMessage = nil
+        }
+        if screenMode {
+            guard let actScreen = screenAct else {
+                await MainActor.run { self.busy = false }
+                return false
+            }
+            do {
+                var show: PlaylistShow
+                do {
+                    show = try await actScreen(["do": "add", "name": playlistName, "clip": clipId])
+                } catch let first {
+                    guard conflictMessage(first) != nil else { throw first }
+                    show = try await actScreen(["do": "add", "name": "", "clip": clipId])
+                }
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.apply(show)
+                    self.busy = false
+                    self.statusMessage = "재생목록에 넣었어요."
+                }
+                return true
+            } catch {
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.busy = false
+                    self.statusMessage = nil
+                    self.errorMessage = self.describe(error)
+                }
+                return false
+            }
+        }
+        await act(["do": "add", "name": playlistName, "url": fallbackURL])
+        return await MainActor.run { self.errorMessage == nil }
     }
 
     func clearMessages() {

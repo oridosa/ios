@@ -38,6 +38,12 @@ final class FilesModel: ObservableObject {
     @Published var playlistBusy = false
 
     private var configuredHost = ""
+    /// v0.3.3 — PC 가 링크 제목을 찾는 중(`wait: true`)이면 3초마다 최대 1분간 다시 묻는다.
+    private var waitTask: Task<Void, Never>?
+
+    deinit {
+        waitTask?.cancel()
+    }
 
     var hostPort: String {
         host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
@@ -160,6 +166,8 @@ final class FilesModel: ObservableObject {
     }
 
     func logout() {
+        waitTask?.cancel()
+        waitTask = nil
         Task { [weak self] in
             guard let self = self else { return }
             await MainActor.run {
@@ -318,13 +326,37 @@ final class FilesModel: ObservableObject {
 
     // MARK: - 재생목록
 
-    private func apply(_ show: PlaylistShow) {
+    private func apply(_ show: PlaylistShow, rescheduleWait: Bool = true) {
         playlists = show.lists
         if !show.name.isEmpty { playlistName = show.name }
         playlistItems = show.items
         playlistMark = show.mark
         playlistNow = show.now
         playlistBusy = show.busy
+        if rescheduleWait { scheduleWaitPollIfNeeded() }
+    }
+
+    /// v0.3.3 · PC v0.10.2 — 링크 추가 뒤 제목을 찾는 중(`wait: true`)인 항목이 있으면
+    /// 3초마다 최대 1분간 `GET /api/playlists` 를 다시 물어 제목을 갱신한다.
+    private func scheduleWaitPollIfNeeded() {
+        waitTask?.cancel()
+        waitTask = nil
+        guard playlistItems.contains(where: { $0.wait }), loggedIn else { return }
+        let wanted = playlistName
+        waitTask = Task { [weak self] in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { return }
+                guard let self = self else { return }
+                guard let show = try? await self.client.playlists(name: wanted) else { continue }
+                let done: Bool = await MainActor.run {
+                    guard self.loggedIn, self.playlistName == wanted else { return true }
+                    self.apply(show, rescheduleWait: false)
+                    return !self.playlistItems.contains(where: { $0.wait })
+                }
+                if done { return }
+            }
+        }
     }
 
     func loadPlaylists(name: String? = nil) async {

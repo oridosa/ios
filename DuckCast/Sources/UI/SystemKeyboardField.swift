@@ -4,6 +4,7 @@ import UIKit
 /// iOS/iPadOS 시스템 키보드(및 아이패드 외장 키보드)로 글자를 받아 DuckCast 제어 API 로 보낸다.
 /// - 조합 중인 한글(마킹 텍스트)은 확정된 앞부분만 보낸다.
 /// - Enter 는 키 명령(`k`), 확정된 글자는 `s`(text), 지우기는 Backspace 로 보낸다.
+/// - v0.3.3 — 키보드 바로 위에 붙는 입력 바(`KeyboardInputBar`) 안에 놓인다(구 자주 쓰는 키 막대 제거).
 struct SystemKeyboardField: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
     @Binding var focused: Bool
@@ -30,11 +31,6 @@ struct SystemKeyboardField: UIViewRepresentable {
         field.textColor = .label
         field.addTarget(coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         coordinator.field = field
-
-        let accessory = KeyboardAccessoryBar()
-        accessory.onKey = { [weak coordinator] key in coordinator?.session.sendKey(key) }
-        accessory.onDone = { [weak coordinator] in coordinator?.closeKeyboard() }
-        field.inputAccessoryView = accessory
         field.onHardwareKey = { [weak coordinator] name in coordinator?.session.sendKey(name) }
 
         return field
@@ -44,14 +40,11 @@ struct SystemKeyboardField: UIViewRepresentable {
         context.coordinator.focused = $focused
         uiView.placeholder = placeholder
         if focused && !uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                if uiView.window != nil && !uiView.isFirstResponder {
-                    uiView.becomeFirstResponder()
-                }
-            }
+            // 입력 바가 막 화면에 붙었을 때는 window 에 들어가기 전일 수 있어 조금 기다렸다가 다시 시도한다.
+            context.coordinator.focusIfNeeded(uiView)
         } else if !focused && uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                if uiView.isFirstResponder {
+            DispatchQueue.main.async { [weak uiView] in
+                if let uiView = uiView, uiView.isFirstResponder {
                     uiView.resignFirstResponder()
                 }
             }
@@ -67,6 +60,20 @@ struct SystemKeyboardField: UIViewRepresentable {
         init(session: DuckCastSession, focused: Binding<Bool>) {
             self.session = session
             self.focused = focused
+        }
+
+        /// 키보드 열기 — 아직 창에 안 붙었으면 잠깐 뒤에 다시 시도한다.
+        func focusIfNeeded(_ field: DuckTextField, attempt: Int = 0) {
+            guard focused.wrappedValue, !field.isFirstResponder else { return }
+            if field.window != nil {
+                _ = field.becomeFirstResponder()
+                return
+            }
+            guard attempt < 8 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak field] in
+                guard let self = self, let field = field else { return }
+                self.focusIfNeeded(field, attempt: attempt + 1)
+            }
         }
 
         @objc func editingChanged(_ textField: UITextField) {
@@ -150,6 +157,42 @@ struct SystemKeyboardField: UIViewRepresentable {
     }
 }
 
+/// v0.3.3 — 아이패드 키보드 바로 위에 붙는 글자 입력 바(`[키보드 열기]` 를 누르면 나타난다).
+/// ControlPanelView 의 `.safeAreaInset(edge: .bottom)` 에 놓여 키보드가 올라오면 키보드 바로 위에 붙는다.
+struct KeyboardInputBar: View {
+    @ObservedObject var session: DuckCastSession
+    @Binding var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            SystemKeyboardField(session: session, focused: $focused,
+                                placeholder: "PC로 보낼 글자 입력 (한글·Enter 가능)")
+                .frame(height: 38)
+            Button {
+                focused = false
+                _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                    to: nil, from: nil, for: nil)
+            } label: {
+                Image(systemName: "keyboard.chevron.compact.down")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, height: 38)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("키보드 닫기")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color(.systemBackground))
+                .shadow(color: .black.opacity(0.12), radius: 6, y: -1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+}
+
 /// 아이패드 외장 키보드(매직키보드 등)의 방향키·Esc·Tab 같은 특수 키를 PC로 보내기 위한 텍스트 필드.
 final class DuckTextField: UITextField {
     var onHardwareKey: ((String) -> Void)?
@@ -183,70 +226,5 @@ final class DuckTextField: UITextField {
         case .keyboardPageDown: return "PageDown"
         default: return nil
         }
-    }
-}
-
-/// 시스템 키보드 위에 뜨는 자주 쓰는 키 막대(Enter·Backspace·방향키 등).
-final class KeyboardAccessoryBar: UIView {
-    var onKey: ((String) -> Void)?
-    var onDone: (() -> Void)?
-
-    override init(frame: CGRect) {
-        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 48))
-        backgroundColor = .secondarySystemBackground
-
-        let scroll = UIScrollView()
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(scroll)
-
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.spacing = 8
-        stack.alignment = .center
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 7),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -7),
-            stack.heightAnchor.constraint(equalToConstant: 34),
-        ])
-
-        let items: [(String, String)] = [
-            ("Enter", "Enter"), ("⌫", "Backspace"), ("Tab", "Tab"), ("Esc", "Escape"),
-            ("←", "ArrowLeft"), ("↑", "ArrowUp"), ("↓", "ArrowDown"), ("→", "ArrowRight"),
-            ("PgUp", "PageUp"), ("PgDn", "PageDown"), ("Home", "Home"), ("End", "End"),
-        ]
-        for (title, key) in items {
-            stack.addArrangedSubview(makeButton(title: title) { [weak self] in
-                self?.onKey?(key)
-            })
-        }
-        stack.addArrangedSubview(makeButton(title: "키보드 닫기") { [weak self] in
-            self?.onDone?()
-        })
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func makeButton(title: String, action: @escaping () -> Void) -> UIButton {
-        let button = UIButton(type: .system)
-        button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
-        button.backgroundColor = .tertiarySystemFill
-        button.layer.cornerRadius = 8
-        button.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        return button
     }
 }

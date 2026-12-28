@@ -7,11 +7,13 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 초저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침 · 사이드바 영상 바로 재생/재생목록 · 8765 화면 PIN 재생목록 | v0.3.2 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 초저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침 · 사이드바 영상 바로 재생/재생목록 · 8765 화면 PIN 재생목록 · 클립보드 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.3 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.2)
+## DuckCast iOS/iPadOS 수신기 (v0.3.3)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
+
+- **v0.3.3 개편 (PC v0.10.2)**: 사이드바를 컴팩트 탭으로 정리(연결 정보 `● 연결됨 · 60fps ▾` 한 줄, 제어가 제일 위 카드) · 제어 카드에 `제어 모드`·`마우스 패드 모드`·`[키보드 열기]`(키보드 바로 위 입력 바) + `/state.control.keys` 에 있는 `[📷 캡처] [Esc] [↶] [↷]` 단축키 + `🔒 잠금모드`(화면 구석 자물쇠를 옆으로 밀어 해제) · `클립보드` 컴팩트 탭(`/state.api.clipboard == 1` → `GET /api/clipboard`, 전체 주소·제목 표시, 톡 누르면 링크 칸 채움·바로 재생·재생목록 추가) · `[유튜브·영상 링크]` 칸에 현재 재생 중인 URL 자동 채움(`✕` 지우기) · 링크 추가 후 `"wait": true` 항목은 3초마다 최대 1분 재조회해 제목 자동 갱신 · `MediaPlayerOverlay` 화질 선택(`자동` + `4K`·`1440p`·`1080p` 등, `ok == false` 는 흐리게 + `why` 안내, `POST /quality`) · `ct = vod.start + currentTime` 전송·시간 표시, 전체 길이는 `/state.duration`, `vod.start` 이전·안 만든 구간 시크는 `POST /vod-seek` · 영상 재생 중에도 `[🖥 전체 화면]`/창을 누르면 `/windows` 로 영상을 닫고 바로 전환(구형 PC는 `/view-link d=screen` 후 `/windows`) · `화면 전환`(구 보낼 것 고르기, `대기모드`) · 화면 `[원본 비율] [가득 채우기] [늘리기]` + 회전 · 소리 음소거 버튼 + 컴팩트 탭(`AirPlay (스피커 · 링크 영상은 TV 화면까지)`) · `[재생목록 · 파일]` 창 왼쪽 `로그아웃`·오른쪽 `✕`, `[재생목록]` 먼저, `[ 내 재생목록 ] [ 2 ] [ ＋ ]` 탭 → `1, 2, 3…` 리스트 → 맨 아래 `＋ 링크 붙여넣기` · VOD→실시간 화면 복귀 시 오디오 세션 재활성화 + 소켓 재연결, 오디오 렌더러 자동 flush·중단·경로 변경 복구, media 재생 중 실시간 소리 음소거, 장시간 지터 버퍼 보강.
 
 - **Vision QR 스캐너**: `AVCaptureVideoDataOutput` + `VNDetectBarcodesRequest` 로 프레임마다 QR을 읽어 0.1초 안팎에 바로 잡힌다. 화면 회전에도 미리보기·Vision 방향을 맞춘다.
 - **즉각 반응 + 부드러움 자동 전환**: 터치·마우스 패드·클릭·스크롤·키보드 입력 중과 직후 1.0초 동안은 버퍼 목표 40ms 초저지연으로 당기고, 멈추면 120ms 감상 모드로 천천히 돌아간다. 버퍼가 마르면 목표를 50ms씩 올리고(최대 400ms), 180초 동안 안 마르면 25ms씩 완만하게 내린다(바닥 120ms). 버퍼가 lowWater×1.8 미만으로 가까워지면 시계를 세우기 전에 0.96배로 늦춰 채운다. 목표+0.15초를 넘으면 시계를 1.03배로 따라잡고, 목표+0.5초를 넘을 때만 건너뛴다.
@@ -24,7 +26,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 - **제어 권한 정리 (v0.3.1)**: 앱이 `sha256(열쇠)` 앞 16자로 기기 번호를 계산해 먼저 `on=check&id=` 만 묻고, 이미 허락된 기기면 받은 nonce 로 바로 `on=1`, 처음 보는 기기(`new`)일 때만 `on=ask` 로 열쇠를 보낸다. PC 가 제어를 끄면(`control.allowed` true→false, `control.app`) 앱의 제어 모드도 자동으로 꺼진다.
 - **마우스 패드(트랙패드)**: 가상 커서 화살표 꼭짓점이 화면 오른쪽/아래 끝까지 닿는다. 끄는 동안 손가락 자리에 은은한 링과 방향 화살표가 뜨고, 0.35초 길게 누른 뒤 밀면 드래그(`d`/`u`). 마우스 패드 모드 하단의 `[좌클릭]` `[우클릭]` 버튼으로 누르기·꾹 눌러 드래그.
 - **터치 스크롤 + 핀치 줌**: 기본 직접 터치에서 한 손가락 스와이프=PC 휠 스크롤, 0.35초 길게 누른 뒤 끌기=드래그, 두 손가락 핀치=1.0~4.0배 확대(확대 중 두 손가락 끌기=팬, 더블탭·`1배로` 버튼으로 복귀, 확대 상태의 탭 좌표도 정확히 역산).
-- **FPS·기기 이름**: 사이드바 연결 정보에 `실제 N fps · 누적 M조각` 표시. User-Agent `DuckCast-iOS/0.3.2 (iPad|iPhone)` 로 PC v0.10.0 목록에 `아이패드 앱`/`아이폰 앱`으로 뜬다.
+- **FPS·기기 이름**: 사이드바 연결 정보에 `실제 N fps · 누적 M조각` 표시. User-Agent `DuckCast-iOS/0.3.3 (iPad|iPhone)` 로 PC v0.10.0 목록에 `아이패드 앱`/`아이폰 앱`으로 뜬다.
 - **외부 디스플레이 TV 출력**: USB-C ↔ HDMI 등 외부 화면이 붙으면 별도 `UIWindow` 로 UI 없이 원본 비율 그대로 출력하고, 아이패드 화면은 마우스 패드·리모컨으로 쓴다(가상 커서도 TV 위에 표시).
 - **허락 기기 제어 (PC v0.10.0)**: 키체인에 둔 32바이트 열쇠로 `POST /control-mode` (`ask` → `check` → HMAC-SHA256 `proof` → `on=1`, 끄기 `on=0`). PC에서 꺼 둔 잠금(`/state.control.locked`)이면 "PC에서 꺼 두었어요. PC에서 켜 주세요".
 - **글 쓰는 곳 자동 키보드**: 좌클릭·드래그 떼기 JSON 에 `"kb": 1` 을 실어 보내면 PC가 같은 소켓으로 `{"typing": true|false|null}` 를 보낸다. `true` 면 시스템 키보드를 자동으로 띄우고, `false` 면 자동으로 연 키보드만 닫는다. 사이드바 안쪽에 작은 비상용 `키보드 열기` 버튼.
@@ -35,7 +37,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 
 ### 빌드
 
-Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.2-unsigned.ipa`로 묶습니다.
+Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.3-unsigned.ipa`로 묶습니다.
 
 ```bash
 brew install xcodegen
@@ -45,7 +47,7 @@ xcodebuild -project DuckCast.xcodeproj -scheme DuckCast -configuration Release -
   -archivePath build/DuckCast.xcarchive archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 mkdir -p build/Payload && cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
-cd build && zip -r DuckCast-0.3.2-unsigned.ipa Payload
+cd build && zip -r DuckCast-0.3.3-unsigned.ipa Payload
 ```
 
 ## hello-duck 빌드
