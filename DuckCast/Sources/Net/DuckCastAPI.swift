@@ -47,6 +47,44 @@ enum DuckCastAPIError: LocalizedError {
     }
 }
 
+/// v0.3.2 · PC v0.10.1 — 8765 화면 서버의 재생목록 API(`/api/playlists`, `/api/playlist`) 오류.
+/// PC 가 JSON `error` 로 돌려준 문구(403 앱 아님 · 404 PIN 꺼짐/못 쓰는 PC · 409 목록 바뀜 · 400 잘못된 요청)는
+/// 그대로 보여 준다.
+enum ScreenPlaylistError: LocalizedError {
+    case notConnected
+    case tooLarge
+    case http(Int, String)
+    case network(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "PC 화면에 먼저 연결해 주세요."
+        case .tooLarge:
+            return "보낸 내용이 너무 커요(8KB 한도). 링크를 조금 줄여 주세요."
+        case .http(let code, let message):
+            if !message.isEmpty {
+                return message
+            }
+            if code == 401 || code == 403 {
+                return "PIN이 필요하거나 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요. (\(code))"
+            }
+            if code == 404 {
+                return "PC에서 재생목록을 쓸 수 없어요. PC 덕캐스트의 PIN을 확인해 주세요. (404)"
+            }
+            if code == 409 {
+                return "그 사이 목록이 바뀌었어요. 다시 보고 눌러 주세요. (409)"
+            }
+            if code == 503 {
+                return "송출이 멈췄어요. PC 덕캐스트에서 [송출 시작]을 눌러 주세요. (503)"
+            }
+            return "PC가 응답하지 않아요. (\(code))"
+        case .network(let message):
+            return "PC에 연결하지 못했어요: \(message)"
+        }
+    }
+}
+
 /// `/pin?pin=` 의 302 리다이렉트(HTML 페이지)를 따라가지 않고 Set-Cookie 만 읽는다.
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -59,10 +97,10 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.1"
+    static let appVersion = "0.3.2"
 
     /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
-    /// 예: `DuckCast-iOS/0.3.1 (iPad)`
+    /// 예: `DuckCast-iOS/0.3.2 (iPad)`
     static let userAgent: String = {
         let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return "DuckCast-iOS/\(appVersion) (\(idiom))"
@@ -268,6 +306,101 @@ enum DuckCastAPI {
         } catch {
             throw DuckCastAPIError.network(error.localizedDescription)
         }
+    }
+
+    // MARK: - 재생목록 (PC v0.10.1 · 8765 화면 서버, 화면 PIN 쿠키만)
+
+    /// PC v0.10.1 `GET /api/playlists?name=이름` — 8766 파일 서버(8자리 파일 PIN) 없이
+    /// 화면 PIN 쿠키(`duckcast_pin`)만으로 재생목록을 본다. 응답 모양은 8766 `/files/api/playlists` 와 같다.
+    /// 오류: 403 앱 아님 · 404 PIN 꺼짐/못 쓰는 PC · 409 목록 바뀜 → JSON `error` 를 그대로 보여 준다.
+    static func screenPlaylists(connection: DuckConnection, token: String?, name: String) async throws -> PlaylistShow {
+        var query: [URLQueryItem] = []
+        if !name.isEmpty { query.append(URLQueryItem(name: "name", value: name)) }
+        guard let url = connection.httpURL(path: "/api/playlists", query: query, includePin: token == nil) else {
+            throw ScreenPlaylistError.notConnected
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ScreenPlaylistError.network("응답이 없어요.")
+            }
+            return try decodeScreenPlaylist(data, http)
+        } catch let error as ScreenPlaylistError {
+            throw error
+        } catch {
+            throw ScreenPlaylistError.network(error.localizedDescription)
+        }
+    }
+
+    /// PC v0.10.1 `POST /api/playlist` (본문 JSON, 8KB 이내) — `do`·`mark`·응답은 8766 `/files/api/playlist` 와 같다.
+    /// `do`: create·add·remove·move·play·next·prev.
+    static func screenPlaylistAct(connection: DuckConnection, token: String?, body: [String: Any]) async throws -> PlaylistShow {
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else {
+            throw ScreenPlaylistError.http(400, "보낸 내용을 읽지 못했어요.")
+        }
+        // PC `do_POST` 의 `/api/playlist` 본문 한도는 8192바이트다(넘으면 413).
+        guard payload.count <= 8192 else {
+            throw ScreenPlaylistError.tooLarge
+        }
+        guard let url = connection.httpURL(path: "/api/playlist", includePin: false) else {
+            throw ScreenPlaylistError.notConnected
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = payload
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ScreenPlaylistError.network("응답이 없어요.")
+            }
+            return try decodeScreenPlaylist(data, http)
+        } catch let error as ScreenPlaylistError {
+            throw error
+        } catch {
+            throw ScreenPlaylistError.network(error.localizedDescription)
+        }
+    }
+
+    /// 8765 재생목록 응답(JSON) → PlaylistShow. 실패면 PC 가 준 `error` 문구를 그대로 담아 던진다.
+    private static func decodeScreenPlaylist(_ data: Data, _ http: HTTPURLResponse) throws -> PlaylistShow {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if (200..<300).contains(http.statusCode), let json = json, json["ok"] as? Bool != false {
+            return PlaylistShow.parse(json)
+        }
+        var message = ""
+        if let json = json, let error = json["error"] as? String {
+            message = error
+        } else if let text = String(data: data, encoding: .utf8) {
+            message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if message.count > 300 { message = String(message.prefix(300)) }
+        }
+        throw ScreenPlaylistError.http(http.statusCode, message)
     }
 
     static func formBody(_ form: [String: String]) -> String {

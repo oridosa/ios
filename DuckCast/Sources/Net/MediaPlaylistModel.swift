@@ -1,19 +1,17 @@
 import Foundation
 import Combine
 
-/// 사이드바의 **[영상 바로 재생 & 재생목록]** 카드가 쓰는 상태 그릇(v0.3.1).
+/// 사이드바의 **[영상 바로 재생 & 재생목록]** 카드가 쓰는 상태 그릇(v0.3.2).
 ///
-/// PC 덕캐스트 v0.10.0 의 실제 구조(코드 확인):
-/// - 8765(화면 서버): 모든 주소가 화면 PIN 세션 뒤에 있다. `/state` 는 PIN 이 없으면 401,
-///   `POST /playlist` 는 `d=next|prev|ended` 만 받는다(지금 트는 목록을 넘기는 것만 — 목록 조회·추가는 없다).
-///   링크를 틀어 달라고 보낼 수 있는 주소는 8765 에 없다. `vod.hls` 도 PIN 을 통과한 `/state.vod.hls` 로만 받는다.
-/// - 8766(파일 서버, https): 재생목록 조회 `/files/api/playlists` 와 고치기 `/files/api/playlist`
-///   (`do=add|play|next|prev` …)가 여기 있고, 8자리 파일 PIN 으로 로그인한 토큰이 필요하다.
-///   재생목록 API 는 `_who`(로그인 확인)만 하고 자리(seat)는 차지하지 않는다.
+/// 두 가지 길을 둔다.
+/// - **화면 PIN 길 (PC v0.10.1+, `/state.api.playlists == 1`)**: 8765 화면 서버의 `GET /api/playlists`·
+///   `POST /api/playlist` 를 화면 PIN 쿠키(`duckcast_pin`)만으로 부른다. 8766 파일 서버도 8자리 파일 PIN 도
+///   필요 없다(목록·추가·재생·삭제·순서·이전/다음). PC 파일(`path`)을 새로 넣는 것만 8766 에 남는다.
+/// - **8766 파일 서버 길 (PC v0.10.0 이하 fallback)**: 재생목록 조회 `/files/api/playlists` 와 고치기
+///   `/files/api/playlist` 에 8자리 파일 PIN 으로 로그인한 토큰이 필요하다(키체인 보관).
 ///
-/// 그래서 [바로 재생] 은: 8766 에 한 번 로그인(토큰은 키체인에 남아 다음부터 자동) →
-/// 링크를 재생목록에 넣고(`do=add`) 곧바로 재생(`do=play`) → PC 가 링크를 HLS 조각으로 바꾸면
-/// `DuckCastSession` 이 `/state.vod.hls` 를 `MediaPlayerController`(AVPlayer + AirPlay) 로 연다.
+/// 어느 길이든 [바로 재생] 은: 링크를 재생목록에 넣고(`do=add`) 곧바로 재생(`do=play`) → PC 가 링크를 HLS 조각으로
+/// 바꾸면 `DuckCastSession` 이 `/state.vod.hls` 를 `MediaPlayerController`(AVPlayer + AirPlay) 로 연다.
 final class MediaPlaylistModel: ObservableObject {
     let client = FilesClient()
 
@@ -29,6 +27,11 @@ final class MediaPlaylistModel: ObservableObject {
     @Published var mark: String = ""
     @Published var now: PlaylistNow?
     @Published var playlistBusy = false
+
+    /// v0.3.2 — true 면 8765 화면 PIN 길(PC v0.10.1 `api.playlists == 1`), false 면 8766 파일 서버 길.
+    @Published var screenMode = false
+    private var screenFetch: ((String) async throws -> PlaylistShow)?
+    private var screenAct: (([String: Any]) async throws -> PlaylistShow)?
 
     private var configuredKey = ""
 
@@ -115,6 +118,10 @@ final class MediaPlaylistModel: ObservableObject {
 
     /// 다른 화면(파일 시트)에서 로그인해 키체인에 들어간 토큰을 다시 읽어 온다.
     func syncAndRefresh() async {
+        if screenMode {
+            await refresh(silent: true)
+            return
+        }
         guard configured else { return }
         client.reloadStoredToken()
         guard client.hasToken() else {
@@ -132,13 +139,59 @@ final class MediaPlaylistModel: ObservableObject {
         await refresh(silent: true)
     }
 
+    // MARK: - 화면 PIN 모드 (PC v0.10.1 · 8765 /api/playlists)
+
+    /// `/state.api.playlists == 1` 이면 8766 로그인 없이 화면 PIN 쿠키만으로 재생목록을 쓴다.
+    /// `fetch`/`act` 는 `DuckCastSession` 이 지금 연결·토큰으로 부른다.
+    func useScreen(fetch: @escaping (String) async throws -> PlaylistShow,
+                   act: @escaping ([String: Any]) async throws -> PlaylistShow) {
+        screenFetch = fetch
+        screenAct = act
+        if screenMode { return }
+        screenMode = true
+        loggedIn = true
+        busy = false
+        errorMessage = nil
+        statusMessage = nil
+        Task { [weak self] in await self?.refresh() }
+    }
+
+    /// 옛 PC(v0.10.0 이하) 또는 화면 PIN 길이 사라지면 8766 파일 서버 길로 돌아간다.
+    func useFiles() {
+        guard screenMode else { return }
+        screenMode = false
+        screenFetch = nil
+        screenAct = nil
+        loggedIn = false
+        busy = false
+        playlists = []
+        playlistName = ""
+        items = []
+        mark = ""
+        now = nil
+        errorMessage = nil
+        statusMessage = nil
+        configured = false
+        configuredKey = ""
+    }
+
     // MARK: - 재생목록
 
     private func describe(_ error: Error) -> String {
         if let files = error as? FilesClientError, let text = files.errorDescription {
             return text
         }
+        if let screen = error as? ScreenPlaylistError, let text = screen.errorDescription {
+            return text
+        }
         return error.localizedDescription
+    }
+
+    /// 409(목록이 그새 바뀜) 이면 PC 가 준 문구를, 아니면 nil 을 돌려준다.
+    private func conflictMessage(_ error: Error) -> String? {
+        if case FilesClientError.conflict(let message) = error { return message }
+        if case ScreenPlaylistError.http(let code, let message) = error, code == 409 { return message }
+        return nil
     }
 
     private func apply(_ show: PlaylistShow) {
@@ -151,6 +204,29 @@ final class MediaPlaylistModel: ObservableObject {
     }
 
     func refresh(silent: Bool = false) async {
+        if screenMode {
+            guard let fetch = screenFetch else { return }
+            await MainActor.run {
+                if !self.busy { self.busy = true }
+                if !silent { self.errorMessage = nil }
+            }
+            do {
+                let show = try await fetch(playlistName)
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.apply(show)
+                    self.busy = false
+                    self.errorMessage = nil
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.busy = false
+                    if !silent { self.errorMessage = self.describe(error) }
+                }
+            }
+            return
+        }
         guard configured, client.hasToken() else { return }
         await MainActor.run {
             if !self.busy { self.busy = true }
@@ -159,6 +235,7 @@ final class MediaPlaylistModel: ObservableObject {
         do {
             let show = try await client.playlists(name: playlistName)
             await MainActor.run {
+                guard !self.screenMode else { return }
                 self.apply(show)
                 self.loggedIn = true
                 self.busy = false
@@ -166,6 +243,7 @@ final class MediaPlaylistModel: ObservableObject {
             }
         } catch {
             await MainActor.run {
+                guard !self.screenMode else { return }
                 self.busy = false
                 if case FilesClientError.unauthorized = error {
                     self.loggedIn = false
@@ -179,12 +257,34 @@ final class MediaPlaylistModel: ObservableObject {
 
     func selectPlaylist(_ name: String) async {
         await MainActor.run { self.playlistName = name }
+        if screenMode {
+            guard let fetch = screenFetch else { return }
+            do {
+                let show = try await fetch(name)
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.apply(show)
+                    self.errorMessage = nil
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.errorMessage = self.describe(error)
+                }
+            }
+            return
+        }
         guard client.hasToken() else { return }
         do {
             let show = try await client.playlists(name: name)
-            await MainActor.run { self.apply(show); self.errorMessage = nil }
+            await MainActor.run {
+                guard !self.screenMode else { return }
+                self.apply(show)
+                self.errorMessage = nil
+            }
         } catch {
             await MainActor.run {
+                guard !self.screenMode else { return }
                 if case FilesClientError.unauthorized = error { self.loggedIn = false }
                 self.errorMessage = self.describe(error)
             }
@@ -196,14 +296,48 @@ final class MediaPlaylistModel: ObservableObject {
             if !self.busy { self.busy = true }
             self.errorMessage = nil
         }
+        if screenMode {
+            guard let actScreen = screenAct else {
+                await MainActor.run { self.busy = false }
+                return
+            }
+            do {
+                let show = try await actScreen(body)
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.apply(show)
+                    self.busy = false
+                }
+            } catch {
+                let message = self.describe(error)
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.busy = false
+                    self.errorMessage = message
+                }
+                if conflictMessage(error) != nil, let fetch = screenFetch {
+                    // 409 — PC 가 준 error 문구는 그대로 둔 채 목록만 새로 받는다.
+                    if let show = try? await fetch(playlistName) {
+                        await MainActor.run {
+                            guard self.screenMode else { return }
+                            self.apply(show)
+                            self.errorMessage = message
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let show = try await client.playlistAct(body)
             await MainActor.run {
+                guard !self.screenMode else { return }
                 self.apply(show)
                 self.busy = false
             }
         } catch {
             await MainActor.run {
+                guard !self.screenMode else { return }
                 self.busy = false
                 if case FilesClientError.unauthorized = error { self.loggedIn = false }
                 self.errorMessage = self.describe(error)
@@ -226,6 +360,16 @@ final class MediaPlaylistModel: ObservableObject {
         await act(["do": "prev"])
     }
 
+    /// 목록에서 빼기(`do=remove`).
+    func remove(_ index: Int) async {
+        await act(["do": "remove", "name": playlistName, "index": index, "mark": mark])
+    }
+
+    /// 순서 바꾸기(`do=move`, by = -1 위 / +1 아래).
+    func move(_ index: Int, by: Int) async {
+        await act(["do": "move", "name": playlistName, "index": index, "by": by, "mark": mark])
+    }
+
     // MARK: - 링크 바로 재생
 
     /// 링크를 지금 고른 재생목록(없으면 PC 기본 목록 '내 재생목록')에 넣고 곧바로 재생한다.
@@ -237,9 +381,20 @@ final class MediaPlaylistModel: ObservableObject {
             await MainActor.run { self.errorMessage = "https:// 로 시작하는 영상 링크를 넣어 주세요." }
             return false
         }
-        guard loggedIn || client.hasToken() else {
-            await MainActor.run { self.errorMessage = "한 번만 8자리 파일 PIN(또는 QR)으로 연결하면 PC 에서 바로 틀어요." }
-            return false
+        let isScreen = screenMode
+        if !isScreen {
+            guard loggedIn || client.hasToken() else {
+                await MainActor.run { self.errorMessage = "한 번만 8자리 파일 PIN(또는 QR)으로 연결하면 PC 에서 바로 틀어요." }
+                return false
+            }
+        }
+        let filesClient = client
+        let screenActClosure = screenAct
+        let perform: ([String: Any]) async throws -> PlaylistShow = { body in
+            if isScreen, let screenActClosure = screenActClosure {
+                return try await screenActClosure(body)
+            }
+            return try await filesClient.playlistAct(body)
         }
         await MainActor.run {
             if !self.busy { self.busy = true }
@@ -249,24 +404,29 @@ final class MediaPlaylistModel: ObservableObject {
         do {
             var added: PlaylistShow
             do {
-                added = try await client.playlistAct(["do": "add", "name": playlistName, "url": trimmed])
-            } catch FilesClientError.conflict {
+                added = try await perform(["do": "add", "name": playlistName, "url": trimmed])
+            } catch {
                 // 고른 목록이 PC 에서 바뀌었으면 PC 기본 목록으로 넣어 본다.
-                added = try await client.playlistAct(["do": "add", "name": "", "url": trimmed])
+                guard conflictMessage(error) != nil else { throw error }
+                added = try await perform(["do": "add", "name": "", "url": trimmed])
             }
             guard !added.items.isEmpty else {
-                throw FilesClientError.server(500, "재생목록에 넣지 못했어요. PC 재생목록 화면을 확인해 주세요.")
+                throw ScreenPlaylistError.http(500, "재생목록에 넣지 못했어요. PC 재생목록 화면을 확인해 주세요.")
             }
             let name = added.name.isEmpty ? playlistName : added.name
-            let index = added.items.count - 1      // 새 항목은 목록 맨 끝에 붙는다(PC playlist.py add).
+            let index = added.items.count - 1      // 새 항목은 목록 맨 끝에 붙는다(PC playlist_api add).
             let played: PlaylistShow
             do {
-                played = try await client.playlistAct(["do": "play", "name": name, "index": index, "mark": added.mark])
-            } catch FilesClientError.conflict(let message) {
-                await refresh(silent: true)
-                throw FilesClientError.conflict(message.isEmpty ? "목록이 바뀌어요. 다시 눌러 주세요." : message)
+                played = try await perform(["do": "play", "name": name, "index": index, "mark": added.mark])
+            } catch {
+                if let conflict = conflictMessage(error) {
+                    await refresh(silent: true)
+                    throw ScreenPlaylistError.http(409, conflict.isEmpty ? "목록이 바뀌어요. 다시 눌러 주세요." : conflict)
+                }
+                throw error
             }
             await MainActor.run {
+                guard self.screenMode == isScreen else { return }
                 self.apply(played)
                 self.busy = false
                 self.statusMessage = "PC 에서 영상을 여는 중…"
@@ -276,7 +436,7 @@ final class MediaPlaylistModel: ObservableObject {
             await MainActor.run {
                 self.busy = false
                 self.statusMessage = nil
-                if case FilesClientError.unauthorized = error { self.loggedIn = false }
+                if case FilesClientError.unauthorized = error, !self.screenMode { self.loggedIn = false }
                 self.errorMessage = self.describe(error)
             }
             return false

@@ -230,7 +230,9 @@ struct ControlCard: View {
                     .foregroundStyle(Color.orange)
             } else if !session.pcState.controlAllowed {
                 Text(session.pcState.controlApp
-                     ? "PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요."
+                     ? (session.pcState.hasScreenPlaylistAPI
+                        ? "제어 모드를 켜면 바로 켜져요(PC v0.10.1). PC에서 뺀 기기만 PC에서 허락을 물어요."
+                        : "PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요.")
                      : "PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜야 눌러서 조종할 수 있어요.")
                     .font(.caption)
                     .foregroundStyle(session.controlEnabled ? Color.orange : Color.secondary)

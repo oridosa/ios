@@ -496,39 +496,6 @@ final class FilesClient {
 
     // MARK: - 재생목록
 
-    private func parsePlaylistShow(_ json: [String: Any]) -> PlaylistShow {
-        var show = PlaylistShow()
-        show.lists = json["lists"] as? [String] ?? []
-        show.name = json["name"] as? String ?? ""
-        show.mark = json["mark"] as? String ?? ""
-        show.busy = json["busy"] as? Bool ?? false
-        var items: [PlaylistItem] = []
-        if let rows = json["items"] as? [[String: Any]] {
-            for (index, row) in rows.enumerated() {
-                let title = row["title"] as? String ?? ""
-                let kind = row["kind"] as? String ?? "link"
-                let path = row["path"] as? String ?? ""
-                items.append(PlaylistItem(index: index, kind: kind, title: title, path: path))
-            }
-        }
-        show.items = items
-        if let now = json["now"] as? [String: Any] {
-            let name = now["name"] as? String ?? ""
-            var info = PlaylistNow(name: name,
-                                   index: (now["index"] as? NSNumber)?.intValue ?? 0,
-                                   number: (now["number"] as? NSNumber)?.intValue ?? 0,
-                                   count: (now["count"] as? NSNumber)?.intValue ?? 0,
-                                   title: now["title"] as? String ?? "",
-                                   hasNext: now["has_next"] as? Bool ?? false,
-                                   hasPrev: now["has_prev"] as? Bool ?? false)
-            if info.name.isEmpty && info.count == 0 { info = PlaylistNow(name: "", index: 0, number: 0, count: 0, title: "", hasNext: false, hasPrev: false) }
-            show.now = info
-        } else {
-            show.now = nil
-        }
-        return show
-    }
-
     func playlists(name: String) async throws -> PlaylistShow {
         var query: [URLQueryItem] = []
         if !name.isEmpty { query.append(URLQueryItem(name: "name", value: name)) }
@@ -537,13 +504,13 @@ final class FilesClient {
         }
         let (data, http) = try await send(request)
         let json = try decode(data, response: http)
-        return parsePlaylistShow(json)
+        return PlaylistShow.parse(json)
     }
 
     func playlistAct(_ body: [String: Any]) async throws -> PlaylistShow {
         let (data, http) = try await postJSON("/files/api/playlist", body, timeout: 20)
         let json = try decode(data, response: http)
-        return parsePlaylistShow(json)
+        return PlaylistShow.parse(json)
     }
 }
 
@@ -581,6 +548,41 @@ struct PlaylistShow: Equatable {
     var mark: String = ""
     var now: PlaylistNow?
     var busy: Bool = false
+
+    /// 8766 `/files/api/playlists`·`/files/api/playlist` 와 8765 `/api/playlists`·`/api/playlist`(PC v0.10.1) 가
+    /// 같은 모양의 JSON 을 돌려준다. 여기서 앱의 PlaylistShow 로 바꾼다.
+    static func parse(_ json: [String: Any]) -> PlaylistShow {
+        var show = PlaylistShow()
+        show.lists = json["lists"] as? [String] ?? []
+        show.name = json["name"] as? String ?? ""
+        show.mark = json["mark"] as? String ?? ""
+        show.busy = json["busy"] as? Bool ?? false
+        var items: [PlaylistItem] = []
+        if let rows = json["items"] as? [[String: Any]] {
+            for (index, row) in rows.enumerated() {
+                let title = row["title"] as? String ?? ""
+                let kind = row["kind"] as? String ?? "link"
+                let path = row["path"] as? String ?? ""
+                items.append(PlaylistItem(index: index, kind: kind, title: title, path: path))
+            }
+        }
+        show.items = items
+        if let now = json["now"] as? [String: Any] {
+            let name = now["name"] as? String ?? ""
+            var info = PlaylistNow(name: name,
+                                   index: (now["index"] as? NSNumber)?.intValue ?? 0,
+                                   number: (now["number"] as? NSNumber)?.intValue ?? 0,
+                                   count: (now["count"] as? NSNumber)?.intValue ?? 0,
+                                   title: now["title"] as? String ?? "",
+                                   hasNext: now["has_next"] as? Bool ?? false,
+                                   hasPrev: now["has_prev"] as? Bool ?? false)
+            if info.name.isEmpty && info.count == 0 { info = PlaylistNow(name: "", index: 0, number: 0, count: 0, title: "", hasNext: false, hasPrev: false) }
+            show.now = info
+        } else {
+            show.now = nil
+        }
+        return show
+    }
 }
 
 struct FileListing {

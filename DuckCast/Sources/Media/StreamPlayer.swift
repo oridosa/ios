@@ -11,9 +11,11 @@ import UIKit
 ///   각 프레임의 PTS에 맞춰 부드럽게 표시한다(DisplayImmediately로 건너뛰지 않는다).
 /// - 소리: `AVSampleBufferAudioRenderer` — 같은 시계에 물려 영상과 함께 재생한다.
 ///   서버가 "PC 소리도 함께 보내기"를 켜 두면 같은 fMP4 안에 AAC 트랙이 함께 온다.
-/// - 지터 버퍼(v0.3.1 — PC 인코더 20ms 조각 10분 시뮬레이션 #720 반영):
+/// - 지터 버퍼(v0.3.2 — PC 인코더 20ms 조각 10분 시뮬레이션 #720 · 조작 중 반응 #730 반영):
 ///   · 조작 중(터치·패드·클릭·스크롤·키보드) 및 직후 1.0초는 목표 60ms 로 당겨 즉각 반응하게 한다.
 ///     조작을 시작할 때 시계를 앞으로 건너뛰어 버퍼를 직접 깎지 않는다(넘친 버퍼는 1.03배 추격으로만 줄임).
+///   · v0.3.2 — 조작 중에만 목표+40ms 부터 1.03배로 따라잡아 버퍼를 ~100ms 로 당긴다(체감 지연 ~89ms, 클로드 #730).
+///     감상 중(조작이 멈춘 뒤)에는 목표+150ms 부터 따라잡는다.
 ///   · 조작이 멈추면 천천히 120ms 감상 모드로 돌아간다(80ms 바닥이 주기적으로 다시 말라 끊기던 것을 고침).
 ///   · 버퍼가 마르면 목표를 50ms 씩 올리고(최대 400ms), 3분(180초) 동안 안 마르면 25ms 씩 완만하게 내린다.
 ///   · lowWater 는 8ms — 버퍼가 20ms 아래로 내려가면 시계를 세우기 전에 0.97배로 늦춰 부드럽게 채운다.
@@ -53,8 +55,12 @@ final class StreamPlayer {
     private let interactiveTargetUS: Int64 = 60_000
     /// 시계를 세우는 바닥선 — 40ms 엔 40ms 마다 멈췄다. 8ms 까지 참고 그 전에 0.97배로 늦춘다.
     private let lowWaterUS: Int64 = 8_000
-    /// 목표보다 이만큼 밀리면 시계를 1.03배로 살짝 빨리 돌려 따라잡는다.
+    /// 목표보다 이만큼 밀리면 시계를 1.03배로 살짝 빨리 돌려 따라잡는다(감상 중).
     private let rateUpLeadUS: Int64 = 150_000
+    /// v0.3.2 (클로드 #730) — 조작 중에만 목표+40ms 부터 1.03배로 따라잡는다.
+    /// 감상 바닥 120ms 에 머물던 버퍼를 ~100ms 로 당겨 조작할 때 화면 늦음을 체감 89ms 수준으로 줄인다.
+    /// (와이파이가 나쁘면 1분에 한 번쯤 멈출 수 있다.) 감상 중에는 rateUpLeadUS(150ms) 부터 따라잡는다.
+    private let interactiveLeadUS: Int64 = 40_000
     private let rateUp: Float = 1.03
     /// 버퍼가 lowWater 에 가까워지면(20ms 아래) 시계를 세우기 전에 0.97배로 부드럽게 늦춰 채운다.
     private let easeRate: Float = 0.97
@@ -390,8 +396,9 @@ final class StreamPlayer {
                 // 시계를 0으로 세우기 전에 0.97배로 천천히 — 버퍼가 자연스럽게 차오른다.
                 synchronizer.setRate(easeRate, time: synchronizer.currentTime())
                 currentRate = easeRate
-            } else if ahead > target + rateUpLeadUS {
-                // 목표+0.15초를 넘으면 1.03배로 살짝 빨리 돌려 끊김 없이 따라잡는다.
+            } else if ahead > target + (interactive ? interactiveLeadUS : rateUpLeadUS) {
+                // 목표를 넘으면 1.03배로 살짝 빨리 돌려 끊김 없이 따라잡는다.
+                // v0.3.2 — 조작 중에는 목표+40ms 부터(#730), 감상 중에는 목표+150ms 부터 따라잡는다.
                 if currentRate != rateUp {
                     synchronizer.setRate(rateUp, time: synchronizer.currentTime())
                     currentRate = rateUp

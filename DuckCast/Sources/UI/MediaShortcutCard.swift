@@ -1,13 +1,14 @@
 import SwiftUI
 
-/// 사이드바의 **[영상 바로 재생 & 재생목록]** 카드(v0.3.1).
+/// 사이드바의 **[영상 바로 재생 & 재생목록]** 카드(v0.3.2).
 ///
 /// - 링크를 넣고 `[바로 재생]` → PC 가 링크를 HLS 조각으로 바꾸면 `/state.vod.hls` 를
 ///   `MediaPlayerController`(AVPlayer + AirPlay)가 연다.
-/// - 지금 트는 재생목록(이름·번호·제목·이전/다음)은 8765 `/state.playlist` 로 파일 로그인 없이도 보인다.
-///   이전/다음도 8765 `POST /playlist`(`d=next|prev`)만으로 된다(PC 가 TV 로 보고 있으면 PC 가 거절).
-/// - 목록 고르기·항목 재생·링크 넣기는 8766 파일 서버에 8자리 파일 PIN(또는 파일 QR)이 한 번 필요하고,
-///   토큰은 키체인에 남아 다음부터 자동이다.
+/// - PC v0.10.1(`/state.api.playlists == 1`)이면 화면 PIN 쿠키(8765)만으로 재생목록을 보고 고친다 —
+///   8766 파일 서버·8자리 파일 PIN 없이 목록 고르기·링크 넣기·재생·삭제·순서·이전/다음이 된다.
+///   PC 파일(`path`)을 새로 넣는 것만 8766([파일 주고받기])에 남는다.
+/// - PC v0.10.0 이하(`api.playlists` 없음)는 기존처럼 8766 파일 서버에 8자리 파일 PIN(또는 파일 QR)으로
+///   한 번 로그인한다(토큰은 키체인에 남아 다음부터 자동).
 struct MediaShortcutCard: View {
     @EnvironmentObject var session: DuckCastSession
     @StateObject private var model = MediaPlaylistModel()
@@ -32,13 +33,18 @@ struct MediaShortcutCard: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
-            if !model.loggedIn { pinRow }
+            if !model.loggedIn && !model.screenMode && !session.pcState.hasScreenPlaylistAPI { pinRow }
             messageRow
             nowPlayingRow
-            if model.loggedIn {
+            if model.loggedIn || model.screenMode || session.pcState.hasScreenPlaylistAPI {
                 playlistSection
             } else {
                 Text("재생목록 목록·항목 재생은 PC [파일 주고받기]의 8자리 파일 PIN 을 한 번 넣으면 여기 바로 보여요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if model.screenMode || session.pcState.hasScreenPlaylistAPI {
+                Text("화면 PIN 으로 바로 연결돼 있어요. PC 파일을 새로 목록에 넣을 때만 [파일 주고받기] 탭의 [재생목록에 추가]를 써 주세요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -46,6 +52,7 @@ struct MediaShortcutCard: View {
         .onAppear { prepare() }
         .onChange(of: session.connection?.id) { _ in prepare() }
         .onChange(of: session.pcState.filesPort) { _ in prepare() }
+        .onChange(of: session.pcState.apiPlaylists) { _ in prepare() }
         .onReceive(session.$refreshTick.dropFirst()) { _ in
             Task { await model.syncAndRefresh() }
         }
@@ -81,7 +88,23 @@ struct MediaShortcutCard: View {
 
     private func prepare() {
         guard let connection = session.connection else { return }
-        model.prepare(host: connection.host, port: filePort)
+        if session.pcState.hasScreenPlaylistAPI {
+            // PC v0.10.1 — 8765 화면 PIN 쿠키만으로 재생목록·링크 바로 재생을 쓴다(8766/파일 PIN 불필요).
+            let sessionRef = session
+            model.useScreen(
+                fetch: { [weak sessionRef] name in
+                    guard let session = sessionRef else { throw ScreenPlaylistError.notConnected }
+                    return try await session.screenPlaylists(name: name)
+                },
+                act: { [weak sessionRef] body in
+                    guard let session = sessionRef else { throw ScreenPlaylistError.notConnected }
+                    return try await session.screenPlaylistAct(body)
+                }
+            )
+        } else {
+            model.useFiles()
+            model.prepare(host: connection.host, port: filePort)
+        }
     }
 
     // MARK: - 링크 바로 재생
@@ -126,6 +149,7 @@ struct MediaShortcutCard: View {
     private func playTapped() {
         let url = trimmedLink
         guard !url.isEmpty else { return }
+        prepare()
         if model.loggedIn {
             Task { await beginPlay(url) }
         } else {
@@ -303,13 +327,22 @@ struct MediaShortcutCard: View {
             }
         }
         if model.items.isEmpty {
-            Text("이 재생목록은 비어 있어요. 위에 링크를 넣고 [바로 재생]하면 여기에 들어가요.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            if model.busy && model.playlists.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("재생목록을 불러오는 중…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("이 재생목록은 비어 있어요. 위에 링크를 넣고 [바로 재생]하면 여기에 들어가요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(visibleItems) { item in
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Button {
                             playItem(item)
                         } label: {
@@ -319,15 +352,52 @@ struct MediaShortcutCard: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(model.busy)
-                        Text(item.title.isEmpty ? "(제목 없음)" : item.title)
-                            .font(.caption)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title.isEmpty ? "(제목 없음)" : item.title)
+                                .font(.caption)
+                                .lineLimit(1)
+                            if item.isFile {
+                                Text("PC 파일 · \(item.path)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
                         Spacer(minLength: 0)
                         if let playing = playingIndex, playing == item.index {
                             Text("재생 중")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.blue)
                         }
+                        // v0.3.2 — 순서 바꾸기·삭제도 8765 화면 PIN 길에서 바로 된다(PC v0.10.1).
+                        Button {
+                            moveItem(item, by: -1)
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.caption2.weight(.semibold))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(item.index == 0 || model.busy)
+                        Button {
+                            moveItem(item, by: 1)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.caption2.weight(.semibold))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(item.index >= model.items.count - 1 || model.busy)
+                        Button(role: .destructive) {
+                            removeItem(item)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption2.weight(.semibold))
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(model.busy)
                     }
                 }
                 if model.items.count > 5 {
@@ -358,6 +428,20 @@ struct MediaShortcutCard: View {
                 session.pollState()
                 session.pollStateBurst()
             }
+        }
+    }
+
+    private func moveItem(_ item: PlaylistItem, by: Int) {
+        Task {
+            await model.move(item.index, by: by)
+            await MainActor.run { session.pollState() }
+        }
+    }
+
+    private func removeItem(_ item: PlaylistItem) {
+        Task {
+            await model.remove(item.index)
+            await MainActor.run { session.pollState() }
         }
     }
 }

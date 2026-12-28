@@ -117,8 +117,8 @@ workflows:
           mkdir -p build/Payload
           cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
           cd build
-          zip -r DuckCast-0.3.1-unsigned.ipa Payload
-          ls -lh DuckCast-0.3.1-unsigned.ipa
-          shasum -a 256 DuckCast-0.3.1-unsigned.ipa
+          zip -r DuckCast-0.3.2-unsigned.ipa Payload
+          ls -lh DuckCast-0.3.2-unsigned.ipa
+          shasum -a 256 DuckCast-0.3.2-unsigned.ipa
     artifacts:
-      - DuckCast/build/DuckCast-0.3.1-unsigned.ipa
+      - DuckCast/build/DuckCast-0.3.2-unsigned.ipa

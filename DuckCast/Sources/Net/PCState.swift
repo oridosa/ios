@@ -27,6 +27,11 @@ struct PCState: Equatable {
     var vodToken: String = ""
     /// v0.3.1 — `/state.playlist`: PC 가 재생목록을 틀고 있을 때 지금 편의 자리(없으면 nil).
     var playlistNow: PlaylistNow? = nil
+    /// v0.3.2 · PC v0.10.1 — `/state.api.playlists == 1` 이면 8765 화면 PIN 쿠키만으로
+    /// `/api/playlists`·`/api/playlist` 재생목록을 쓸 수 있다(8766 파일 서버 불필요).
+    var apiPlaylists: Int = 0
+
+    var hasScreenPlaylistAPI: Bool { apiPlaylists >= 1 }
 
     var isPlayingLink: Bool { mode == "media" }
 
@@ -91,6 +96,9 @@ struct PCState: Equatable {
         }
         if let control = root["control"] as? [String: Any] {
             applyControl(control, to: &state)
+        }
+        if let api = root["api"] as? [String: Any] {
+            state.apiPlaylists = intValue(api["playlists"]) ?? 0
         }
         if let vod = root["vod"] as? [String: Any] {
             state.vodHLS = vod["hls"] as? String ?? ""

@@ -613,6 +613,10 @@ final class DuckCastSession: NSObject, ObservableObject {
             return "PC에서 꺼 두었어요. PC에서 켜 주세요"
         }
         if pcState.controlApp {
+            if pcState.hasScreenPlaylistAPI {
+                // PC v0.10.1 — 앱은 묻지 않고 바로 허락한다(PC 에서 뺀 기기만 PC 에서 묻는다).
+                return "제어 모드를 켜면 바로 켜져요. (PC에서 뺀 기기만 PC에서 허락을 물어요.)"
+            }
             return "제어 모드를 켜면 PC에서 허락을 묻는 창이 떠요. [허락]을 누르면 켜져요."
         }
         return "PC 덕캐스트 앱에서 'TV에서 이 PC 조종'을 켜 주세요."
@@ -713,6 +717,15 @@ final class DuckCastSession: NSObject, ObservableObject {
             if Task.isCancelled { return }
             await MainActor.run { self.applyControlFromResponse(answer) }
             var state = answer["status"] as? String ?? ""
+            // v0.3.2 (클로드 #730) — PC 의 PIN 이 꺼져 있으면 status 없이 error 만 온다.
+            // 65초를 기다리지 않고 그 error 를 바로 안내하고 끝낸다.
+            if state.isEmpty {
+                let message = answer["error"] as? String
+                await MainActor.run {
+                    self.showNotice((message?.isEmpty == false ? message : nil) ?? "제어를 켜지 못했어요.")
+                }
+                return
+            }
             if state == "new" {
                 // 2) 처음 보는 기기만 — 이때 한 번 열쇠를 보내 PC 화면에 허락을 묻는다.
                 answer = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
@@ -746,16 +759,29 @@ final class DuckCastSession: NSObject, ObservableObject {
                 }
             }
             // 3) 허락될 때까지 0.8초마다 번호(id)만으로 다시 묻는다(PC 의 묻는 창은 1분, 문제는 1분).
+            //    v0.10.1 앱은 `ask` 가 바로 `allowed`(nonce 없음)로 오므로 기다리지 않고 곧장 `check` 로 문제를 받는다.
             let deadline = Date().addingTimeInterval(65)
+            var waitNanos: UInt64 = state == "allowed" ? 0 : 800_000_000
             while Date() < deadline {
                 if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                if Task.isCancelled { return }
+                if waitNanos > 0 {
+                    try? await Task.sleep(nanoseconds: waitNanos)
+                    if Task.isCancelled { return }
+                }
+                waitNanos = 800_000_000
                 let check = try await DuckCastAPI.post(connection: connection, path: "/control-mode",
                                                        form: ["on": "check", "id": id], token: token)
                 if Task.isCancelled { return }
                 await MainActor.run { self.applyControlFromResponse(check) }
                 let next = check["status"] as? String ?? ""
+                if next.isEmpty {
+                    // v0.3.2 — 그사이 PC 의 PIN 이 꺼지면 status 없이 error 만 온다. 바로 안내하고 끝낸다.
+                    let message = check["error"] as? String
+                    await MainActor.run {
+                        self.showNotice((message?.isEmpty == false ? message : nil) ?? "제어를 켜지 못했어요.")
+                    }
+                    return
+                }
                 if next == "allowed" {
                     let nonce = check["nonce"] as? String ?? ""
                     if nonce.isEmpty { continue }
@@ -950,6 +976,32 @@ final class DuckCastSession: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - 재생목록 · 링크 바로 재생 (PC v0.10.1 · 8765 화면 PIN 쿠키만, v0.3.2)
+
+    /// `GET /api/playlists?name=` (8765) — 8766 파일 서버 없이 화면 PIN 세션만으로 재생목록을 본다.
+    func screenPlaylists(name: String) async throws -> PlaylistShow {
+        let current: (connection: DuckConnection, token: String?)? = await MainActor.run { [weak self] in
+            guard let self = self, let connection = self.connection else { return nil }
+            return (connection, self.token)
+        }
+        guard let current = current else {
+            throw ScreenPlaylistError.notConnected
+        }
+        return try await DuckCastAPI.screenPlaylists(connection: current.connection, token: current.token, name: name)
+    }
+
+    /// `POST /api/playlist` (8765, 본문 JSON 8KB 이내) — `do=create|add|remove|move|play|next|prev`.
+    func screenPlaylistAct(_ body: [String: Any]) async throws -> PlaylistShow {
+        let current: (connection: DuckConnection, token: String?)? = await MainActor.run { [weak self] in
+            guard let self = self, let connection = self.connection else { return nil }
+            return (connection, self.token)
+        }
+        guard let current = current else {
+            throw ScreenPlaylistError.notConnected
+        }
+        return try await DuckCastAPI.screenPlaylistAct(connection: current.connection, token: current.token, body: body)
     }
 
     /// PC 모드가 막 바뀐 직후(링크 재생 시작 등) `/state` 를 몇 번 더 물어 HLS 주소를 빨리 받는다.

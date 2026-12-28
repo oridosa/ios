@@ -16,11 +16,14 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.2), value: session.connection?.id)
         .onAppear {
             session.refreshExternalDisplay()
+            // v0.3.2 — 키보드가 올라와 있을 때 입력 칸 바깥을 탭하면 바로 내린다.
+            KeyboardDismisser.shared.install()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 session.refreshExternalDisplay()
                 UIApplication.shared.isIdleTimerDisabled = (session.connection != nil && session.status.isConnected)
+                KeyboardDismisser.shared.install()
             }
         }
     }
