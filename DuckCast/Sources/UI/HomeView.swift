@@ -15,6 +15,8 @@ struct HomeView: View {
     @State private var outsidePin = ""
     @State private var pendingOutside: DuckConnection?
     @State private var showOutsidePinPrompt = false
+    /// v0.3.5 (#801-5) — 키체인에 남아 있는 밖 주소 세션(실패 화면에서 돌아왔거나 집 안 PC 연결 뒤에도 남는다).
+    @State private var savedOutside: OutsideSession?
 
     var body: some View {
         NavigationStack {
@@ -22,6 +24,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     hero
                     scanCard
+                    resumeOutsideCard
                     manualCard
                     recentSection
                     footerNote
@@ -39,11 +42,19 @@ struct HomeView: View {
             })
         }
         .onAppear {
+            loadSavedOutside()
             if session.requestScan {
                 session.requestScan = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     showScanner = true
                 }
+            }
+        }
+        .task {
+            // v0.3.5 (#801-5) — 남은 시간이 다 되면 [밖 연결 이어 하기]가 사라지게 5초마다 새로 본다.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                loadSavedOutside()
             }
         }
         .alert("화면 PIN 입력", isPresented: $showOutsidePinPrompt) {
@@ -108,6 +119,56 @@ struct HomeView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - 저장된 밖 연결 이어 하기
+
+    /// v0.3.5 (#801-5) — 키체인에 살아 있는 밖 주소 세션이 남아 있으면 바로 다시 붙는 버튼.
+    @ViewBuilder
+    private var resumeOutsideCard: some View {
+        if let saved = savedOutside {
+            Button {
+                session.connect(saved.connection)
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("밖 연결 이어 하기")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text("\(saved.host) · 남은 시간 \(ConnectionCard.clock(saved.remaining))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text("저장해 둔 밖 주소 연결이 아직 살아 있어요. 누르면 바로 다시 붙어요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// v0.3.5 (#801-5) — 키체인의 밖 세션을 다시 읽는다(만료됐으면 지운다).
+    private func loadSavedOutside() {
+        let saved = OutsideSessionStore.load()
+        if let saved = saved, saved.remaining > 0 {
+            if savedOutside != saved { savedOutside = saved }
+        } else {
+            if saved != nil { OutsideSessionStore.clear() }
+            if savedOutside != nil { savedOutside = nil }
+        }
     }
 
     // MARK: - 직접 입력

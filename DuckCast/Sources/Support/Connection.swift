@@ -88,7 +88,7 @@ struct DuckConnection: Codable, Hashable, Identifiable {
 
     var hostPort: String {
         if outside { return host }
-        return host.contains(":") ? "[\\(host)]:\\(port)" : "\\(host):\\(port)"
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     var maskedPin: String {
@@ -140,7 +140,7 @@ struct DuckConnection: Codable, Hashable, Identifiable {
     /// PC 는 영문 소문자·숫자만 남겨 16자까지 받으므로 `ios` + 12자리로 맞춘다.
     static func makePageId() -> String {
         let random = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        return "ios-\\(random.prefix(12))"
+        return "ios-\(random.prefix(12))"
     }
 
     static func sanitizePin(_ raw: String) -> String {

@@ -21,6 +21,8 @@ struct PlayerScreen: View {
     @State private var keyboardFocused = false
     /// 자동으로 띄운 입력바인지(PC 가 글 쓰는 곳을 눌렀다고 알려 줄 때).
     @State private var keyboardAuto = false
+    /// v0.3.5 (#801-5) — 밖 주소일 때 [연결 끊기] 확인 알림.
+    @State private var showOutsideDisconnectConfirm = false
 
     private var usesPadSidebar: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
@@ -92,6 +94,16 @@ struct PlayerScreen: View {
                 keyboardFocused = true
             }
         }
+        // v0.3.5 (#801-5) — 밖 주소는 끊으면 PC 앞에서 새 코드를 열어야 다시 들어온다. 한 번 묻고 끊는다.
+        .alert("밖 연결 끊기", isPresented: $showOutsideDisconnectConfirm) {
+            Button("끊기", role: .destructive) {
+                closeInputBar()
+                session.disconnect()
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("끊으면 PC에서 새 코드를 열어야 다시 들어올 수 있어요.")
+        }
     }
 
     // MARK: - 입력바 · 잠금 · 메뉴
@@ -154,7 +166,12 @@ struct PlayerScreen: View {
             Divider()
             Button(role: .destructive) {
                 closeInputBar()
-                session.disconnect()
+                // v0.3.5 (#801-5) — 밖 주소는 끊기 전에 한 번 묻는다.
+                if session.connection?.isOutside == true {
+                    showOutsideDisconnectConfirm = true
+                } else {
+                    session.disconnect()
+                }
             } label: {
                 Label("연결 끊기", systemImage: "xmark.circle")
             }
@@ -375,7 +392,9 @@ struct VideoArea: View {
         case .reconnecting(let attempt):
             LoadingOverlay(text: "다시 연결하는 중… (\(attempt))")
         case .failed(let message):
-            FailureOverlay(message: message, onRetry: { session.retry() }, onBack: { session.disconnect() })
+            FailureOverlay(message: message, onRetry: { session.retry() },
+                           // v0.3.5 (#801-5) — 실패 화면의 돌아가기는 키체인의 밖 token 을 남겨 둔다.
+                           onBack: { session.disconnect(clearOutsideSession: false) })
         case .idle, .connected:
             EmptyView()
         }

@@ -292,8 +292,9 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     func connect(_ connection: DuckConnection) {
         disconnectInternal(resetPlayer: true)
-        // v0.3.4 — 집 안 PC 로 연결하면 저장해 둔 밖 주소 세션은 지운다(밖 주소는 그것 하나만 기억).
-        if !connection.isOutside {
+        // v0.3.5 (#801-5) — 집 안 PC 로 연결해도 저장해 둔 밖 주소 세션(token)은 지우지 않는다.
+        // 새 밖 주소 코드로 들어갈 때만(일회용 코드, token 없음) 예전에 기억한 밖 세션을 지운다.
+        if connection.isOutside && (connection.token ?? "").isEmpty {
             OutsideSessionStore.clear()
         }
         self.connection = connection
@@ -356,10 +357,14 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
-    func disconnect(requestScan: Bool = false) {
+    /// v0.3.5 (#801-5) — `clearOutsideSession` 이 false 면 키체인의 밖 주소 token 을 남겨 둔다
+    /// (실패 화면의 돌아가기 → 첫 화면의 [밖 연결 이어 하기] 로 바로 다시 붙는다).
+    func disconnect(requestScan: Bool = false, clearOutsideSession: Bool = true) {
         let shouldScan = requestScan
-        // v0.3.4 — 사용자가 직접 연결을 끊으면 기억한 밖 주소 세션도 지운다(다음 실행에 자동으로 안 붙게).
-        OutsideSessionStore.clear()
+        // 사용자가 [연결 끊기] 로 직접 끊으면 기억한 밖 주소 세션도 지운다(다음 실행에 자동으로 안 붙게).
+        if clearOutsideSession {
+            OutsideSessionStore.clear()
+        }
         disconnectInternal(resetPlayer: true)
         connection = nil
         status = .idle
@@ -455,6 +460,12 @@ final class DuckCastSession: NSObject, ObservableObject {
                     // v0.3.4 (#787) — 주소와 token 은 키체인(ThisDeviceOnly)에만 둔다(최근 연결 목록에는 안 남김).
                     OutsideSessionStore.save(host: connection.host, token: entered.token,
                                              left: entered.left, most: entered.most)
+                    // v0.3.5 (#801-3) — /outside/enter 가 되자마자 token 을 connection 에 넣어 둔다.
+                    // 이어지는 /state 가 실패해 다시 시도해도 이미 쓴 일회용 코드를 또 보내지 않게.
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.connection?.id == connection.id else { return }
+                        self.connection?.token = entered.token
+                    }
                 }
             } else {
                 token = try await DuckCastAPI.login(connection: connection)
@@ -521,7 +532,8 @@ final class DuckCastSession: NSObject, ObservableObject {
                 break
             }
         }
-        if reconnectAttempt >= 4 {
+        // v0.3.5 (#801-4) — 밖 주소는 횟수로 포기하지 않고 남은 시간이 다 될 때까지 다시 시도한다.
+        if connection?.isOutside != true && reconnectAttempt >= 4 {
             fail(message)
         } else {
             scheduleReconnect(message: message)
@@ -530,7 +542,14 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func scheduleReconnect(message: String) {
         guard !intentionalDisconnect, !reconnectScheduled, let connection = connection else { return }
-        if reconnectAttempt >= 4 {
+        let outside = connection.isOutside
+        if outside {
+            // v0.3.5 (#801-4) — 밖 주소는 남은 유효시간이 다 되면 포기한다(그 전까지는 계속 다시 붙는다).
+            if let saved = OutsideSessionStore.load(), saved.remaining <= 0 {
+                handleOutsideClosed("밖 주소 시간이 다 됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                return
+            }
+        } else if reconnectAttempt >= 4 {
             fail(message)
             return
         }
@@ -541,7 +560,19 @@ final class DuckCastSession: NSObject, ObservableObject {
         let attempt = reconnectAttempt
         status = .reconnecting(attempt)
         lastErrorHint = message
-        let delay = min(5.0, 0.7 * Double(attempt))
+        let delay: TimeInterval
+        if outside {
+            // #781 약속 — 1·2·4·8초, 그 뒤 15초마다.
+            switch attempt {
+            case 1: delay = 1
+            case 2: delay = 2
+            case 3: delay = 4
+            case 4: delay = 8
+            default: delay = 15
+            }
+        } else {
+            delay = min(5.0, 0.7 * Double(attempt))
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.intentionalDisconnect, self.connection == connection,
                   self.reconnectGeneration == generation else { return }
