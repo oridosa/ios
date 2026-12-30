@@ -188,6 +188,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var lastClipboardAttemptAt = Date.distantPast
     /// v0.3.6 (#807-7) — `POST /outside d=state` 를 동시에 여러 번 부르지 않게 하는 표시.
     private var outsideStateFetching = false
+    /// v0.3.6 · #812 — 여는 중→꺼짐 전환에서 실패 까닭(`error`)을 받으려고 부른 요청이 이미 묻는 중이면
+    /// 그 답이 끝난 뒤 한 번 더 묻도록 남겨 두는 표시.
+    private var outsideStateRefreshPending = false
     private var lastOutsideStateFetchAt = Date.distantPast
     /// 밖에서 쓰기 남은 시간을 받은 시각(화면 카운트다운 계산용).
     private var outsideControlSyncedAt = Date()
@@ -375,6 +378,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.outsideControlNote = nil
         self.outsideControlBusy = false
         self.outsideStateFetching = false
+        self.outsideStateRefreshPending = false
         self.lastOutsideStateFetchAt = Date.distantPast
         self.outsideControlSyncedAt = Date()
         self.stopOutsidePhasePolling()
@@ -460,6 +464,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         outsideControlNote = nil
         outsideControlBusy = false
         outsideStateFetching = false
+        outsideStateRefreshPending = false
         lastOutsideStateFetchAt = Date.distantPast
         outsideControlSyncedAt = Date()
         stopOutsidePhasePolling()
@@ -1289,6 +1294,11 @@ final class DuckCastSession: NSObject, ObservableObject {
                 refreshOutsideState()
             }
         }
+        // v0.3.6 · #812 — 여는 데 실패해 /state.door 가 먼저 off 로 바뀌면, 2초 물음을 멈추기 전에
+        // `POST /outside d=state` 를 한 번 불러 실패 까닭(`error`)을 받아 둔다.
+        if previousPhase == "opening" && phase == "off" {
+            refreshOutsideState()
+        }
         updateOutsidePhasePolling()
     }
 
@@ -1316,7 +1326,12 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// v0.3.6 · PC v0.10.4 (#807-7) — `POST /outside d=state`: 밖에서 쓰기 상태와 주소·코드를 받는다.
     func refreshOutsideState(quiet: Bool = true) {
-        guard !intentionalDisconnect, pcState.hasOutsideAPI, let connection = connection, !outsideStateFetching else { return }
+        guard !intentionalDisconnect, pcState.hasOutsideAPI, let connection = connection else { return }
+        if outsideStateFetching {
+            // v0.3.6 · #812 — 이미 묻는 중이면 끝난 뒤 한 번 더 묻도록 표시만 남긴다(실패 까닭을 놓치지 않게).
+            outsideStateRefreshPending = true
+            return
+        }
         let token = self.token
         outsideStateFetching = true
         lastOutsideStateFetchAt = Date()
@@ -1329,15 +1344,25 @@ final class DuckCastSession: NSObject, ObservableObject {
                     self.outsideStateFetching = false
                     guard self.connection?.id == connection.id else { return }
                     self.applyOutsideResponse(json)
+                    self.runPendingOutsideRefresh()
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     self.outsideStateFetching = false
                     if !quiet { self.showNotice(DuckCastSession.describe(error)) }
+                    self.runPendingOutsideRefresh()
                 }
             }
         }
+    }
+
+    /// v0.3.6 · #812 — 묻는 중이라 미뤄 둔 `POST /outside d=state` 재요청을 한 번 실행한다.
+    private func runPendingOutsideRefresh() {
+        guard outsideStateRefreshPending else { return }
+        outsideStateRefreshPending = false
+        guard !intentionalDisconnect, pcState.hasOutsideAPI, connection != nil else { return }
+        refreshOutsideState()
     }
 
     /// `POST /outside d=open min=15|30|60|240` — 집 안 와이파이의 앱만(PC 가 밖에서 들어온 앱은 거절한다).

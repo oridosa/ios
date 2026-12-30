@@ -1240,10 +1240,14 @@ struct OutsideCard: View {
                 }
             }
             if !session.outsideControlCan {
-                Text("지금은 PC에서 열 수 없어요. PC 덕캐스트 화면이 잠겨 있거나 송출이 꺼져 있을 수 있어요.")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                // v0.3.6 · #812 — PC 가 d=state 의 error 로 까닭을 주면 그 문구만 보여 주고, 기본 안내는 error 가 없을 때만 띄운다.
+                let errorText = (session.outsideControlNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if errorText.isEmpty {
+                    Text("지금은 PC에서 열 수 없어요. PC 덕캐스트 화면이 잠겨 있거나 송출이 꺼져 있을 수 있어요.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if session.outsideControlBusy {
                 HStack(spacing: 6) {
