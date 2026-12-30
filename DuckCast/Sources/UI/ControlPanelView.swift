@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import Combine
+import UniformTypeIdentifiers
 
 /// 카드 한 칸(제목 + 내용) 껍데기. (v0.3.4 — 대부분의 카드는 오른쪽 위 컴팩트 탭이 있는 `CompactCard` 를 쓴다.)
 struct PanelCard<Content: View>: View {
@@ -82,10 +83,121 @@ struct CompactCard<Content: View>: View {
     }
 }
 
+/// v0.3.8 — 도구 패널 카드의 고유 ID. 사용자가 순서를 바꾸고 UserDefaults 에 기억한다.
+enum ToolCardID: String, CaseIterable, Identifiable {
+    case connection
+    case control
+    case clipboard
+    case media
+    case windows
+    case display
+    case videoMode
+    case sound
+    case outside
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .connection: return "연결 정보"
+        case .control: return "제어"
+        case .clipboard: return "클립보드"
+        case .media: return "영상 · 재생목록 · 파일"
+        case .windows: return "화면 전환"
+        case .display: return "화면"
+        case .videoMode: return "영상 모드"
+        case .sound: return "소리"
+        case .outside: return "밖에서 쓰기"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .connection: return "wifi"
+        case .control: return "hand.tap"
+        case .clipboard: return "doc.on.clipboard"
+        case .media: return "play.rectangle.on.rectangle"
+        case .windows: return "macwindow"
+        case .display: return "rectangle.inset.filled"
+        case .videoMode: return "speedometer"
+        case .sound: return "speaker.wave.2"
+        case .outside: return "globe"
+        }
+    }
+}
+
+/// v0.3.8 — 도구 카드 순서(UserDefaults `duckcast.toolOrder`). 앱을 다시 켜도 그대로 유지된다.
+final class ToolPanelOrderStore: ObservableObject {
+    static let defaultsKey = "duckcast.toolOrder"
+    @Published var order: [ToolCardID]
+    @Published var editing = false
+
+    init() {
+        order = ToolPanelOrderStore.load()
+    }
+
+    static func load() -> [ToolCardID] {
+        let saved = UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []
+        var result: [ToolCardID] = []
+        for raw in saved {
+            if let id = ToolCardID(rawValue: raw), !result.contains(id) { result.append(id) }
+        }
+        // 새로 생긴 카드는 기본 순서대로 뒤에 붙인다.
+        for id in ToolCardID.allCases where !result.contains(id) { result.append(id) }
+        return result
+    }
+
+    func save() {
+        UserDefaults.standard.set(order.map { $0.rawValue }, forKey: ToolPanelOrderStore.defaultsKey)
+    }
+
+    func move(_ id: ToolCardID, direction: Int) {
+        guard let from = order.firstIndex(of: id) else { return }
+        let to = from + direction
+        guard to >= 0, to < order.count else { return }
+        withAnimation(.easeInOut(duration: 0.15)) { order.swapAt(from, to) }
+        save()
+    }
+
+    func move(id: ToolCardID, to target: ToolCardID) {
+        guard let from = order.firstIndex(of: id), let to = order.firstIndex(of: target), from != to else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            let item = order.remove(at: from)
+            order.insert(item, at: to)
+        }
+        save()
+    }
+
+    func reset() {
+        withAnimation(.easeInOut(duration: 0.15)) { order = ToolCardID.allCases }
+        save()
+    }
+}
+
+/// v0.3.8 — 순서 편집 모드에서 카드 손잡이를 다른 카드 위로 끌면 그 자리로 옮긴다.
+struct ToolCardDropDelegate: DropDelegate {
+    let item: ToolCardID
+    @Binding var dragging: ToolCardID?
+    let store: ToolPanelOrderStore
+
+    func validateDrop(info: DropInfo) -> Bool { dragging != nil }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func dropEntered(info: DropInfo) {
+        guard let dragging = dragging, dragging != item else { return }
+        store.move(id: dragging, to: item)
+    }
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
+}
+
 /// 아이패드 오른쪽 사이드바와 아이폰 도구 시트가 함께 쓰는 패널 내용.
 ///
 /// v0.3.4 — 왼쪽 위 숨김 메뉴로 `새로고침·제어모드·마우스패드·잠금모드·대기모드·연결끊기` 가 옮겨 가서
 /// 여기 위쪽 도구 모음은 한 줄(`덕캐스트 도구   접기`)로 줄였다.
+/// v0.3.8 — 패널 전체가 매끄럽게 스크롤되고, `[순서 편집]` 으로 카드 순서를 자유롭게 바꿔 기억한다
+/// (`[기본값 복원]`). `영상 바로 재생` 과 `재생목록 · 파일` 은 한 카드(`MediaShortcutCard`)로 합쳤다.
 struct ControlPanelView: View {
     @EnvironmentObject var session: DuckCastSession
     @Binding var inputBarVisible: Bool
@@ -94,46 +206,161 @@ struct ControlPanelView: View {
     @State private var showFiles = false
     /// v0.3.3 — 재생목록 모델을 클립보드 카드와 영상 바로 재생 카드가 함께 쓴다.
     @StateObject private var playlistModel = MediaPlaylistModel()
+    /// v0.3.8 — 도구 카드 순서(사용자 배치 · UserDefaults 저장).
+    @StateObject private var orderStore = ToolPanelOrderStore()
+    @State private var draggingCard: ToolCardID? = nil
 
     var body: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             VStack(spacing: 12) {
-                // v0.3.4 — 한 줄 머리말: 제목 + [접기] 만 남긴다(새로고침은 왼쪽 위 메뉴로).
-                HStack(spacing: 8) {
-                    Text("덕캐스트 도구")
-                        .font(.headline)
-                    Spacer(minLength: 0)
-                    if let onCollapse = onCollapse {
-                        Button(action: onCollapse) {
-                            Label("접기", systemImage: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                header
+                if orderStore.editing { editHint }
+                ForEach(orderStore.order) { id in
+                    if isVisible(id) {
+                        cardSlot(id)
                     }
-                }
-                .padding(.horizontal, 2)
-
-                ConnectionCard()
-                ControlCard(inputBarVisible: $inputBarVisible, onKeyboardButton: onKeyboardButton)
-                if session.pcState.hasClipboardAPI {
-                    ClipboardCard(model: playlistModel)
-                }
-                MediaShortcutCard(model: playlistModel)
-                FilesCard(isPresented: $showFiles)
-                WindowsCard()
-                DisplayCard()
-                VideoModeCard()
-                SoundCard()
-                if session.pcState.hasOutsideAPI {
-                    OutsideCard()
                 }
             }
             .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollDismissesKeyboard(.interactively)
         .sheet(isPresented: $showFiles, onDismiss: { session.refreshTick += 1 }) {
             FilesSheet()
+        }
+    }
+
+    // MARK: v0.3.8 — 머리말 · 순서 편집
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text("덕캐스트 도구")
+                .font(.headline)
+            Spacer(minLength: 0)
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { orderStore.editing.toggle() }
+            } label: {
+                Label(orderStore.editing ? "순서 완료" : "순서 편집",
+                      systemImage: orderStore.editing ? "checkmark" : "arrow.up.arrow.down")
+                    .font(.footnote.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(orderStore.editing ? Color.accentColor : Color.secondary)
+            .accessibilityLabel(orderStore.editing ? "순서 편집 끝내기" : "도구 순서 편집하기")
+            if let onCollapse = onCollapse {
+                Button(action: onCollapse) {
+                    Label("접기", systemImage: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var editHint: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("카드 손잡이(≡)를 끌어 다른 카드 위에 놓거나 ▲▼ 를 눌러 순서를 바꿔요. 바꾼 순서는 바로 기억돼요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(role: .destructive) {
+                orderStore.reset()
+            } label: {
+                Label("기본값 복원", systemImage: "arrow.counterclockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.tertiarySystemBackground)))
+    }
+
+    private func isVisible(_ id: ToolCardID) -> Bool {
+        switch id {
+        case .clipboard: return session.pcState.hasClipboardAPI
+        case .outside: return session.pcState.hasOutsideAPI
+        default: return true
+        }
+    }
+
+    @ViewBuilder
+    private func cardSlot(_ id: ToolCardID) -> some View {
+        VStack(spacing: 6) {
+            if orderStore.editing { reorderBar(id) }
+            cardView(id)
+                // 편집 중에는 카드 내용(버튼·입력칸)을 못 누르게 해 끌기·화살표에 집중한다.
+                .allowsHitTesting(!orderStore.editing)
+        }
+        .onDrop(of: [.text], delegate: ToolCardDropDelegate(item: id, dragging: $draggingCard, store: orderStore))
+    }
+
+    private func reorderBar(_ id: ToolCardID) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.caption.weight(.bold))
+                Text(id.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+            .onDrag {
+                draggingCard = id
+                return NSItemProvider(object: id.rawValue as NSString)
+            }
+            Spacer(minLength: 0)
+            Button {
+                orderStore.move(id, direction: -1)
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .disabled(orderStore.order.firstIndex(of: id) == 0)
+            .accessibilityLabel("\(id.title) 위로")
+            Button {
+                orderStore.move(id, direction: 1)
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .disabled(orderStore.order.firstIndex(of: id) == orderStore.order.count - 1)
+            .accessibilityLabel("\(id.title) 아래로")
+        }
+    }
+
+    @ViewBuilder
+    private func cardView(_ id: ToolCardID) -> some View {
+        switch id {
+        case .connection:
+            ConnectionCard()
+        case .control:
+            ControlCard(inputBarVisible: $inputBarVisible, onKeyboardButton: onKeyboardButton)
+        case .clipboard:
+            ClipboardCard(model: playlistModel)
+        case .media:
+            MediaShortcutCard(model: playlistModel, showFiles: $showFiles)
+        case .windows:
+            WindowsCard()
+        case .display:
+            DisplayCard()
+        case .videoMode:
+            VideoModeCard()
+        case .sound:
+            SoundCard()
+        case .outside:
+            OutsideCard()
         }
     }
 }
@@ -553,45 +780,70 @@ struct ClipboardCard: View {
             }
             .buttonStyle(.plain)
 
-            HStack(spacing: 6) {
-                Button {
-                    play(item)
-                } label: {
-                    Label("바로 재생", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.busy)
+            // v0.3.8 — 버튼 줄이 좁은 사이드바에서 넘치지 않게 가로 스크롤로 둔다.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    // v0.3.8 — http/https 링크를 한 번 누르면 `영상 바로 보기`로 바로 재생한다.
+                    if isLinkURL(item.url) {
+                        Button {
+                            play(item)
+                        } label: {
+                            Label("링크 재생", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.busy)
+                        .accessibilityLabel("링크 재생 — \(item.title.isEmpty ? item.url : item.title)")
+                    }
 
-                Button {
-                    add(item)
-                } label: {
-                    Label("재생목록", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.busy)
+                    Button {
+                        add(item)
+                    } label: {
+                        Label("재생목록", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.busy)
 
-                // v0.3.4 (#6) — 클립보드의 링크를 이 기기 클립보드로 복사한다.
-                Button {
-                    UIPasteboard.general.string = item.url
-                    session.showNotice("링크를 복사했어요")
-                } label: {
-                    Label("복사", systemImage: "doc.on.doc")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                    // v0.3.4 (#6) — 클립보드의 링크를 이 기기 클립보드로 복사한다.
+                    Button {
+                        UIPasteboard.general.string = item.url
+                        session.showNotice("링크를 복사했어요")
+                    } label: {
+                        Label("복사", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
-                Spacer(minLength: 0)
+                    // v0.3.8 — 링크 칸에 붙여넣기(줄을 누르는 것과 같은 일).
+                    Button {
+                        session.linkDraft = item.url
+                        session.showNotice("링크 칸에 붙여넣었어요")
+                    } label: {
+                        Label("붙여넣기", systemImage: "arrow.down.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemBackground))
         )
+    }
+
+    /// v0.3.8 — 클립보드 항목이 바로 재생할 수 있는 http/https 링크인지.
+    private func isLinkURL(_ url: String) -> Bool {
+        let text = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: text),
+              let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = comps.host, !host.isEmpty else { return false }
+        return true
     }
 
     private func ageText(_ age: Int) -> String {
@@ -631,41 +883,6 @@ struct ClipboardCard: View {
 // MARK: - 4. 영상 바로 재생 & 재생목록 (MediaShortcutCard)
 
 // MediaShortcutCard 는 MediaShortcutCard.swift 에 있다.
-
-// MARK: - 재생목록 · 파일 창
-
-struct FilesCard: View {
-    @EnvironmentObject var session: DuckCastSession
-    @Binding var isPresented: Bool
-    @State private var expanded = false
-
-    var body: some View {
-        CompactCard(title: "재생목록 · 파일", systemImage: "folder",
-                    summary: session.pcState.filesPort > 0 ? "파일 서버 켜짐" : "", expanded: $expanded) {
-            if session.pcState.filesPort > 0 {
-                Text("PC 파일 서버가 켜져 있어요 (포트 \(session.pcState.filesPort)).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if session.connection?.isOutside == true {
-                Text("밖 주소에서는 파일 주고받기는 안 돼요. 재생목록·링크는 그대로 돼요.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("PC 덕캐스트에서 [파일 주고받기]를 켜면 8자리 파일 PIN 이 생겨요. QR 을 찍거나 PIN 을 넣으면 파일을 주고받고, 영상을 바로 틀고, 재생목록을 고칠 수 있어요.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                isPresented = true
-            } label: {
-                Label("재생목록 · 파일 열기", systemImage: "folder.badge.gearshape")
-                    .font(.footnote.weight(.medium))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-        }
-    }
-}
 
 // MARK: - 5. 화면 전환 (구 보낼 것 고르기 · PC v0.9.0+ · v0.3.4 창 최대 4개)
 

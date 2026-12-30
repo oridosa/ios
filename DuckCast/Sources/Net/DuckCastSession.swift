@@ -168,6 +168,24 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// v0.3.7 빌드 13 · 클로드 #827 — 재연결이 2초 안에 안 붙으면 옛 정지 그림을 지우는 예약.
     private var delayedClearWork: DispatchWorkItem?
     private static let delayedClearDelay: TimeInterval = 2.0
+
+    // MARK: - v0.3.8 (클로드 #837) — 유령 연결 감지 · 재연결 백오프 · 앱 재실행 수준 새로고침
+    /// v0.3.8 — `/state` 요청이 아직 끝나지 않았으면 다음 2초 틱은 건너뛴다(요청이 쌓여 밀리던 문제).
+    private var statePollInFlight = false
+    private var statePollStartedAt: Date?
+    /// v0.3.8 — `/state` 가 시간 초과로 연달아 실패한 횟수(3번이면 연결을 새로 맺는다).
+    private var consecutiveStateTimeouts = 0
+    /// v0.3.8 — 마지막으로 영상 조각(WebSocket 데이터)을 받은 시각. 5초 넘게 없으면 유령 연결로 보고 소켓을 새로 연다.
+    private var lastFrameAt = Date()
+    private let frameLock = NSLock()
+    /// v0.3.8 — 조각이 안 와서 소켓을 새로 연 횟수. 세 번 이어지면 완전히 다시 연결한다.
+    private var frameStallCount = 0
+    private static let frameStallTimeout: TimeInterval = 5
+    private static let frameStallMaxReopens = 3
+    /// v0.3.8 — 통계(`{"t":"st"}`) 전송이 아직 끝나지 않았는지(5초마다 쌓이지 않게).
+    private var statsSendInFlight = false
+    /// v0.3.8 · 클로드 #837-1 — 집 연결도 밖처럼 1·2·4·8·15초 백오프로 최대 약 1분까지 다시 붙는다.
+    private static let homeMaxReconnectAttempts = 7
     private var intentionalDisconnect = true
     private var frameCount = 0
     private var totalCount = 0
@@ -429,6 +447,13 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.hlsSuppressedURL = nil
         self.resetZoom()
         self.mediaPlayer.stop()
+        // v0.3.8 — 폴링·조각 감시·통계 전송 상태를 처음으로 돌린다.
+        self.statePollInFlight = false
+        self.statePollStartedAt = nil
+        self.consecutiveStateTimeouts = 0
+        self.frameStallCount = 0
+        self.touchFrameClock()
+        self.statsSendInFlight = false
         self.autoKeyboardShowTick = 0
         self.autoKeyboardHideTick = 0
         configureAudioSession()
@@ -516,8 +541,53 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     func retry() {
+        guard connection != nil else { return }
+        // v0.3.8 — [다시 시도]는 앱을 껐다 켠 것과 같게 남은 상태를 모두 버리고 새로 붙는다.
+        hardReconnect()
+    }
+
+    // MARK: - v0.3.8 — 앱 재실행 수준 새로고침(hardReconnect)
+
+    /// [새로고침]·[다시 시도]·유령 연결 탈출 — 남아 있는 것(소켓·URLSession·타이머·캐시·token·pageId·
+    /// AVPlayer·StreamPlayer 버퍼)을 모두 버리고 처음부터 다시 연결한다. 앱을 껐다 켠 것과 같은 상태다.
+    func hardReconnect(reason: String? = nil) {
         guard let connection = connection else { return }
+        resetStaleState()
         connect(connection)
+        if let reason = reason, !reason.isEmpty { showNotice(reason) }
+    }
+
+    private func resetStaleState() {
+        cancelConnectTimeout()
+        cancelDelayedClearDisplay()
+        stopPolling()
+        stopOutsidePhasePolling()
+        reconnectScheduled = false
+        reconnectAttempt = 0
+        reconnectGeneration += 1
+        noticeWork?.cancel()
+        noticeWork = nil
+        notice = nil
+        controlTask?.cancel()
+        controlTask = nil
+        controlPending = false
+        statePollInFlight = false
+        statePollStartedAt = nil
+        consecutiveStateTimeouts = 0
+        frameStallCount = 0
+        statsSendInFlight = false
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+        token = nil
+        // 공용 URLSession 을 통째로 버리고 새로 만든다(DNS·연결·캐시·반쯤 죽은 소켓 정리).
+        DuckCastAPI.resetNetworkStack()
+        // 영상(HLS·파일) 플레이어와 AVPlayer 자체를 새로 만든다(실패한 아이템·AirPlay 경로가 남지 않게).
+        mediaPlayer.hardReset()
+        player.reset()
+        pageId = DuckConnection.makePageId()
+        touchFrameClock()
     }
 
     // MARK: - v0.3.7 · PC v0.10.5 — 자리 비우기(/leave) · .connecting 15초 타임아웃
@@ -598,6 +668,12 @@ final class DuckCastSession: NSObject, ObservableObject {
         wsSession?.invalidateAndCancel()
         wsSession = nil
         token = nil
+        // v0.3.8 — 폴링·조각 감시·통계 상태도 비운다.
+        statePollInFlight = false
+        statePollStartedAt = nil
+        consecutiveStateTimeouts = 0
+        frameStallCount = 0
+        statsSendInFlight = false
         if resetPlayer {
             player.reset()
         }
@@ -735,7 +811,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             }
         }
         // v0.3.5 (#801-4) — 밖 주소는 횟수로 포기하지 않고 남은 시간이 다 될 때까지 다시 시도한다.
-        if connection?.isOutside != true && reconnectAttempt >= 4 {
+        // v0.3.8 · 클로드 #837-1 — 집도 4번(약 7초) 만에 포기하지 않고 더 오래 다시 붙는다(1·2·4·8·15초 백오프).
+        if connection?.isOutside != true && reconnectAttempt >= DuckCastSession.homeMaxReconnectAttempts {
             fail(message)
         } else {
             scheduleReconnect(message: message)
@@ -754,7 +831,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                 handleOutsideClosed("밖 주소 시간이 다 됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
                 return
             }
-        } else if reconnectAttempt >= 4 {
+        } else if reconnectAttempt >= DuckCastSession.homeMaxReconnectAttempts {
             fail(message)
             return
         }
@@ -766,18 +843,15 @@ final class DuckCastSession: NSObject, ObservableObject {
         let attempt = reconnectAttempt
         status = .reconnecting(attempt)
         lastErrorHint = message
+        // v0.3.8 · 클로드 #837-1 — 집·밖 모두 1·2·4·8초, 그 뒤 15초마다.
+        // (예전 집은 0.7초씩 4번, 대기만 합쳐 약 7초 만에 실패 화면으로 넘어갔다.)
         let delay: TimeInterval
-        if outside {
-            // #781 약속 — 1·2·4·8초, 그 뒤 15초마다.
-            switch attempt {
-            case 1: delay = 1
-            case 2: delay = 2
-            case 3: delay = 4
-            case 4: delay = 8
-            default: delay = 15
-            }
-        } else {
-            delay = min(5.0, 0.7 * Double(attempt))
+        switch attempt {
+        case 1: delay = 1
+        case 2: delay = 2
+        case 3: delay = 4
+        case 4: delay = 8
+        default: delay = 15
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.intentionalDisconnect, self.connection == connection,
@@ -795,6 +869,12 @@ final class DuckCastSession: NSObject, ObservableObject {
         connectionGeneration += 1
         cancelConnectTimeout()
         cancelDelayedClearDisplay()
+        // v0.3.8 — 폴링·조각 감시·통계 전송 상태도 비운다.
+        statePollInFlight = false
+        statePollStartedAt = nil
+        consecutiveStateTimeouts = 0
+        frameStallCount = 0
+        statsSendInFlight = false
         // v0.3.7 — 실패 화면 뒤에 옛 정지 그림이 남지 않게 화면을 비운다.
         player.clearDisplay()
         status = .failed(message)
@@ -810,6 +890,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func openSocket(connection: DuckConnection, token: String?) {
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsSession?.invalidateAndCancel()
+        // v0.3.8 — 새 소켓을 여는 순간부터 5초 유예를 다시 세고, 이전 소켓의 통계 전송 표시를 비운다.
+        touchFrameClock()
+        statsSendInFlight = false
         // v0.3.4 · PC v0.10.3 — `/state.api.modes == 1` 이면 보는 기기가 고른 모드를 싣는다.
         let modeParam = pcState.hasStreamModes ? streamMode.rawValue : nil
         guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam) else {
@@ -817,7 +900,9 @@ final class DuckCastSession: NSObject, ObservableObject {
             return
         }
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
+        // v0.3.8 — WebSocket 이 60초 동안 데이터가 없다는 이유로 스스로 끊기던 일(NSURLErrorTimedOut)을 막는다.
+        // 끊긴 소켓은 5초 조각 감시(`checkFrameWatchdog`)와 앱 핑 없이도 다음 조각·상태 응답으로 감지한다.
+        config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
         config.waitsForConnectivity = false
         config.httpShouldSetCookies = false
@@ -881,6 +966,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         // 그사이 끊김으로 재연결이 예약돼 있으면 새 소켓으로 갈음한다(오래된 예약은 깨우지 않는다).
         reconnectGeneration += 1
         reconnectScheduled = false
+        touchFrameClock()
         player.ingest(Data([0x03]))
         openSocket(connection: connection, token: token)
     }
@@ -936,6 +1022,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     private func noteFrame() {
+        // v0.3.8 — 영상 조각을 받은 시각을 적어 둔다(5초 조각 감시용).
+        touchFrameClock()
         frameCount += 1
         totalCount += 1
         let now = Date()
@@ -952,12 +1040,59 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - v0.3.8 · 클로드 #837-2 — 연결됐다는데 그림이 안 오는 유령 연결 감지
+
+    /// 영상 조각을 마지막으로 받은 시각을 지금으로 옮긴다(여러 스레드에서 부를 수 있어 잠금으로 지킨다).
+    private func touchFrameClock() {
+        frameLock.lock()
+        lastFrameAt = Date()
+        frameLock.unlock()
+    }
+
+    private func secondsSinceLastFrame() -> TimeInterval {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return Date().timeIntervalSince(lastFrameAt)
+    }
+
+    /// `.connected` 인데 5초 넘게 조각이 없으면(무음 멈춤·유령 연결) 소켓을 새로 연다.
+    /// 세 번 이어지면 앱 재실행 수준으로 완전히 다시 연결한다.
+    private func checkFrameWatchdog() {
+        guard !intentionalDisconnect, status.isConnected, connection != nil else { return }
+        if secondsSinceLastFrame() < DuckCastSession.frameStallTimeout {
+            if frameStallCount != 0 { frameStallCount = 0 }
+            return
+        }
+        // 영상(HLS)·파일 바로 재생 중이거나 PC 가 대기·절전·송출 중지 상태면 실시간 조각이 안 오는 게 정상이다.
+        if mediaPlayer.isActive || pcState.mode == "media" {
+            touchFrameClock()
+            frameStallCount = 0
+            return
+        }
+        if pcState.sleeping || pcState.resting || !pcState.streaming {
+            touchFrameClock()
+            frameStallCount = 0
+            return
+        }
+        frameStallCount += 1
+        touchFrameClock()   // 다음 5초 유예 시작
+        if frameStallCount >= DuckCastSession.frameStallMaxReopens {
+            frameStallCount = 0
+            hardReconnect(reason: "PC 그림이 계속 안 와요 — 다시 연결할게요")
+        } else {
+            showNotice("PC 그림이 5초째 안 와요 — 연결을 새로 맺을게요")
+            reopenSocketAfterRestart()
+        }
+    }
+
     // MARK: - /state 주기 확인
 
     private func startPolling() {
         stopPolling()
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.pollState()
+            // v0.3.8 — 2초마다 묻는 김에 조각이 5초째 안 오는지도 본다.
+            self?.checkFrameWatchdog()
         }
         pollTimer = timer
         // v0.3.4 · PC v0.10.3 (#776) — 5초마다 재생 숫자 `{"t":"st", …}` 를 보낸다.
@@ -976,7 +1111,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// v0.3.4 — PC v0.10.3 진단 통계. 제어 모드가 꺼져 있어도 PC 가 받는다.
     private func sendStatsIfNeeded() {
-        guard !intentionalDisconnect, status.isConnected, pcState.hasStreamStats, let task = wsTask else { return }
+        guard !intentionalDisconnect, status.isConnected, pcState.hasStreamStats, let task = wsTask,
+              !statsSendInFlight else { return }
         let s = player.snapshotStats()
         let command: [String: Any] = [
             "t": "st",
@@ -988,7 +1124,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: command),
               let text = String(data: data, encoding: .utf8) else { return }
-        task.send(.string(text)) { _ in }
+        // v0.3.8 — 앞 전송이 아직 안 끝났으면 건너뛴다(반쯤 죽은 소켓에 5초마다 쌓이지 않게).
+        statsSendInFlight = true
+        task.send(.string(text)) { [weak self] _ in
+            DispatchQueue.main.async { self?.statsSendInFlight = false }
+        }
     }
 
     /// `/state` 에 함께 보내는 재생 정보(v0.10.0 자동 화질·HLS).
@@ -1012,18 +1152,37 @@ final class DuckCastSession: NSObject, ObservableObject {
         guard !intentionalDisconnect, let connection = connection else { return }
         // v0.3.7 — 실패 화면으로 넘어간 뒤에는 더 묻지 않는다.
         if status.isFailed { return }
+        // v0.3.8 · 클로드 #837-2 — 앞 요청이 아직 끝나지 않았으면 겹쳐 보내지 않고 건너뛴다.
+        // (2초 타이머·pollStateBurst·2초 폴링이 겹쳐 /state 요청이 여러 개 동시에 쌓이던 문제.
+        //  12초가 넘게 안 끝난 요청이 하나 남아 있으면 버리고 새로 보낸다.)
+        if statePollInFlight {
+            if let started = statePollStartedAt, Date().timeIntervalSince(started) < 12 { return }
+            statePollInFlight = false
+        }
+        statePollInFlight = true
+        statePollStartedAt = Date()
         let token = self.token
         let query = currentStateQuery()
+        let generation = connectionGeneration
         Task { [weak self] in
             do {
                 let state = try await DuckCastAPI.fetchState(connection: connection, token: token, query: query)
                 DispatchQueue.main.async {
-                    guard let self = self, self.connection?.id == connection.id, !self.intentionalDisconnect else { return }
+                    guard let self = self, self.connection?.id == connection.id,
+                          self.connectionGeneration == generation, !self.intentionalDisconnect else { return }
+                    self.statePollInFlight = false
+                    self.consecutiveStateTimeouts = 0
                     self.applyState(state)
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.connection?.id == connection.id, !self.intentionalDisconnect else { return }
+                    guard let self = self else { return }
+                    let sameSession = self.connection?.id == connection.id
+                        && self.connectionGeneration == generation && !self.intentionalDisconnect
+                    if sameSession { self.statePollInFlight = false }
+                    guard sameSession else { return }
+                    // v0.3.8 — 취소(새로고침·재연결로 버린 요청)는 실패로 세지 않는다.
+                    if DuckCastSession.isCancelled(error) { return }
                     if connection.isOutside && DuckCastSession.isOutsideClosed(error) {
                         let message = (error as? DuckCastAPIError)?.errorDescription
                         self.handleOutsideClosed(message, connectionID: connection.id)
@@ -1036,15 +1195,44 @@ final class DuckCastSession: NSObject, ObservableObject {
                         switch api {
                         case .denied:
                             self.fail(DuckCastSession.describe(error))
+                            return
                         case .http(let code, _) where code == 409 || code == 403:
                             self.fail(DuckCastSession.describe(error))
+                            return
                         default:
                             break
+                        }
+                    }
+                    // v0.3.8 · 클로드 #837-2 — `/state` 가 시간 초과로 3번(약 18초) 연달아 실패하면
+                    // 유령 연결로 보고 소켓을 새로 맺는다. 다른 일시 오류는 2초 뒤 다음 폴링에서 다시 본다.
+                    if DuckCastSession.isTimeout(error) {
+                        self.consecutiveStateTimeouts += 1
+                        if self.consecutiveStateTimeouts >= 3 {
+                            self.consecutiveStateTimeouts = 0
+                            self.touchFrameClock()
+                            self.showNotice("PC 상태 응답이 없어요 — 연결을 새로 맺을게요")
+                            self.reopenSocketAfterRestart()
                         }
                     }
                 }
             }
         }
+    }
+
+    /// v0.3.8 — 이 오류가 시간 초과인지(URLError.timedOut 또는 예전 꼴의 network 문구).
+    static func isTimeout(_ error: Error) -> Bool {
+        if let urlError = error as? URLError, urlError.code == .timedOut { return true }
+        if let api = error as? DuckCastAPIError, case .network(let message) = api {
+            return message.contains("시간이 초과") || message.lowercased().contains("timed out")
+        }
+        return false
+    }
+
+    /// v0.3.8 — 취소된 요청(새로고침·재연결로 버린 것)인지.
+    static func isCancelled(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
     }
 
     /// `/state` → 앱 상태로 옮기고, PC 가 제어 허락을 거둬 간 순간이면 앱 토글도 끈다(v0.3.1 · 클로드 #714).
@@ -2171,17 +2359,11 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 재생목록 카드는 `refreshTick` 이 오르면 스스로 다시 불러온다.
     func refreshAll() {
         guard !uiLocked, connection != nil else { return }
-        if status.isConnected {
-            reopenSocketAfterRestart()
-            pollState()
-            refreshWindows(quiet: true)
-        } else if case .idle = status {
-            return
-        } else {
-            retry()
-        }
+        // v0.3.8 — 앱을 껐다 켠 것과 같게 남은 상태를 모두 버리고 처음부터 다시 붙는다.
+        // (예전에는 연결된 상태에서 소켓만 다시 열어, 실패한 HLS 아이템·묶인 토큰·반쯤 죽은 URLSession 이
+        //  그대로 남아 새로고침으론 안 되고 앱을 껐다 켜야 풀리는 일이 있었다.)
+        hardReconnect(reason: "새로고침했어요")
         refreshTick += 1
-        showNotice("새로고침했어요")
     }
 
     /// PC 재생목록의 다음/이전(v0.6.7+ `POST /playlist` 8765) — 화면 PIN 세션만으로 된다(파일 PIN 불필요).
@@ -2483,14 +2665,19 @@ final class DuckCastSession: NSObject, ObservableObject {
         if let api = error as? DuckCastAPIError, let text = api.errorDescription {
             return text
         }
+        if error is CancellationError { return "" }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .cannotConnectToHost:
                 return "PC에 연결하지 못했어요. 같은 와이파이인지, PC에서 '송출 시작'을 눌렀는지 확인해 주세요."
             case .timedOut:
-                return "PC의 응답이 없어요. 주소와 방화벽을 확인해 주세요."
+                // v0.3.8 — 시스템 문구("요청 시간이 초과되었습니다.") 대신 까닭과 할 일을 적어 준다.
+                return "PC의 응답이 없어요(시간 초과). PC 덕캐스트가 켜져 있는지, 같은 와이파이인지 확인한 뒤 다시 시도해 주세요."
             case .notConnectedToInternet, .networkConnectionLost:
                 return "와이파이가 끊겼어요. 같은 와이파이에 연결돼 있는지 확인해 주세요."
+            case .cancelled:
+                // v0.3.8 — 새로고침·재연결로 버린 요청은 안내를 띄우지 않는다(빈 글자는 showNotice 가 무시).
+                return ""
             default:
                 return "연결 오류: \(urlError.localizedDescription)"
             }
@@ -2512,7 +2699,14 @@ extension DuckCastSession: URLSessionWebSocketDelegate {
             self.cancelConnectTimeout()
             // v0.3.7 빌드 13 · 클로드 #827 — 다시 붙었으니 2초 지연 화면 지우기를 취소한다.
             self.cancelDelayedClearDisplay()
+            // v0.3.8 — 다시 붙었으니 조각 감시 시계를 새로 세고, 5초 유예를 준다.
+            self.touchFrameClock()
+            self.frameStallCount = 0
+            self.consecutiveStateTimeouts = 0
+            self.statsSendInFlight = false
             self.status = .connected
+            // v0.3.8 · 클로드 #837-4 — 재연결 중에 화면 꺼짐 막기가 풀렸어도 이어지면 다시 막는다.
+            UIApplication.shared.isIdleTimerDisabled = true
             self.pollState()
         }
     }

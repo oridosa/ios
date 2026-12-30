@@ -127,6 +127,14 @@ final class StreamPlayer {
     /// 지금 시계와 버퍼 끝 사이(초). PC 자동 화질·통계에 ahead 로 보낸다.
     private var aheadUS: Int64 = 0
 
+    // MARK: - v0.3.8 — 잠금 없는 통계 스냅샷(클로드 #837-3)
+    /// v0.3.7 까지 `snapshotStats()` 가 메인 스레드에서 `renderQueue.sync` 를 불렀다.
+    /// 디코더·렌더 큐가 막히면 앱 화면 전체가 같이 멈출 수 있어서, renderQueue 가 25ms 마다
+    /// 갱신해 둔 값만 `NSLock` 으로 잎어 쓴다(메인에서 renderQueue 를 기다리지 않는다).
+    private let statsLock = NSLock()
+    private var publishedStats = StreamStats(bufferMS: 0, targetMS: 0, stalls: 0, flushes: 0, rateChanges: 0)
+    private var publishedAheadUS: Int64 = 0
+
     /// 버퍼가 마를 때마다 +1 (연결 뒤 누적). 연결 정보 카드의 '멈춤 N회'.
     private(set) var underrunCount: Int = 0
     /// 지금 목표 버퍼(ms). 연결 정보 카드의 '목표 Mms'.
@@ -143,7 +151,9 @@ final class StreamPlayer {
     private var publishedTargetMS = -1
 
     var aheadSeconds: Double {
-        max(0, Double(aheadUS) / 1_000_000.0)
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return max(0, Double(publishedAheadUS) / 1_000_000.0)
     }
 
     private var checkTimer: DispatchSourceTimer?
@@ -294,14 +304,11 @@ final class StreamPlayer {
     }
 
     /// v0.3.4 — 진단·통계용 재생 숫자(`{"t":"st"}`).
+    /// v0.3.8 — renderQueue 를 기다리지(`sync` 하지) 않고 잠금으로 복사해 둔 마지막 값을 바로 돌려준다.
     func snapshotStats() -> StreamStats {
-        renderQueue.sync {
-            StreamStats(bufferMS: Int(max(0, aheadUS) / 1000),
-                        targetMS: currentTargetMS,
-                        stalls: underrunCount,
-                        flushes: flushCount,
-                        rateChanges: rateChangeCount)
-        }
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return publishedStats
     }
 
     /// WebSocket 바이너리 메시지: [1바이트 종류][fMP4 조각]
@@ -393,6 +400,12 @@ final class StreamPlayer {
         flushCount = 0
         rateChangeCount = 0
         resetStreamState()
+        // v0.3.8 — 통계 스냅샷도 0으로 돌린다.
+        statsLock.lock()
+        publishedAheadUS = 0
+        publishedStats = StreamStats(bufferMS: 0, targetMS: Int((currentTargetUS + 500) / 1000),
+                                     stalls: 0, flushes: 0, rateChanges: 0)
+        statsLock.unlock()
         // v0.3.7 — 새 연결을 시작할 때 옛 정지 그림을 지운다.
         hideDisplayLocked()
         if hasAudioTrack {
@@ -555,6 +568,15 @@ final class StreamPlayer {
         let targetMS = Int((targetUS + 500) / 1000)   // 반올림한 ms
         if targetMS != currentTargetMS { currentTargetMS = targetMS }
         let underruns = underrunCount
+        // v0.3.8 — 메인 스레드(통계 전송·`ahead` 질의)가 잠금만으로 읽어 갈 스냅샷.
+        statsLock.lock()
+        publishedAheadUS = aheadUS
+        publishedStats = StreamStats(bufferMS: Int(max(0, aheadUS) / 1000),
+                                     targetMS: targetMS,
+                                     stalls: underruns,
+                                     flushes: flushCount,
+                                     rateChanges: rateChangeCount)
+        statsLock.unlock()
         if underruns == publishedUnderruns && targetMS == publishedTargetMS { return }
         publishedUnderruns = underruns
         publishedTargetMS = targetMS

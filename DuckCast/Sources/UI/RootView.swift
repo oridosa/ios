@@ -24,7 +24,8 @@ struct RootView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 session.refreshExternalDisplay()
-                UIApplication.shared.isIdleTimerDisabled = (session.connection != nil && session.status.isConnected)
+                // v0.3.8 · 클로드 #837-4 — 재연결 중에 앱으로 돌아와도 화면이 안 꺼지게 한다(이어진 뒤 didOpen 이 다시 막는다).
+                UIApplication.shared.isIdleTimerDisabled = (session.connection != nil)
                 KeyboardDismisser.shared.install()
             }
         }

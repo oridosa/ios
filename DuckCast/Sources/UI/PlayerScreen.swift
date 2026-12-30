@@ -64,7 +64,8 @@ struct PlayerScreen: View {
             session.refreshExternalDisplay()
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active && session.status.isConnected {
+            // v0.3.8 · 클로드 #837-4 — 다시 연결 중에 앱으로 돌아와도 화면이 안 꺼지게(이어지면 didOpen 이 다시 막는다).
+            if phase == .active && session.connection != nil {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
         }

@@ -7,12 +7,22 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 초저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침 · 사이드바 영상 바로 재생/재생목록 · 8765 화면 PIN 재생목록 · 클립보드 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.7 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.8 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.7)
+## DuckCast iOS/iPadOS 수신기 (v0.3.8)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.8 빌드 14 (클로드 #837 · 끊김·AirPlay·새로고침 전수 검수 + 도구 패널 개편)**:
+  - **끊김 · 유령 연결**: 집 연결 재연결을 밖처럼 `1·2·4·8·15초` 백오프로 최대 7번(약 1분)까지 다시 붙는다(예전엔 0.7초씩 4번, 대기만 합쳐 약 7초 만에 포기). `.connected` 인데 영상 조각이 5초 넘게 안 오면(무음 멈춤·유령 연결) 소켓을 새로 열고(`checkFrameWatchdog`, 3번 이어지면 앱 재실행 수준 `hardReconnect`), `/state` 가 시간 초과로 3번 연속 실패해도 소켓을 새로 맺는다. `/state` 폴링은 앞 요청이 끝나기 전엔 겹쳐 보내지 않고, 통계 `{"t":"st"}` 전송도 겹치지 않는다. WebSocket `timeoutIntervalForRequest` 60→300초(정지 화면에서 60초 무데이터로 스스로 끊기던 `NSURLErrorTimedOut` 방지).
+  - **새로고침 = 앱 재실행**: `[새로고침]`·`[다시 시도]` 가 `hardReconnect()` 로 소켓 · 공용 URLSession(`DuckCastAPI.resetNetworkStack`) · 타이머 · token · pageId · AVPlayer(`mediaPlayer.hardReset`) · StreamPlayer 버퍼를 모두 버리고 처음부터 다시 붙는다(예전엔 연결된 상태에서 소켓만 다시 열어, 실패한 HLS 아이템 · 묶인 토큰 · 반쯤 죽은 세션이 남아 새로고침으론 안 되고 앱을 껐다 켜야 풀렸다). `DuckCastAPI` 는 요청마다 `URLSession` 을 새로 만들지 않고 공용 세션 하나를 쓴다. URLError 는 그대로 던져 "요청 시간이 초과되었습니다." 대신 까닭·할 일을 적은 안내("PC의 응답이 없어요(시간 초과)…")가 뜨고, 취소된 요청(새로고침으로 버린 것)은 안내를 띄우지 않는다.
+  - **영상 바로 보기 · AirPlay**: `MediaPlayerController` 가 실패한 아이템을 2번까지 스스로 다시 연다(0.8초 · 2초). 그래도 실패하면 `[다시 시도]` 버튼과 까닭(AirPlay 중이면 "TV(AirPlay)가 PC의 영상 주소에서 받지 못했어요(시간 초과)…")을 보여 준다. AirPlay 송출 중이면 `AirPlay TV` 배지. `hardReset()` 으로 AVPlayer 자체를 새로 만든다. `allowsExternalPlayback = true` · `usesExternalPlaybackWhileExternalScreenIsActive = false`.
+  - **통계 스냅샷**: `StreamPlayer.snapshotStats()` 가 메인 스레드에서 `renderQueue.sync` 하던 것을 `NSLock` 스냅샷으로 바꿔, 디코더가 막혀도 앱 화면이 같이 멈추지 않는다(`aheadSeconds` 도 같은 잠금).
+  - **화면 꺼짐 막기**: 재연결 중 앱으로 돌아와도 `isIdleTimerDisabled` 가 풀리지 않고, `didOpen`(연결됨) 때 다시 켜진다.
+  - **도구 패널**: 전체 스크롤 유지 + `[순서 편집]` 으로 카드 순서를 손잡이(≡) 끌기 또는 ▲▼ 로 자유롭게 바꿔 `UserDefaults`(`duckcast.toolOrder`)에 기억, `[기본값 복원]`.
+  - **도구 패널 통합**: `영상 바로 재생 & 재생목록` 과 `재생목록 · 파일` 카드를 `영상 · 재생목록 · 파일` 한 카드로 합치고 안에 `[재생목록 | 파일]` 탭(흐릿한 클립보드 자동 기입 · 탭 시 지우기 · 바로 재생 그대로).
+  - **클립보드**: http/https 링크 항목에 한 번에 `영상 바로 보기` 로 재생하는 `[링크 재생]` 버튼(강조 색) + 기존 `[재생목록]` · `[복사]` 옆에 `[붙여넣기]`(링크 칸 채우기).
+  - 버전 `0.3.8` (빌드 `14`).
 - **v0.3.7 개편 (PC v0.10.5 · 셋톡 #822 규격 가~라)**: `파일 주고받기` QR 스캔 직후 카메라가 얼어붙던 버그 수정(`QRScannerScreen` 이 async 로 연결을 기다리고, 연결 중 로딩 문구 · 성공 시에만 닫기 · 실패 시 스캐너 위 오류 문구와 탭/3초 뒤 재스캔) · `/state.door.why` 를 파싱해 `can == false` 일 때 `밖에서 쓰기` 버튼 바로 아래에 즉시 표시 · 모든 요청(`/ws`·`/outside/enter`·`/state`·POST 전부)에 `X-DuckCast-Device` 머리말(설치 때 한 번 만든 임의 영숫자 24자, `UserDefaults`) · `POST /leave`(`/state.api.leave == 1` 일 때 [연결 끊기]·다른 주소로 옮길 때 자리 비우기, fire-and-forget) · 자리 꽉 참(403 `full`·밖 409)과 `kicked` 의 PC `message` 를 그대로 표시, `pollState` 에서도 403 `full`/`kicked` 를 조용히 버리지 않고 실패 화면으로 · `.connecting` 15초 타임아웃(까닭 + [다시 시도] 실패 화면) · 새 연결·재연결·실패 시 옛 정지 그림 지우기(`StreamPlayer.clearDisplay`·레이어 숨김 후 새 그림에 복원).
 - **v0.3.7 빌드 13 (#827 클로드 리뷰)**: `connectionGeneration` 시도 번호를 `connect()`·`fail()`(·`disconnectInternal()`)에서 올려, 15/25초 타임아웃 뒤에 늦게 끝난 옛 `startConnection` 이 소켓 열기·상태 반영·재연결을 하지 않게 차단(단 `/outside/enter` 로 받은 token 의 `OutsideSessionStore.save`·`connection.token` 저장은 번호와 상관없이 유지) · `.connecting` 타임아웃을 밖 주소 25초·집 안 15초로 분리 · 옛 연결과 새 연결의 token 이 같으면 `POST /leave` 를 보내지 않음(밖 연결 이어 하기) · 재연결 시 `clearDisplay()` 를 2초 지연 실행(그 안에 다시 붙으면 취소)해 짧은 끊김의 화면 깜빡임 방지 · `login()` 의 `kicked` 하드코딩 문구를 비워 긴 안내가 뜨게 함 · 빌드 번호 13.
 - **v0.3.6 빌드 11 (#812 클로드 리뷰)**: 여는 중(`opening`)에서 `/state.door` 가 먼저 `off` 로 바뀌면 2초 폴링을 멈추기 전에 `POST /outside d=state` 를 한 번 불러 실패 까닭(`error`)을 받아 표시 · `밖에서 쓰기` 카드의 `can == false` 기본 안내(`잠겨 있거나 송출이 꺼져`)는 `error` 가 비어 있을 때만 보여 주고 `error` 가 있으면 그 문구만 보여 준다.
@@ -42,7 +52,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 
 ### 빌드
 
-Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.7-unsigned.ipa`로 묶습니다.
+Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.8-unsigned.ipa`로 묶습니다.
 
 ```bash
 brew install xcodegen
@@ -52,7 +62,7 @@ xcodebuild -project DuckCast.xcodeproj -scheme DuckCast -configuration Release -
   -archivePath build/DuckCast.xcarchive archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 mkdir -p build/Payload && cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
-cd build && zip -r DuckCast-0.3.7-unsigned.ipa Payload
+cd build && zip -r DuckCast-0.3.8-unsigned.ipa Payload
 ```
 
 ## hello-duck 빌드

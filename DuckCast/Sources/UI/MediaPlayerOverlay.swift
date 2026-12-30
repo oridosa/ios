@@ -100,6 +100,15 @@ struct MediaPlayerOverlay: View {
                             .background(Capsule().fill(Color.black.opacity(0.5)))
                     }
                     Spacer(minLength: 0)
+                    if controller.isExternalPlaybackActive {
+                        // v0.3.8 — AirPlay TV로 보내는 중임을 알려 준다(이때는 TV 가 PC 주소에서 직접 받는다).
+                        Label("AirPlay TV", systemImage: "airplayvideo")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.blue.opacity(0.85)))
+                    }
                     AirPlayVideoButton(tint: .white)
                         .frame(width: 44, height: 38)
                         .background(Circle().fill(Color.black.opacity(0.55)))
@@ -127,14 +136,25 @@ struct MediaPlayerOverlay: View {
                         .background(Circle().fill(Color.black.opacity(0.5)))
                 }
                 if let message = controller.failedMessage, !message.isEmpty {
-                    Text(message)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.7)))
-                        .padding(.horizontal, 24)
+                    VStack(spacing: 10) {
+                        Text(message)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        // v0.3.8 — 실패한 영상을 새 아이템으로 다시 연다(예전에는 새로고침해도 안 열렸다).
+                        Button {
+                            controller.retryNow()
+                        } label: {
+                            Label("다시 시도", systemImage: "arrow.clockwise")
+                                .font(.footnote.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.7)))
+                    .padding(.horizontal, 24)
                 }
 
                 Spacer(minLength: 0)

@@ -9,11 +9,28 @@ import SwiftUI
 ///   PC 파일(`path`)을 새로 넣는 것만 8766([파일 주고받기])에 남는다.
 /// - PC v0.10.0 이하(`api.playlists` 없음)는 기존처럼 8766 파일 서버에 8자리 파일 PIN(또는 파일 QR)으로
 ///   한 번 로그인한다(토큰은 키체인에 남아 다음부터 자동).
+///
+/// v0.3.8 — 예전의 `재생목록 · 파일` 카드(`FilesCard`)를 흡수해 **한 카드**가 됐다:
+/// 맨 위 URL 바로 재생 → 지금 재생 중 → `[재생목록 | 파일]` 탭(재생목록: 목록·항목 재생, 파일: PC 파일 서버 상태 + [재생목록 · 파일 열기]).
 struct MediaShortcutCard: View {
     @EnvironmentObject var session: DuckCastSession
     /// v0.3.3 — ControlPanelView 가 만든 재생목록 모델을 클립보드 카드와 함께 쓴다.
     @ObservedObject var model: MediaPlaylistModel
+    /// v0.3.8 — `파일` 탭의 [재생목록 · 파일 열기] → ControlPanelView 가 `FilesSheet` 를 띄운다.
+    @Binding var showFiles: Bool
 
+    /// v0.3.8 — 한 카드 안 두 섹션(재생목록 / 파일) 탭.
+    private enum CardSection: String {
+        case playlist
+        case files
+    }
+
+    init(model: MediaPlaylistModel, showFiles: Binding<Bool>) {
+        _model = ObservedObject(wrappedValue: model)
+        _showFiles = showFiles
+    }
+
+    @State private var section: CardSection = .playlist
     @State private var pinText = ""
     @State private var pendingURL: String?
     @State private var opening = false
@@ -44,7 +61,7 @@ struct MediaShortcutCard: View {
     }
 
     var body: some View {
-        CompactCard(title: "영상 바로 재생 & 재생목록", systemImage: "play.rectangle.on.rectangle",
+        CompactCard(title: "영상 · 재생목록 · 파일", systemImage: "play.rectangle.on.rectangle",
                     summary: cardSummary, expanded: $cardExpanded) {
             linkRow
             if !session.pcState.streaming {
@@ -52,20 +69,18 @@ struct MediaShortcutCard: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
-            if !model.loggedIn && !model.screenMode && !session.pcState.hasScreenPlaylistAPI { pinRow }
-            messageRow
             nowPlayingRow
-            if model.loggedIn || model.screenMode || session.pcState.hasScreenPlaylistAPI {
-                playlistSection
-            } else {
-                Text("재생목록 목록·항목 재생은 PC [파일 주고받기]의 8자리 파일 PIN 을 한 번 넣으면 여기 바로 보여요.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            // v0.3.8 — 재생목록과 파일을 한 카드 안 탭으로 합쳤다(예전의 `재생목록 · 파일` 카드 흡수).
+            Picker("보기", selection: $section) {
+                Text("재생목록").tag(CardSection.playlist)
+                Text("파일").tag(CardSection.files)
             }
-            if model.screenMode || session.pcState.hasScreenPlaylistAPI {
-                Text("화면 PIN 으로 바로 연결돼 있어요. PC 파일을 새로 목록에 넣을 때만 [파일 주고받기] 탭의 [재생목록에 추가]를 써 주세요.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            .pickerStyle(.segmented)
+            .accessibilityLabel("재생목록 또는 파일 보기")
+            if section == .playlist {
+                playlistTab
+            } else {
+                filesTab
             }
         }
         .onAppear {
@@ -149,6 +164,56 @@ struct MediaShortcutCard: View {
     private func clearLinkField() {
         session.linkDraft = ""
         autoFillDismissed = true
+    }
+
+    // MARK: - v0.3.8 — 한 카드 안 탭: 재생목록 / 파일
+
+    @ViewBuilder
+    private var playlistTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !model.loggedIn && !model.screenMode && !session.pcState.hasScreenPlaylistAPI { pinRow }
+            messageRow
+            if model.loggedIn || model.screenMode || session.pcState.hasScreenPlaylistAPI {
+                playlistSection
+            } else {
+                Text("재생목록 목록·항목 재생은 PC [파일 주고받기]의 8자리 파일 PIN 을 한 번 넣으면 여기 바로 보여요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if model.screenMode || session.pcState.hasScreenPlaylistAPI {
+                Text("화면 PIN 으로 바로 연결돼 있어요. PC 파일을 새로 목록에 넣을 때만 [파일] 탭의 [재생목록 · 파일 열기]에서 [재생목록에 추가]를 써 주세요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// v0.3.8 — 예전 `재생목록 · 파일` 카드 내용: PC 파일 서버 상태 + [재생목록 · 파일 열기].
+    @ViewBuilder
+    private var filesTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if session.pcState.filesPort > 0 {
+                Text("PC 파일 서버가 켜져 있어요 (포트 \(session.pcState.filesPort)).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if session.connection?.isOutside == true {
+                Text("밖 주소에서는 파일 주고받기는 안 돼요. 재생목록·링크는 그대로 돼요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("PC 덕캐스트에서 [파일 주고받기]를 켜면 8자리 파일 PIN 이 생겨요. QR 을 찍거나 PIN 을 넣으면 파일을 주고받고, 영상을 바로 틀고, 재생목록을 고칠 수 있어요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                showFiles = true
+            } label: {
+                Label("재생목록 · 파일 열기", systemImage: "folder.badge.gearshape")
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
     }
 
     // MARK: - 링크 칸 placeholder (v0.3.6 · #807-4)

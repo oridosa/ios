@@ -102,7 +102,7 @@ enum ScreenPlaylistError: LocalizedError {
             }
             return "PC가 응답하지 않아요. (\(code))"
         case .network(let message):
-            return "PC에 연결하지 못했어요: \(message)"
+            return message.isEmpty ? "PC에 연결하지 못했어요." : "PC에 연결하지 못했어요: \(message)"
         }
     }
 }
@@ -125,7 +125,75 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.7"
+    static let appVersion = "0.3.8"
+
+    // MARK: - v0.3.8 — 공용 URLSession (요청마다 새 세션을 만들지 않는다)
+    /// v0.3.7 까지는 요청마다 `URLSession(configuration: .ephemeral)` 을 새로 만들고 `finishTasksAndInvalidate()` 했다.
+    /// 동시에 여러 요청이 겹치면 세션·연결이 제각각 생겼다 정리되며, 네트워크가 흔들린 뒤에는 반쯤 죽은
+    /// 연결이 남아 새 요청까지 타임아웃되는 일이 있었다. 이제 앱 전체가 공용 세션 하나를 쓰고,
+    /// [새로고침]·[다시 시도] 때 `resetNetworkStack()` 으로 통째로 버리고 새 세션을 만든다(앱 재실행과 같은 상태).
+    private static let sessionLock = NSLock()
+    private static var sharedURLSession: URLSession?
+
+    private static func makeSharedSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config)
+    }
+
+    static var sharedSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let session = sharedURLSession { return session }
+        let session = makeSharedSession()
+        sharedURLSession = session
+        return session
+    }
+
+    /// v0.3.8 — 남아 있는 공용 세션·연결·캐시를 모두 버리고 다음 요청 때 새 세션을 만든다.
+    static func resetNetworkStack() {
+        sessionLock.lock()
+        let old = sharedURLSession
+        sharedURLSession = nil
+        sessionLock.unlock()
+        old?.invalidateAndCancel()
+    }
+
+    /// v0.3.8 — URLError 는 그대로 던져 `DuckCastSession.describe` 가 까닭별 안내 문구로 바꾸게 한다.
+    /// (예전에는 `DuckCastAPIError.network(error.localizedDescription)` 로 싸서 "요청 시간이 초과되었습니다." 같은
+    ///  시스템 문구가 그대로 화면에 떴다.)
+    static func networkError(_ error: Error) -> Error {
+        if error is URLError || error is CancellationError { return error }
+        return DuckCastAPIError.network(error.localizedDescription)
+    }
+
+    /// v0.3.8 — 재생목록·클립보드 요청이 실패했을 때 보여 줄 짧은 까닭(시스템 문구 "요청 시간이 초과되었습니다." 대신).
+    static func shortNetworkMessage(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "시간 초과"
+            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return "PC에 연결하지 못했어요"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "와이파이가 끊겼어요"
+            case .cancelled:
+                return ""
+            default:
+                return urlError.localizedDescription
+            }
+        }
+        if error is CancellationError { return "" }
+        return error.localizedDescription
+    }
 
     /// v0.3.7 · PC v0.10.5 (규격 나) — 앱을 설치할 때 한 번 만든 임의의 영문·숫자 24자리.
     /// 기기 고유번호·IDFV 는 쓰지 않는다. 모든 요청(`/ws`·`/outside/enter`·`/state`·POST 전부)에
@@ -201,12 +269,8 @@ enum DuckCastAPI {
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         DuckCastAPI.applyCommonHeaders(to: &request)
 
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        config.timeoutIntervalForRequest = 8
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        // v0.3.8 — 요청마다 새 URLSession 을 만들지 않고 공용 세션을 쓴다(리다이렉트 무시 대리자는 이 작업에만 붙인다).
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request, delegate: NoRedirectDelegate())
@@ -242,7 +306,7 @@ enum DuckCastAPI {
         } catch let error as DuckCastAPIError {
             throw error
         } catch {
-            throw DuckCastAPIError.network(error.localizedDescription)
+            throw DuckCastAPI.networkError(error)
         }
     }
 
@@ -274,10 +338,7 @@ enum DuckCastAPI {
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 12
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -321,7 +382,7 @@ enum DuckCastAPI {
             if DuckCastAPI.isHostNotFound(error) {
                 throw DuckCastAPIError.hostNotFound(error.localizedDescription)
             }
-            throw DuckCastAPIError.network(error.localizedDescription)
+            throw DuckCastAPI.networkError(error)
         }
     }
 
@@ -378,10 +439,7 @@ enum DuckCastAPI {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -426,7 +484,7 @@ enum DuckCastAPI {
             if DuckCastAPI.isHostNotFound(error) {
                 throw DuckCastAPIError.hostNotFound(error.localizedDescription)
             }
-            throw DuckCastAPIError.network(error.localizedDescription)
+            throw DuckCastAPI.networkError(error)
         }
     }
 
@@ -446,10 +504,7 @@ enum DuckCastAPI {
         }
         request.httpBody = formBody(form).data(using: .utf8)
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -493,7 +548,7 @@ enum DuckCastAPI {
         } catch let error as DuckCastAPIError {
             throw error
         } catch {
-            throw DuckCastAPIError.network(error.localizedDescription)
+            throw DuckCastAPI.networkError(error)
         }
     }
 
@@ -523,10 +578,7 @@ enum DuckCastAPI {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -537,7 +589,7 @@ enum DuckCastAPI {
         } catch let error as ScreenPlaylistError {
             throw error
         } catch {
-            throw ScreenPlaylistError.network(error.localizedDescription)
+            throw ScreenPlaylistError.network(DuckCastAPI.shortNetworkMessage(error))
         }
     }
 
@@ -564,10 +616,7 @@ enum DuckCastAPI {
         }
         request.httpBody = payload
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -578,7 +627,7 @@ enum DuckCastAPI {
         } catch let error as ScreenPlaylistError {
             throw error
         } catch {
-            throw ScreenPlaylistError.network(error.localizedDescription)
+            throw ScreenPlaylistError.network(DuckCastAPI.shortNetworkMessage(error))
         }
     }
 
@@ -600,10 +649,7 @@ enum DuckCastAPI {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let session = DuckCastAPI.sharedSession
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -626,7 +672,7 @@ enum DuckCastAPI {
         } catch let error as ScreenPlaylistError {
             throw error
         } catch {
-            throw ScreenPlaylistError.network(error.localizedDescription)
+            throw ScreenPlaylistError.network(DuckCastAPI.shortNetworkMessage(error))
         }
     }
 
