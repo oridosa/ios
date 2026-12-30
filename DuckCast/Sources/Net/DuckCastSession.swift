@@ -158,9 +158,16 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var reconnectScheduled = false
     /// 예약된 재연결을 새 연결·즉시 재접속으로 갈음할 때 오래된 예약이 깨어나지 않게 하는 번호.
     private var reconnectGeneration = 0
-    /// v0.3.7 — `.connecting` 이 15초 넘게 이어지면 타임아웃으로 보고 실패 화면으로 넘기는 작업.
+    /// v0.3.7 — `.connecting` 이 15초(밖 주소는 25초) 넘게 이어지면 타임아웃으로 보고 실패 화면으로 넘기는 작업.
     private var connectTimeoutWork: DispatchWorkItem?
     private static let connectTimeout: TimeInterval = 15
+    private static let outsideConnectTimeout: TimeInterval = 25
+    /// v0.3.7 빌드 13 · 클로드 #827 — 연결 시도 번호. connect()·fail()·disconnectInternal() 에서 올린다.
+    /// 늦게 끝난 옛 startConnection 이 상태·소켓·재연결을 건드리지 못하게 한다.
+    private var connectionGeneration = 0
+    /// v0.3.7 빌드 13 · 클로드 #827 — 재연결이 2초 안에 안 붙으면 옛 정지 그림을 지우는 예약.
+    private var delayedClearWork: DispatchWorkItem?
+    private static let delayedClearDelay: TimeInterval = 2.0
     private var intentionalDisconnect = true
     private var frameCount = 0
     private var totalCount = 0
@@ -337,9 +344,13 @@ final class DuckCastSession: NSObject, ObservableObject {
         // v0.3.7 · PC v0.10.5 (규격 다) — 다른 주소로 옮길 때, 옛 연결이 /state.api.leave == 1 이면 자리를 바로 비운다.
         // (같은 주소로의 재시도에는 보내지 않는다 — 늦게 도착한 /leave 가 새 자리를 풀어 버리지 않게.)
         if let previous = self.connection, previous.id != connection.id {
-            leaveCurrentSeatIfNeeded()
+            // v0.3.7 빌드 13 · 클로드 #827 — 옛 연결과 새 연결의 token 이 같으면(밖 연결 이어 하기) 보내지 않는다.
+            leaveCurrentSeatIfNeeded(skipIfTokenMatches: connection.token)
         }
         disconnectInternal(resetPlayer: true)
+        // v0.3.7 빌드 13 · 클로드 #827 — 이번 시도 번호. 번호가 달라진 옛 startConnection 의 결과는 버린다.
+        connectionGeneration += 1
+        let generation = connectionGeneration
         // v0.3.5 (#801-5) — 집 안 PC 로 연결해도 저장해 둔 밖 주소 세션(token)은 지우지 않는다.
         // 새 밖 주소 코드로 들어갈 때만(일회용 코드, token 없음) 예전에 기억한 밖 세션을 지운다.
         if connection.isOutside && (connection.token ?? "").isEmpty {
@@ -423,10 +434,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         configureAudioSession()
         UIApplication.shared.isIdleTimerDisabled = true
         startPolling()
-        // v0.3.7 — 15초 안에 .connecting 이 끝나지 않으면 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
-        scheduleConnectTimeout(connectionID: connection.id)
+        // v0.3.7 — 15초(밖 주소는 25초) 안에 .connecting 이 끝나지 않으면 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
+        scheduleConnectTimeout(connectionID: connection.id, generation: generation, isOutside: connection.isOutside)
         Task { [weak self] in
-            await self?.startConnection(connection)
+            await self?.startConnection(connection, generation: generation)
         }
     }
 
@@ -513,22 +524,33 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// v0.3.7 · PC v0.10.5 (규격 다) — `/state.api.leave == 1` 인 PC 에서 [연결 끊기]·다른 주소로 옮길 때
     /// `POST /leave` 로 자리를 바로 비운다. 실패해도 조용히 무시한다(fire-and-forget).
-    private func leaveCurrentSeatIfNeeded() {
+    private func leaveCurrentSeatIfNeeded(skipIfTokenMatches newToken: String? = nil) {
         guard pcState.hasLeaveAPI, let connection = connection else { return }
         let token = self.token ?? connection.token
+        // v0.3.7 빌드 13 · 클로드 #827 — 옛 연결과 새 연결의 token 이 같으면 보내지 않는다.
+        // 밖 연결을 이어 할 때 늦게 도착한 /leave 가 새 소켓을 끊게 하지 않게.
+        if let token = token, !token.isEmpty, let newToken = newToken, token == newToken { return }
         Task { await DuckCastAPI.leave(connection: connection, token: token) }
     }
 
-    /// v0.3.7 — `.connecting` 이 15초 넘게 이어지면 타임아웃으로 보고 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
-    private func scheduleConnectTimeout(connectionID: UUID) {
+    /// v0.3.7 — `.connecting` 이 15초(밖 주소는 25초) 넘게 이어지면 타임아웃으로 보고 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
+    private func scheduleConnectTimeout(connectionID: UUID, generation: Int, isOutside: Bool) {
         cancelConnectTimeout()
+        let timeout = isOutside ? DuckCastSession.outsideConnectTimeout : DuckCastSession.connectTimeout
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.intentionalDisconnect, self.connection?.id == connectionID else { return }
+            guard let self = self, !self.intentionalDisconnect,
+                  self.connection?.id == connectionID, self.connectionGeneration == generation else { return }
             guard case .connecting = self.status else { return }
-            self.fail("PC에서 응답이 없어요. 15초 안에 연결되지 않았어요. PC 덕캐스트가 켜져 있는지, 같은 와이파이인지 확인한 뒤 다시 시도해 주세요.")
+            let message: String
+            if isOutside {
+                message = "PC에서 응답이 없어요. \(Int(timeout))초 안에 연결되지 않았어요. PC 덕캐스트가 켜져 있는지, 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
+            } else {
+                message = "PC에서 응답이 없어요. \(Int(timeout))초 안에 연결되지 않았어요. PC 덕캐스트가 켜져 있는지, 같은 와이파이인지 확인한 뒤 다시 시도해 주세요."
+            }
+            self.fail(message)
         }
         connectTimeoutWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + DuckCastSession.connectTimeout, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
     }
 
     private func cancelConnectTimeout() {
@@ -536,9 +558,30 @@ final class DuckCastSession: NSObject, ObservableObject {
         connectTimeoutWork = nil
     }
 
+    /// v0.3.7 빌드 13 · 클로드 #827 — 1초 만에 다시 붙는 짧은 끊김에 화면이 검게 깜빡이지 않도록
+    /// 재연결 중이면 2초 뒤에 옛 정지 그림을 지운다. 그 안에 다시 붙으면(cancelDelayedClearDisplay) 지우지 않는다.
+    private func scheduleDelayedClearDisplay() {
+        delayedClearWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.delayedClearWork = nil
+            guard !self.intentionalDisconnect, case .reconnecting = self.status else { return }
+            self.player.clearDisplay()
+        }
+        delayedClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DuckCastSession.delayedClearDelay, execute: work)
+    }
+
+    private func cancelDelayedClearDisplay() {
+        delayedClearWork?.cancel()
+        delayedClearWork = nil
+    }
+
     private func disconnectInternal(resetPlayer: Bool) {
         intentionalDisconnect = true
+        connectionGeneration += 1
         cancelConnectTimeout()
+        cancelDelayedClearDisplay()
         stopPolling()
         stopOutsidePhasePolling()
         reconnectScheduled = false
@@ -572,7 +615,7 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // MARK: - 로그인 + 상태 + WebSocket 열기
 
-    private func startConnection(_ connection: DuckConnection) async {
+    private func startConnection(_ connection: DuckConnection, generation: Int) async {
         do {
             let token: String?
             if connection.isOutside {
@@ -587,6 +630,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                                              left: entered.left, most: entered.most)
                     // v0.3.5 (#801-3) — /outside/enter 가 되자마자 token 을 connection 에 넣어 둔다.
                     // 이어지는 /state 가 실패해 다시 시도해도 이미 쓴 일회용 코드를 또 보내지 않게.
+                    // v0.3.7 빌드 13 · 클로드 #827 — 이 token 저장은 시도 번호가 달라도 그대로 둔다(일회용 코드).
                     await MainActor.run { [weak self] in
                         guard let self = self, self.connection?.id == connection.id else { return }
                         self.connection?.token = entered.token
@@ -598,16 +642,21 @@ final class DuckCastSession: NSObject, ObservableObject {
             let state = try await DuckCastAPI.fetchState(connection: connection, token: token,
                                                          query: currentStateQuery())
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
+                // v0.3.7 빌드 13 · 클로드 #827 — 그사이 connect()·fail() 로 시도 번호가 바뀌었으면 아무것도 하지 않는다.
+                guard let self = self, !self.intentionalDisconnect,
+                      self.connection?.id == connection.id, self.connectionGeneration == generation else { return }
                 self.outsideDeadStreak = 0
                 self.token = token
                 if connection.isOutside { self.connection?.token = token }
+                self.cancelDelayedClearDisplay()
                 self.applyState(state)
                 self.openSocket(connection: self.connection ?? connection, token: token)
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
+                // v0.3.7 빌드 13 · 클로드 #827 — 시도 번호가 바뀐 옛 시도는 실패 처리(재연결·.failed)도 하지 않는다.
+                guard let self = self, !self.intentionalDisconnect,
+                      self.connection?.id == connection.id, self.connectionGeneration == generation else { return }
                 if connection.isOutside {
                     if DuckCastSession.isOutsideClosed(error) {
                         self.handleOutsideClosed((error as? DuckCastAPIError)?.errorDescription, connectionID: connection.id)
@@ -696,8 +745,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func scheduleReconnect(message: String) {
         guard !intentionalDisconnect, !reconnectScheduled, let connection = connection else { return }
         cancelConnectTimeout()
-        // v0.3.7 — 끊긴 뒤 재연결하는 동안 옛 정지 그림이 남지 않게 화면을 비운다.
-        player.clearDisplay()
+        // v0.3.7 빌드 13 · 클로드 #827 — 끊긴 뒤 재연결하는 동안 옛 정지 그림을 2초 뒤에 지운다(그 안에 붙으면 취소).
+        scheduleDelayedClearDisplay()
         let outside = connection.isOutside
         if outside {
             // v0.3.5 (#801-4) — 밖 주소는 남은 유효시간이 다 되면 포기한다(그 전까지는 계속 다시 붙는다).
@@ -713,6 +762,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         reconnectAttempt += 1
         reconnectGeneration += 1
         let generation = reconnectGeneration
+        let connectionGen = connectionGeneration
         let attempt = reconnectAttempt
         status = .reconnecting(attempt)
         lastErrorHint = message
@@ -731,16 +781,20 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.intentionalDisconnect, self.connection == connection,
-                  self.reconnectGeneration == generation else { return }
+                  self.reconnectGeneration == generation,
+                  self.connectionGeneration == connectionGen else { return }
             self.reconnectScheduled = false
-            Task { await self.startConnection(connection) }
+            Task { await self.startConnection(connection, generation: connectionGen) }
         }
     }
 
     private func fail(_ message: String) {
         reconnectScheduled = false
         reconnectGeneration += 1
+        // v0.3.7 빌드 13 · 클로드 #827 — 실패 처리로 시도 번호를 올려, 늦게 끝난 startConnection 이 이어지지 않게 한다.
+        connectionGeneration += 1
         cancelConnectTimeout()
+        cancelDelayedClearDisplay()
         // v0.3.7 — 실패 화면 뒤에 옛 정지 그림이 남지 않게 화면을 비운다.
         player.clearDisplay()
         status = .failed(message)
@@ -2456,6 +2510,8 @@ extension DuckCastSession: URLSessionWebSocketDelegate {
             self.reconnectScheduled = false
             self.lastErrorHint = nil
             self.cancelConnectTimeout()
+            // v0.3.7 빌드 13 · 클로드 #827 — 다시 붙었으니 2초 지연 화면 지우기를 취소한다.
+            self.cancelDelayedClearDisplay()
             self.status = .connected
             self.pollState()
         }

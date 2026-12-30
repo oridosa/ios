@@ -225,7 +225,9 @@ enum DuckCastAPI {
                 }
                 let pageText = String(data: data, encoding: .utf8) ?? ""
                 if pageText.contains("내보냈") {
-                    throw DuckCastAPIError.denied("kicked", "PC에서 내보낸 기기예요.")
+                    // v0.3.7 빌드 13 · 클로드 #827 — 글자를 비워 두면 errorDescription 의 긴 안내
+                    // ("PC에서 이 기기를 내보냈어요. PC에서 PIN을 새로 만든 뒤 QR 코드를 다시 찍어 주세요.")가 뜬다.
+                    throw DuckCastAPIError.denied("kicked", "")
                 }
                 throw DuckCastAPIError.pinIncorrect
             }
