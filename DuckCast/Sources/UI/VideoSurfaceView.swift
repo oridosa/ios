@@ -93,6 +93,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         self.displayLayer = session.player.displayLayer
         super.init(frame: .zero)
         backgroundColor = .black
+        // v0.3.9 — 두 손가락으로 확대해도 영상 창 바깥(사이드바·여백)으로 절대 튀어나가지 않게 이 차원에서 잘라 낸다.
+        clipsToBounds = true
         isMultipleTouchEnabled = true
         displayLayer.videoGravity = .resizeAspect
         layer.addSublayer(displayLayer)
@@ -516,9 +518,12 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 {
             displayLayer.transform = CATransform3DIdentity
         } else {
+            // v0.3.9 — `Translate` 를 먼저, `Scale` 을 나중에. 예전에는 순서가 거꾸로라 이동 거리에 배율이 곱해져
+            // 확대 배율만큼(2~4배) 손가락보다 빠르게 미끄러졌다. 이제 화면 좌표 p' = 중심 + pan + 확대 × (p − 중심)
+            // 으로 `clampPan`·`normalized`·`handlePinch` 의 계산과 같은 식이 된다.
             var transform = CATransform3DIdentity
-            transform = CATransform3DScale(transform, zoomScale, zoomScale, 1)
             transform = CATransform3DTranslate(transform, zoomPan.x, zoomPan.y, 0)
+            transform = CATransform3DScale(transform, zoomScale, zoomScale, 1)
             displayLayer.transform = transform
         }
         CATransaction.commit()
@@ -579,6 +584,16 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         return (min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny)))
     }
 
+    /// v0.3.9 — 지금 화면에 보이는 영상(레터박스·확대·팬 반영)의 사각형. 이 바깥을 누르면 도구 사이드바를 접는다.
+    private func visibleContentRect() -> CGRect {
+        let rect = contentRect()
+        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 { return rect }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let minX = center.x + zoomPan.x + (rect.minX - center.x) * zoomScale
+        let minY = center.y + zoomPan.y + (rect.minY - center.y) * zoomScale
+        return CGRect(x: minX, y: minY, width: rect.width * zoomScale, height: rect.height * zoomScale)
+    }
+
     // MARK: - 이동 명령 쓰로틀(~30ms, 마지막 좌표는 반드시 보냄)
 
     private func queueMove(_ point: CGPoint) {
@@ -613,7 +628,17 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, let session = session else { return }
         if Date().timeIntervalSince(lastDragEnd) < 0.35 { return }
-        let (x, y) = normalized(recognizer.location(in: self))
+        let point = recognizer.location(in: self)
+        // v0.3.9 — 아이패드에서 도구 사이드바가 열려 있을 때:
+        //  · PC 화면 바깥 레터박스 검은 여백을 탑했거나
+        //  · 제어가 꺼져 있는 상태에서 화면을 탑했으면 → PC 클릭 대신 도구 사이드바를 접는다.
+        //  · 제어가 켜져 있고 PC 화면 안쪽을 탑한 것은 기존처럼 PC 마우스 클릭으로 그대로 보낸다.
+        let insideScreen = visibleContentRect().contains(point)
+        if !insideScreen || !session.controlEnabled {
+            session.requestSidebarCollapse()
+            return
+        }
+        let (x, y) = normalized(point)
         let right = session.rightClickMode
         if session.controlEnabled {
             UIImpactFeedbackGenerator(style: right ? .medium : .light).impactOccurred()

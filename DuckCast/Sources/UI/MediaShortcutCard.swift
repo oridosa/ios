@@ -180,11 +180,6 @@ struct MediaShortcutCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            if model.screenMode || session.pcState.hasScreenPlaylistAPI {
-                Text("화면 PIN 으로 바로 연결돼 있어요. PC 파일을 새로 목록에 넣을 때만 [파일] 탭의 [재생목록 · 파일 열기]에서 [재생목록에 추가]를 써 주세요.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -201,7 +196,7 @@ struct MediaShortcutCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("PC 덕캐스트에서 [파일 주고받기]를 켜면 8자리 파일 PIN 이 생겨요. QR 을 찍거나 PIN 을 넣으면 파일을 주고받고, 영상을 바로 틀고, 재생목록을 고칠 수 있어요.")
+                Text("[파일 주고받기]를 켜면 파일 PIN·QR이 생겨요.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -283,10 +278,11 @@ struct MediaShortcutCard: View {
                 }
             } else {
                 Text(trimmedLink.isEmpty && !suggestedURL.isEmpty
-                     ? "칸이 비어 있으면 회색 글씨로 뜬 주소(클립보드 1번)로 [바로 재생]해요. 칸을 탭하면 깨끗이 지워지고 바로 칠 수 있어요."
-                     : "PC 가 링크를 HLS 조각으로 바꾸면 AVPlayer + AirPlay 로 바로 열려요.")
+                     ? "빈 칸이면 회색 주소(클립보드 1번)로 바로 재생해요."
+                     : "링크를 넣고 [바로 재생]하면 PC 가 열어요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
     }

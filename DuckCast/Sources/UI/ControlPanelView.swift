@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import Combine
 import UniformTypeIdentifiers
+import CoreImage
+import CoreImage.CIFilterBuiltins
 
 /// 카드 한 칸(제목 + 내용) 껍데기. (v0.3.4 — 대부분의 카드는 오른쪽 위 컴팩트 탭이 있는 `CompactCard` 를 쓴다.)
 struct PanelCard<Content: View>: View {
@@ -50,7 +52,9 @@ struct CompactCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                // v0.3.9 — 접기/펴기를 애니메이션 없이 바로 바꿉니다. `withAnimation` 중에 /state 폴링으로 화면이 다시 그려지면
+                // 닫은 카드 내용이 그대로 남아 "튀어나와 안 가려지는" 증상이 있었다. `.clipped()` 로 카드 밖으로도 삐져나오지 않는다.
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Label(title, systemImage: systemImage)
@@ -80,6 +84,7 @@ struct CompactCard<Content: View>: View {
         .background(
             RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
         )
+        .clipped()
     }
 }
 
@@ -221,7 +226,10 @@ struct ControlPanelView: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 14)
+            // v0.3.9 — 아이패드 상단 상태표시줄(배터리·Wi-Fi) 바로 아래에 `> 접기` 가 너무 바짝 붙지 않게 위쪽 여백을 +8pt.
+            .padding(.top, 22)
+            .padding(.bottom, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -374,7 +382,8 @@ struct ConnectionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                // v0.3.9 — 애니메이션 없이 즉시 토글(CompactCard 와 같은 이유).
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Circle()
@@ -402,6 +411,7 @@ struct ConnectionCard: View {
         .background(
             RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
         )
+        .clipped()
     }
 
     @ViewBuilder
@@ -780,55 +790,65 @@ struct ClipboardCard: View {
             }
             .buttonStyle(.plain)
 
-            // v0.3.8 — 버튼 줄이 좁은 사이드바에서 넘치지 않게 가로 스크롤로 둔다.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    // v0.3.8 — http/https 링크를 한 번 누르면 `영상 바로 보기`로 바로 재생한다.
-                    if isLinkURL(item.url) {
-                        Button {
-                            play(item)
-                        } label: {
-                            Label("링크 재생", systemImage: "play.fill")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(model.busy)
-                        .accessibilityLabel("링크 재생 — \(item.title.isEmpty ? item.url : item.title)")
-                    }
-
+            // v0.3.9 — 4개 버튼이 한 줄 가로 스크롤에서 오른쪽 `붙여넣기` 가 잘려 보이던 것 → 2×2 그리드로 모두 또렷하게.
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                // v0.3.8 — http/https 링크를 한 번 누르면 `영상 바로 보기`로 바로 재생한다.
+                if isLinkURL(item.url) {
                     Button {
-                        add(item)
+                        play(item)
                     } label: {
-                        Label("재생목록", systemImage: "plus")
+                        Label("링크 재생", systemImage: "play.fill")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(model.busy)
-
-                    // v0.3.4 (#6) — 클립보드의 링크를 이 기기 클립보드로 복사한다.
-                    Button {
-                        UIPasteboard.general.string = item.url
-                        session.showNotice("링크를 복사했어요")
-                    } label: {
-                        Label("복사", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    // v0.3.8 — 링크 칸에 붙여넣기(줄을 누르는 것과 같은 일).
-                    Button {
-                        session.linkDraft = item.url
-                        session.showNotice("링크 칸에 붙여넣었어요")
-                    } label: {
-                        Label("붙여넣기", systemImage: "arrow.down.doc")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .accessibilityLabel("링크 재생 — \(item.title.isEmpty ? item.url : item.title)")
                 }
+
+                Button {
+                    add(item)
+                } label: {
+                    Label("재생목록", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.busy)
+
+                // v0.3.4 (#6) — 클립보드의 링크를 이 기기 클립보드로 복사한다.
+                Button {
+                    UIPasteboard.general.string = item.url
+                    session.showNotice("링크를 복사했어요")
+                } label: {
+                    Label("복사", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                // v0.3.8 — 링크 칸에 붙여넣기(줄을 누르는 것과 같은 일).
+                Button {
+                    session.linkDraft = item.url
+                    session.showNotice("링크 칸에 붙여넣었어요")
+                } label: {
+                    Label("붙여넣기", systemImage: "arrow.down.doc")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         .padding(10)
@@ -886,127 +906,146 @@ struct ClipboardCard: View {
 
 // MARK: - 5. 화면 전환 (구 보낼 것 고르기 · PC v0.9.0+ · v0.3.4 창 최대 4개)
 
+/// v0.3.9 — `화면 전환` 카드. CompactCard 로 바꿔 접으면 버튼 3개까지 싹 가려진다(제목 줄만 남는다).
+/// 버튼 순서: `전체 화면` → `창 선택` → `절전모드`.
+/// - `창 선택`: 누르면 카드를 펴고 창 목록을 바로 새로 불러온다(예전 `↻` 아이콘 버튼 자리).
+/// - `절전모드`: PC 가 절전모드(`sleeping`)인 동안은 버튼이 주황색으로 뚜렷하게 바뀐다.
 struct WindowsCard: View {
     @EnvironmentObject var session: DuckCastSession
     @State private var expanded = false
 
+    private var summary: String {
+        if session.pcState.sleeping { return "절전 중" }
+        if !session.pcState.hasPowerAPI && session.pcState.resting { return "대기 모드" }
+        if session.pcState.mode == "media" { return "영상 재생 중" }
+        return ""
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    expanded.toggle()
-                    if expanded && !session.windowsLoaded { session.refreshWindows(quiet: true) }
+        CompactCard(title: "화면 전환", systemImage: "macwindow", summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    fullScreenButton
+                    windowPickButton
+                    sleepButton
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Label("화면 전환", systemImage: "macwindow")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+
+                // v0.3.6 · PC v0.10.4 (#807-5) — PC 화면이 절전모드로 어두워진 상태인지 배지로 보여 준다.
+                if session.pcState.sleeping {
+                    Label("PC 화면 어두워짐 · 절전모드", systemImage: "moon.zzz.fill")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.orange)
+                } else if !session.pcState.hasPowerAPI && session.pcState.resting {
+                    Label("PC가 대기 모드예요 (구버전 PC)", systemImage: "pause.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.orange)
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
 
-            HStack(spacing: 6) {
-                Button {
-                    session.chooseWindow("full")
-                } label: {
-                    Text("🖥 전체 화면")
-                        .font(.footnote.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("PC 전체 화면으로 전환")
+                Text("PC에서 'TV에서 이 PC 조종'을 켜고 PIN을 쓰면 PC 전체 화면과 창을 바꿀 수 있어요. 영상 보는 중에도 전체 화면·창을 고르면 영상이 멈추고 바로 바뀌어요. 창은 최대 \(session.windowMax)개까지 고를 수 있어요(고른 차례가 자리).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(session.pcState.hasPowerAPI
+                     ? "절전모드는 PC 화면을 검게 덮고 보내기를 쉬어요. PC에서 아무 키나 마우스를 누르거나 위 [절전 해제]를 누르면 돌아와요."
+                     : "지금 PC는 구버전이라 [절전모드]를 누르면 예전 대기모드(창을 PC로 돌려보냄)로 바뀌어요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
-                Button {
-                    session.togglePowerSleeping()
-                } label: {
-                    Text(session.pcState.sleeping ? "☀️ 절전 해제" : "🌙 절전모드")
-                        .font(.footnote.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel(session.pcState.sleeping ? "절전모드 해제" : "절전모드로 전환")
-
-                Button {
-                    session.refreshWindows()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.footnote.weight(.semibold))
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("창 목록 불러오기")
-            }
-            .padding(.top, 10)
-
-            // v0.3.6 · PC v0.10.4 (#807-5) — PC 화면이 절전모드로 어두워진 상태인지 배지로 보여 준다.
-            if session.pcState.sleeping {
-                Label("PC 화면 어두워짐 · 절전모드", systemImage: "moon.zzz.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.orange)
-                    .padding(.top, 6)
-            } else if !session.pcState.hasPowerAPI && session.pcState.resting {
-                Label("PC가 대기 모드예요 (구버전 PC)", systemImage: "pause.circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.orange)
-                    .padding(.top, 6)
-            }
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("PC에서 'TV에서 이 PC 조종'을 켜고 PIN을 쓰면 PC 전체 화면과 창을 바꿀 수 있어요. 영상 보는 중에도 전체 화면·창을 고르면 영상이 멈추고 바로 바뀌어요. 창은 최대 \(session.windowMax)개까지 고를 수 있어요(고른 차례가 자리).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(session.pcState.hasPowerAPI
-                         ? "절전모드는 PC 화면을 검게 덮고 보내기를 쉬어요. PC에서 아무 키나 마우스를 누르거나 위 [절전 해제]를 누르면 돌아와요."
-                         : "지금 PC는 구버전이라 [절전모드]를 누르면 예전 대기모드(창을 PC로 돌려보냄)로 바뀌어요.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    if session.windowsLoaded {
-                        if session.windows.isEmpty {
-                            Text("고를 창이 없어요.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            VStack(spacing: 6) {
-                                ForEach(session.windows) { window in
-                                    windowRow(window)
-                                }
-                            }
-                            if !session.selectedWindowIDs.isEmpty {
-                                soundPicker
-                                Button {
-                                    session.sendSelectedWindows()
-                                } label: {
-                                    Label("선택한 창 \(session.selectedWindowIDs.count)개 보내기",
-                                          systemImage: "rectangle.split.2x2")
-                                        .font(.footnote.weight(.semibold))
-                                        .frame(maxWidth: .infinity, minHeight: 34)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityLabel("선택한 창 보내기")
+                if session.windowsLoaded {
+                    if session.windows.isEmpty {
+                        Text("고를 창이 없어요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 6) {
+                            ForEach(session.windows) { window in
+                                windowRow(window)
                             }
                         }
-                    } else {
-                        Text("↻ 를 눌러 지금 열린 창 목록을 불러와요.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if !session.selectedWindowIDs.isEmpty {
+                            soundPicker
+                            Button {
+                                session.sendSelectedWindows()
+                            } label: {
+                                Label("선택한 창 \(session.selectedWindowIDs.count)개 보내기",
+                                      systemImage: "rectangle.split.2x2")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 34)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityLabel("선택한 창 보내기")
+                        }
                     }
+                } else {
+                    Text("창 선택을 누르면 지금 열린 창 목록을 불러와요.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.top, 10)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
-        )
+        .onChange(of: expanded) { open in
+            if open && !session.windowsLoaded { session.refreshWindows(quiet: true) }
+        }
+    }
+
+    private var fullScreenButton: some View {
+        Button {
+            session.chooseWindow("full")
+        } label: {
+            Text("🖥 전체 화면")
+                .font(.footnote.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("PC 전체 화면으로 전환")
+    }
+
+    /// v0.3.9 — 예전 `↻` 아이콘 버튼 자리. 이름을 붙이고, 누르면 카드를 펴면서 창 목록을 자동으로 새로 불러온다.
+    private var windowPickButton: some View {
+        Button {
+            expanded = true
+            session.refreshWindows()
+        } label: {
+            Label("창 선택", systemImage: "macwindow.on.rectangle")
+                .font(.footnote.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("창 선택 — 창 목록 불러오기")
+    }
+
+    /// v0.3.9 — 절전모드가 켜져 있는 동안은 주황색 강조 버튼으로 뚜렷하게 바뀐다.
+    @ViewBuilder
+    private var sleepButton: some View {
+        if session.pcState.sleeping {
+            Button {
+                session.togglePowerSleeping()
+            } label: {
+                Text("☀️ 절전 중 · 해제")
+                    .font(.footnote.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.orange)
+            .accessibilityLabel("절전모드 해제")
+        } else {
+            Button {
+                session.togglePowerSleeping()
+            } label: {
+                Text("🌙 절전모드")
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("절전모드로 전환")
+        }
     }
 
     private func selectionIndex(_ id: String) -> Int? {
@@ -1339,6 +1378,8 @@ struct OutsideCard: View {
     @State private var expanded = false
     @State private var now = Date()
     @State private var showOutsideCloseConfirm = false
+    /// v0.3.9 — 주소+코드 QR 그림. 상태가 바뀔 때만 다시 만든다(1초 카운트다운마다 새로 그리지 않게).
+    @State private var qrImage: UIImage?
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     static let durations: [Int] = [15, 30, 60, 240]
@@ -1363,13 +1404,17 @@ struct OutsideCard: View {
         }
     }
 
-    /// QR 에 들어가는 꼴: `https://주소#dc=1&c=코드8자` (첫 화면의 '밖 주소로 연결' 칸에 그대로 넣어도 된다).
+    /// QR 에 들어가는 꼴: `https://주소/#dc=1&c=코드8자` (첫 화면의 '밖 주소로 연결' 칸에 그대로 넣어도 된다).
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — `/outside` 응답의 `link` 가 있으면 그 글자 그대로 쓴다(없으면 구버전 PC 폴백 조합).
     private var shareLink: String {
+        let link = session.outsideControlLink
+        if !link.isEmpty { return link }
         let addr = session.outsideControlAddress
         let code = session.outsideControlCode
         guard !addr.isEmpty, !code.isEmpty else { return addr }
         if addr.contains("#") { return addr }
-        return "\(addr)#dc=1&c=\(code)"
+        let base = addr.hasSuffix("/") ? String(addr.dropLast()) : addr
+        return "\(base)/#dc=1&c=\(code)"
     }
 
     var body: some View {
@@ -1379,12 +1424,18 @@ struct OutsideCard: View {
             }
         }
         .onReceive(ticker) { date in now = date }
+        .onAppear { refreshQR() }
         .onChange(of: expanded) { open in
-            if open { session.refreshOutsideState(quiet: false) }
+            if open {
+                refreshQR()
+                session.refreshOutsideState(quiet: false)
+            }
         }
         .onChange(of: phase) { newPhase in
             if expanded && newPhase == "open" { session.refreshOutsideState() }
+            refreshQR()
         }
+        .onChange(of: shareLink) { _ in refreshQR() }
         .alert("밖 주소 닫기", isPresented: $showOutsideCloseConfirm) {
             Button("닫기", role: .destructive) { session.closeOutside() }
             Button("취소", role: .cancel) {}
@@ -1521,36 +1572,48 @@ struct OutsideCard: View {
         }
 
         if !isOutsideConnection {
-            if session.outsideControlAddress.isEmpty || session.outsideControlCode.isEmpty {
+            if session.outsideControlAddress.isEmpty {
+                // 주소를 아직 못 받았을 때만 잠깐 도는 표시를 보여 준다.
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("주소·코드를 받아오는 중…")
+                    Text("주소를 받아오는 중…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } else {
-                addressRow
-                codeRow
-                Button {
-                    UIPasteboard.general.string = shareLink
-                    session.showNotice("밖 주소+코드를 복사했어요")
-                } label: {
-                    Label("주소+코드 한 번에 복사", systemImage: "doc.on.doc")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                // v0.3.9 — 주소·코드가 오면 아이패드 카드 안에 바로 QR·주소·8자리 코드를 보여 준다.
+                // v0.3.9 · PC v0.10.7 (클로드 #842) — 코드는 1회용이라 쓴 뒤엔 PC 가 `code: ""`, `used: true` 를 준다.
+                //   그때는 주소만 그대로 두고 코드 자리에 "이미 썼어요" + [새 코드] 만 보여 준다(무한 "받아오는 중…" 금지).
+                if let image = qrImage {
+                    qrView(image)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(shareLink.isEmpty)
-            }
-            if session.outsideControlUsed {
-                Label("이 코드는 이미 썼어요. [새 코드]를 받아 다시 보여 주세요.", systemImage: "exclamationmark.circle")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                addressRow
+                if !session.outsideControlCode.isEmpty {
+                    codeRow
+                    Button {
+                        UIPasteboard.general.string = shareLink
+                        session.showNotice("밖 주소+코드를 복사했어요")
+                    } label: {
+                        Label("주소+코드 한 번에 복사", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(shareLink.isEmpty)
+                } else if session.outsideControlUsed {
+                    usedCodeRow
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("코드를 받아오는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             HStack(spacing: 6) {
-                newCodeButton
+                if !session.outsideControlUsed { newCodeButton }
                 closeButton(title: "밖에서 쓰기 끄기")
             }
         } else {
@@ -1560,6 +1623,33 @@ struct OutsideCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             closeButton(title: "밖에서 쓰기 끄기")
         }
+    }
+
+    /// v0.3.9 — 코드를 이미 쓴 상태(`used == true`): 코드 자리에 "이미 썼어요" 와 [새 코드] 버튼만.
+    private var usedCodeRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("코드")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("이미 썼어요")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(.orange)
+            }
+            Spacer(minLength: 0)
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.orange)
+            .controlSize(.small)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
     }
 
     @ViewBuilder
@@ -1603,6 +1693,35 @@ struct OutsideCard: View {
         .buttonStyle(.bordered)
         .tint(.red)
         .disabled(session.outsideControlBusy)
+    }
+
+    /// v0.3.9 — 주소+코드(또는 PC 가 준 `link`)가 바뀔 때만 QR 그림을 새로 만든다.
+    private func refreshQR() {
+        let hasTarget = !session.outsideControlAddress.isEmpty
+            && (!session.outsideControlLink.isEmpty || !session.outsideControlCode.isEmpty)
+        guard hasTarget else {
+            if qrImage != nil { qrImage = nil }
+            return
+        }
+        qrImage = QRCodeView.makeImage(shareLink)
+    }
+
+    private func qrView(_ image: UIImage) -> some View {
+        VStack(spacing: 4) {
+            Image(uiImage: image)
+                .interpolation(.none)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 132, height: 132)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+            Text("밖에서 아이패드로 찍으면 주소와 코드가 들어가요")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel("밖에서 쓰기 QR 코드")
     }
 
     private var addressRow: some View {
@@ -1667,5 +1786,24 @@ struct OutsideCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+    }
+}
+
+/// v0.3.9 — `CoreImage.CIQRCodeGenerator` 로 만든 QR 그림(`밖에서 쓰기` 카드 안 표시용).
+/// 주소+코드(`https://주소#dc=1&c=코드8자`)를 그대로 담는다.
+struct QRCodeView {
+    private static let context = CIContext(options: nil)
+
+    static func makeImage(_ text: String) -> UIImage? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        // 작은 모듈을 12배로 키워 만들고 화면에서는 `.interpolation(.none)` 으로 또렷하게 그린다.
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

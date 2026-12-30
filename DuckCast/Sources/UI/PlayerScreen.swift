@@ -23,9 +23,29 @@ struct PlayerScreen: View {
     @State private var keyboardAuto = false
     /// v0.3.5 (#801-5) — 밖 주소일 때 [연결 끊기] 확인 알림.
     @State private var showOutsideDisconnectConfirm = false
+    /// v0.3.9 — 영상 플레이어 하단 컨트롤 바 보임/숨김. 하단바가 숨으면 접힌 사이드바의 [도구 열기] 도 같이 숨는다.
+    @State private var mediaBarsVisible = true
 
     private var usesPadSidebar: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    /// v0.3.9 — 왼쪽 위 `≡ 메뉴` 버튼 폭(제어 표시·마우스패드 표시가 붙으면 넓어진다).
+    private var topMenuWidth: CGFloat {
+        48 + (session.controlEnabled ? 13 : 0) + (session.touchpadMode ? 18 : 0)
+    }
+
+    /// v0.3.9 — 영상 플레이어 제목 캡슐이 `≡ 메뉴` 와 겹치지 않도록 비워 둘 왼쪽 여백(메뉴 폭 + 14pt 간격).
+    private var mediaHeaderLeading: CGFloat {
+        12 + topMenuWidth + 14
+    }
+
+    /// v0.3.9 — 아이폰 위쪽 안전 영역(노치·다이나믹 아일랜드).
+    private var topSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow })?.safeAreaInsets.top ?? 0
     }
 
     var body: some View {
@@ -80,6 +100,11 @@ struct PlayerScreen: View {
             withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = true }
             // 블루투스 키보드가 붙어 있거나 가상키보드를 꺼 두었을 때만 입력칸에 포커스를 준다(하드웨어 키 입력용).
             keyboardFocused = session.suppressVirtualKeyboard
+        }
+        .onReceive(session.$sidebarCollapseTick) { _ in
+            // v0.3.9 — 아이패드: 레터박스 검은 여백 탭 · 제어 꺼짐 상태의 화면 탭 → 도구 사이드바를 접는다.
+            guard usesPadSidebar, sidebarOpen, !session.uiLocked else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = false }
         }
         .onReceive(session.$autoKeyboardHideTick) { _ in
             // 글 쓰는 곳을 벗어났다 — 자동으로 띄운 입력바일 때만 닫는다.
@@ -217,7 +242,11 @@ struct PlayerScreen: View {
 
     private func padLayout(width: CGFloat) -> some View {
         HStack(spacing: 0) {
-            VideoArea(showsTrackpadButtons: true)
+            VideoArea(showsTrackpadButtons: true,
+                      mediaHeaderLeading: mediaHeaderLeading,
+                      mediaHeaderTop: 0,
+                      mediaKeyboardEnabled: !inputBarVisible,
+                      mediaBarsVisible: $mediaBarsVisible)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topLeading) {
                     topMenu.padding(12)
@@ -237,14 +266,19 @@ struct PlayerScreen: View {
         }
         .overlay(alignment: .topTrailing) {
             if !sidebarOpen {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
-                } label: {
-                    Label("도구 열기", systemImage: "chevron.left")
-                        .font(.footnote.weight(.semibold))
+                // v0.3.9 — 영상 재생 중에는 하단 컨트롤 바가 숨을 때 [도구 열기] 도 같이 숨고,
+                // 하단바가 뜨 있을 때는 그 오른쪽 줄(AirPlay·가리기)과 같은 높이에 가지런히 선다.
+                if !session.mediaActive || mediaBarsVisible {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
+                    } label: {
+                        Label("도구 열기", systemImage: "chevron.left")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.top, session.mediaActive ? 10 : 20)
+                    .padding(.trailing, 12)
                 }
-                .buttonStyle(.borderedProminent)
-                .padding(12)
             }
         }
     }
@@ -253,7 +287,11 @@ struct PlayerScreen: View {
 
     private var phoneLayout: some View {
         ZStack {
-            VideoArea(showsTrackpadButtons: false)
+            VideoArea(showsTrackpadButtons: false,
+                      mediaHeaderLeading: mediaHeaderLeading,
+                      mediaHeaderTop: topSafeInset + 52,
+                      mediaKeyboardEnabled: !inputBarVisible,
+                      mediaBarsVisible: $mediaBarsVisible)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -336,6 +374,13 @@ struct PlayerScreen: View {
 struct VideoArea: View {
     @EnvironmentObject var session: DuckCastSession
     var showsTrackpadButtons: Bool = false
+    /// v0.3.9 — 영상 플레이어 제목 줄이 비워 둘 왼쪽·위 여백(≡ 메뉴·상태 막대 자리).
+    var mediaHeaderLeading: CGFloat = 86
+    var mediaHeaderTop: CGFloat = 0
+    /// v0.3.9 — 글자 입력 바가 떠 있으면 영상 단축키를 잡지 않는다.
+    var mediaKeyboardEnabled: Bool = true
+    /// v0.3.9 — 하단 컨트롤 바 보임/숨김(PlayerScreen 의 [도구 열기] 도 이 값을 본다).
+    @Binding var mediaBarsVisible: Bool
 
     var body: some View {
         ZStack {
@@ -363,7 +408,11 @@ struct VideoArea: View {
                 }
             }
             if session.mediaActive {
-                MediaPlayerOverlay(controller: session.mediaPlayer)
+                MediaPlayerOverlay(controller: session.mediaPlayer,
+                                   headerLeading: mediaHeaderLeading,
+                                   headerTop: mediaHeaderTop,
+                                   keyboardEnabled: mediaKeyboardEnabled,
+                                   barsVisible: $mediaBarsVisible)
                     .transition(.opacity)
             }
         }

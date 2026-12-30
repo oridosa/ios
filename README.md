@@ -7,12 +7,29 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.8 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.9 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.8)
+## DuckCast iOS/iPadOS 수신기 (v0.3.9)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.9 빌드 15 (실기 피드백 #68224 · #69046~69088)**:
+  - **상단 헤더 겹침 수정**: 왼쪽 위 `≡ 메뉴` 폭(48 + 제어·마우스패드 표시 폭) + 14pt 를 비운 `headerLeading` 만큼 영상 제목 캡슐을 오른쪽으로 띄워 절대 겹치지 않는다(아이폰은 상태 막대 아래로 내려온다).
+  - **영상 플레이어 하단 컨트롤 바 개편** (`MediaPlayerOverlay`, 시안 `duckcast-player-bar-mockup-v2.png`): 1행 `현재 시간 · 재생바 · 전체 시간`(영상 바로 아래 밀착) · 2행 좌 `내 재생목록` 배지(탭 → **다른 재생목록 고르기 팝업**, 그 목록 첫 곡을 바로 재생) + `현재 N/M · 다음 K/M` + `다음: 제목` · 가운데 `이전 트랙 · -10초 · 재생/일시정지 · +10초 · 다음 트랙`(단축키 글자 없음) · 우 `음량` 슬라이더(아이콘 탭 → 음소거 토글, 아이콘 상태 변경) + 컴팩트 화질(`1080p ▾` 팝오버) + `AirPlay` + `가리기(⌄)` 아이콘(글자 없음). 좁은 폭(도구 펼침·세로)에서는 정보/우 조작 한 줄 + 가운데 조작 한 줄로 자동 전환.
+  - **키보드 단축키(무표시)**: `←/→` 10초 전·후 · `Shift+←/→` 이전·다음 트랙 · `↑/↓` 음량 · `Space` 재생·일시정지(`MediaKeyCatcher`, 글자 입력 바가 떠 있으면 물러난다).
+  - **2단계 탭 + 3초 자동 숨김**: 하단바가 숨은 상태에서 화면 탭 → 하단바만 먼저 표시(재생 유지), 하단바가 떠 있을 때 영상 탭 → 재생·일시정지. 재생 중 3초 무입력이면 자동 숨김, `⌄` 로 즉시 숨김. 하단바가 숨으면 접힌 사이드바의 `[도구 열기]` 도 같이 숨는다.
+  - **사이드바 · 안전 영역**: `> 접기` · `[도구 열기]` 의 위쪽 여백을 넉넉히(Top +8pt) 잡아 아이패드 상태표시줄 아래에 여유 있게.
+  - **도구 사이드바 접기**: 아이패드에서 사이드바가 열려 있을 때 PC 화면 바깥 **레터박스 검은 여백**을 탭하거나 **제어 꺼짐** 상태에서 화면을 탭하면 `sidebarOpen = false` 로 접힌다(제어 켜짐 + PC 화면 안쪽 탭은 기존처럼 PC 마우스 클릭).
+  - **`영상 · 재생목록 · 파일` 카드**: 긴 회색 안내문(위 2줄 · 아래 3줄)을 짧게 1줄로 정리(`[다시 시도]` 색 대조와 재생목록 중복은 인덕 님 `#68224` 지시대로 그대로).
+  - **`화면 전환` 카드**: `CompactCard` 로 바꿔 접으면 버튼 3개까지 싹 가려진다 · 버튼 순서 `전체 화면` → `창 선택` → `절전모드` · 기존 `↻` 아이콘 자리는 `창 선택` 이름 표시(누르면 카드를 펴고 창 목록 새로고침) · `절전모드` 가 켜짐(`sleeping`)이면 버튼이 주황 강조(`borderedProminent`, `☀️ 절전 중 · 해제`)로 뚜렷하게 바뀜.
+  - **접기/컴팩트 카드 상태 버그**: "처음엔 접혀 있다가 한 번 열었다 닫으면 내용이 튀어나와 안 가려지던" 증상 수정 — 토글을 애니메이션 없는 즉시 토글로 바꾸고 카드에 `.clipped()` 적용.
+  - **두 손가락 확대(핀치 · 팬)**: `applyTransform()` 을 `Translate` 먼저 → `Scale` 나중으로 바꿔 확대 배율만큼 빠르게 미끄러지던 문제 수정(2~4배에서도 1:1), `PlayerSurfaceView.clipsToBounds = true` 로 확대 시 영상 창 바깥으로 절대 튀어나가지 않게 고정.
+  - **`밖에서 쓰기` 카드**: `주소·코드를 받아오는 중…` 무한 로딩 수정(코드를 이미 쓴 뒤 PC 가 `code: ""` · `used: true` 를 주면 주소는 그대로 보이고 코드 자리에 `이미 썼어요` + `[새 코드]` 만 표시) · 아이패드 카드 안에 **QR(`CIQRCodeGenerator`) + 주소 + 8자리 코드** 직접 표시 · PC v0.10.7 `link` 필드를 그대로 QR·복사에 사용(없으면 `https://주소/#dc=1&c=코드` 로 조합).
+  - **`/ws` 주소에 `&why=` 파라미터 (PC v0.10.7 · 클로드 #842)**: 소켓을 새로 열 때마다 `start` · `retry` · `restart`(0x03) · `mode` · `frames`(5초 조각 없음) · `state`(시간 초과) · `audio` · `media` · `back`(백그라운드 복귀) 까닭을 싶어 PC 진단 로그(`app_reopen`)에 남긴다.
+  - **즉각 모드 `rate_changes` 폭주 완화** (`StreamPlayer`): 재출발 여유 +40ms · 출발 뒤 0.9초는 잔물결에 시계를 세우지 않음(바닥났을 때만) · 건너뛰기 데드밴드 +30ms · 건너뛰기 쿨다운 0.5초 · **밖(터널) 연결이면** 목표 +80ms(60fps 37→117ms) · 최대앞성·데드밴드 +120ms · 재출발 여유 +100ms 로 넉넉히(집 안 LAN 저지연 값 그대로, 부드러운 모드 값도 그대로).
+  - **클립보드 카드 버튼 줄**: `[▶ 링크 재생]` `[+ 재생목록]` `[복사]` `[붙여넣기]` 4개가 가로 스크롤에서 잘려 보이던 것 → **2×2 그리드**로 모두 또렷하게 보이게.
+  - **도구 사이드바 접기 (아이패드)**: 사이드바가 열려 있을 때 PC 화면 바깥 **레터박스 검은 여백**을 탑하거나 **제어 꺼짐** 상태에서 화면을 탑하면 `sidebarOpen = false` 로 접힌다(제어 켜짐 + PC 화면 안쪽 탑은 기존처럼 PC 마우스 클릭).
+  - 버전 `0.3.9` (빌드 `15`).
 - **v0.3.8 빌드 14 (클로드 #837 · 끊김·AirPlay·새로고침 전수 검수 + 도구 패널 개편)**:
   - **끊김 · 유령 연결**: 집 연결 재연결을 밖처럼 `1·2·4·8·15초` 백오프로 최대 7번(약 1분)까지 다시 붙는다(예전엔 0.7초씩 4번, 대기만 합쳐 약 7초 만에 포기). `.connected` 인데 영상 조각이 5초 넘게 안 오면(무음 멈춤·유령 연결) 소켓을 새로 열고(`checkFrameWatchdog`, 3번 이어지면 앱 재실행 수준 `hardReconnect`), `/state` 가 시간 초과로 3번 연속 실패해도 소켓을 새로 맺는다. `/state` 폴링은 앞 요청이 끝나기 전엔 겹쳐 보내지 않고, 통계 `{"t":"st"}` 전송도 겹치지 않는다. WebSocket `timeoutIntervalForRequest` 60→300초(정지 화면에서 60초 무데이터로 스스로 끊기던 `NSURLErrorTimedOut` 방지).
   - **새로고침 = 앱 재실행**: `[새로고침]`·`[다시 시도]` 가 `hardReconnect()` 로 소켓 · 공용 URLSession(`DuckCastAPI.resetNetworkStack`) · 타이머 · token · pageId · AVPlayer(`mediaPlayer.hardReset`) · StreamPlayer 버퍼를 모두 버리고 처음부터 다시 붙는다(예전엔 연결된 상태에서 소켓만 다시 열어, 실패한 HLS 아이템 · 묶인 토큰 · 반쯤 죽은 세션이 남아 새로고침으론 안 되고 앱을 껐다 켜야 풀렸다). `DuckCastAPI` 는 요청마다 `URLSession` 을 새로 만들지 않고 공용 세션 하나를 쓴다. URLError 는 그대로 던져 "요청 시간이 초과되었습니다." 대신 까닭·할 일을 적은 안내("PC의 응답이 없어요(시간 초과)…")가 뜨고, 취소된 요청(새로고침으로 버린 것)은 안내를 띄우지 않는다.
@@ -52,7 +69,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 
 ### 빌드
 
-Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.8-unsigned.ipa`로 묶습니다.
+Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.9-unsigned.ipa`로 묶습니다.
 
 ```bash
 brew install xcodegen
@@ -62,7 +79,7 @@ xcodebuild -project DuckCast.xcodeproj -scheme DuckCast -configuration Release -
   -archivePath build/DuckCast.xcarchive archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 mkdir -p build/Payload && cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
-cd build && zip -r DuckCast-0.3.8-unsigned.ipa Payload
+cd build && zip -r DuckCast-0.3.9-unsigned.ipa Payload
 ```
 
 ## hello-duck 빌드

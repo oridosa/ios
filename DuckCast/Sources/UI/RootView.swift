@@ -22,11 +22,16 @@ struct RootView: View {
             session.restoreOutsideIfNeeded()
         }
         .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                // v0.3.9 · 클로드 #842 — 복귀 때 소켓을 새로 열면 `why=back` 으로 알린다.
+                session.handleAppBackground()
+            }
             if phase == .active {
                 session.refreshExternalDisplay()
                 // v0.3.8 · 클로드 #837-4 — 재연결 중에 앱으로 돌아와도 화면이 안 꺼지게 한다(이어진 뒤 didOpen 이 다시 막는다).
                 UIApplication.shared.isIdleTimerDisabled = (session.connection != nil)
                 KeyboardDismisser.shared.install()
+                session.handleAppActive()
             }
         }
     }

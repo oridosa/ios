@@ -125,7 +125,7 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.8"
+    static let appVersion = "0.3.9"
 
     // MARK: - v0.3.8 — 공용 URLSession (요청마다 새 세션을 만들지 않는다)
     /// v0.3.7 까지는 요청마다 `URLSession(configuration: .ephemeral)` 을 새로 만들고 `finishTasksAndInvalidate()` 했다.

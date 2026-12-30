@@ -116,7 +116,9 @@ struct DuckConnection: Codable, Hashable, Identifiable {
     /// 다른 `page`(아이폰·아이패드)는 서로 끊지 않는다(옛 버전은 모르는 값을 그냥 무시한다).
     /// 로그인 쿠키 토큰이 있으면 주소에 `pin=` 을 싣지 않는다.
     /// v0.3.4 · PC v0.10.3 — `mode=smooth|instant` 를 붙이면 PC 가 보는 기기마다 다르게 보낸다.
-    func webSocketURL(page: String, token: String? = nil, mode: String? = nil) -> URL? {
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — `why` 로 소켓을 새로 여는 까닭을 보낸다
+    /// (`start`·`retry`·`restart`·`mode`·`frames`·`state`·`audio`·`media`·`back`). PC 진단 로그(`app_reopen`)에 남는다.
+    func webSocketURL(page: String, token: String? = nil, mode: String? = nil, why: String? = nil) -> URL? {
         var comps = URLComponents()
         comps.scheme = outside ? "wss" : "ws"
         comps.host = host
@@ -128,6 +130,9 @@ struct DuckConnection: Codable, Hashable, Identifiable {
         ]
         if let mode = mode, !mode.isEmpty {
             items.append(URLQueryItem(name: "mode", value: mode))
+        }
+        if let why = why, !why.isEmpty {
+            items.append(URLQueryItem(name: "why", value: why))
         }
         if !outside && token == nil && !pin.isEmpty {
             items.append(URLQueryItem(name: "pin", value: pin))

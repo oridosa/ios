@@ -119,6 +119,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 주소·코드는 `POST /outside` 답에만 온다(집 안에서 열기·새 코드가 될 때 받는다).
     @Published var outsideControlAddress: String = ""
     @Published var outsideControlCode: String = ""
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — `/outside` 응답의 `link`(`https://주소/#dc=1&c=코드`, 쓴 코드면 `""`). 있으면 그대로 QR 로 그린다.
+    @Published var outsideControlLink: String = ""
     /// `/state.door.can` — 이 기기에서 열기·새 코드를 할 수 있는 상태인지(false 면 [켜기]를 흐리게).
     @Published var outsideControlCan: Bool = false
     /// v0.3.7 · PC v0.10.5 (규격 가) — `/state.door.why`: `can == false` 인 까닭(예: "PC 에서 연결 프로그램을 받는 중이에요(37%)").
@@ -139,6 +141,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     // 외부 TV 출력 / AVPlayer(HLS·파일 바로 재생)
     @Published var externalDisplayConnected = false
     @Published var mediaActive = false
+    /// v0.3.9 — 영상 표면이 “도구 사이드바를 접어 줘”라고 두드리면 오른다(레터박스 여백 탭 · 제어 꺼짐 탭).
+    @Published var sidebarCollapseTick = 0
 
     // 자동 키보드(PC 가 {"typing": true} 보내면 띄운다)
     @Published var autoKeyboardShowTick = 0
@@ -156,6 +160,12 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var pollTimer: Timer?
     private var reconnectAttempt = 0
     private var reconnectScheduled = false
+    /// v0.3.9 — 다음 `connect()` 가 소켓을 열 때 PC 에 알릴 까닭(`start`/`retry`). connect() 가 한 번 쓰고 `start` 로 되돌린다.
+    private var nextConnectWhy = "start"
+    /// 이번 연결에서 소켓을 열 때 쓸 까닭(connect() 가 저장).
+    private var connectWhy = "start"
+    /// v0.3.9 — 백그라운드로 간 시각(복귀 `back` 판단용).
+    private var backgroundedAt: Date?
     /// 예약된 재연결을 새 연결·즉시 재접속으로 갈음할 때 오래된 예약이 깨어나지 않게 하는 번호.
     private var reconnectGeneration = 0
     /// v0.3.7 — `.connecting` 이 15초(밖 주소는 25초) 넘게 이어지면 타임아웃으로 보고 실패 화면으로 넘기는 작업.
@@ -287,7 +297,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         player.setMode(newMode)
         if status.isConnected && pcState.mode != "media" {
             // PC 가 보는 기기마다 모드를 정하므로 소켓을 새 모드로 다시 붙인다.
-            reopenSocketAfterRestart()
+            reopenSocketAfterRestart(why: "mode")
         }
         showNotice(newMode == .smooth ? "부드러운 영상 모드로 바꿨어요" : "즉각 모드로 바꿨어요")
     }
@@ -338,7 +348,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         configureAudioSession()
         player.recoverAudio()
         if status.isConnected {
-            reopenSocketAfterRestart()
+            reopenSocketAfterRestart(why: "audio")
         }
     }
 
@@ -376,6 +386,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
         // v0.3.6 (#803) — 앱을 다시 켰을 때 자동으로 밖 연결을 시도할지는 '마지막 연결이 밖이었는지'로 정한다.
         UserDefaults.standard.set(connection.isOutside, forKey: DuckCastSession.lastConnectionOutsideKey)
+        self.connectWhy = nextConnectWhy
+        self.nextConnectWhy = "start"
         self.connection = connection
         self.status = .connecting
         self.pcState = PCState()
@@ -386,6 +398,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.typingPrefill = nil
         self.typingPromptTick += 1
         self.player.setMode(streamMode)
+        self.player.setOutside(connection.isOutside)
         self.videoSize = .zero
         self.hasAudio = false
         self.windows = []
@@ -410,6 +423,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.outsideControlMost = 0
         self.outsideControlAddress = ""
         self.outsideControlCode = ""
+        self.outsideControlLink = ""
         self.outsideControlCan = false
         self.outsideControlWhy = ""
         self.outsideControlStep = ""
@@ -508,6 +522,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         outsideControlMost = 0
         outsideControlAddress = ""
         outsideControlCode = ""
+        outsideControlLink = ""
         outsideControlCan = false
         outsideControlWhy = ""
         outsideControlStep = ""
@@ -543,6 +558,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     func retry() {
         guard connection != nil else { return }
         // v0.3.8 — [다시 시도]는 앱을 껐다 켠 것과 같게 남은 상태를 모두 버리고 새로 붙는다.
+        nextConnectWhy = "retry"
         hardReconnect()
     }
 
@@ -552,6 +568,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// AVPlayer·StreamPlayer 버퍼)을 모두 버리고 처음부터 다시 연결한다. 앱을 껐다 켠 것과 같은 상태다.
     func hardReconnect(reason: String? = nil) {
         guard let connection = connection else { return }
+        if nextConnectWhy == "start" { nextConnectWhy = "retry" }
         resetStaleState()
         connect(connection)
         if let reason = reason, !reason.isEmpty { showNotice(reason) }
@@ -726,7 +743,8 @@ final class DuckCastSession: NSObject, ObservableObject {
                 if connection.isOutside { self.connection?.token = token }
                 self.cancelDelayedClearDisplay()
                 self.applyState(state)
-                self.openSocket(connection: self.connection ?? connection, token: token)
+                let why = self.reconnectAttempt > 0 ? "retry" : self.connectWhy
+                self.openSocket(connection: self.connection ?? connection, token: token, why: why)
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
@@ -887,7 +905,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    private func openSocket(connection: DuckConnection, token: String?) {
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — `why`: 소켓을 새로 여는 까닭(`start`·`retry`·`restart`·`mode`·`frames`·`state`·`audio`·`media`·`back`).
+    private func openSocket(connection: DuckConnection, token: String?, why: String = "start") {
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsSession?.invalidateAndCancel()
         // v0.3.8 — 새 소켓을 여는 순간부터 5초 유예를 다시 세고, 이전 소켓의 통계 전송 표시를 비운다.
@@ -895,7 +914,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         statsSendInFlight = false
         // v0.3.4 · PC v0.10.3 — `/state.api.modes == 1` 이면 보는 기기가 고른 모드를 싣는다.
         let modeParam = pcState.hasStreamModes ? streamMode.rawValue : nil
-        guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam) else {
+        guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam, why: why) else {
             fail("주소를 만들지 못했어요.")
             return
         }
@@ -961,14 +980,15 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     /// 서버가 보낸 0x03(restart) 처리 — 새 키프레임부터 받도록 새 소켓으로 바로 다시 붙는다.
-    private func reopenSocketAfterRestart() {
+    /// v0.3.9 — `why` 로 다시 붙는 까닭을 PC 에게 보낸다(진단 로그 `app_reopen`).
+    private func reopenSocketAfterRestart(why: String = "restart") {
         guard !intentionalDisconnect, let connection = connection else { return }
         // 그사이 끊김으로 재연결이 예약돼 있으면 새 소켓으로 갈음한다(오래된 예약은 깨우지 않는다).
         reconnectGeneration += 1
         reconnectScheduled = false
         touchFrameClock()
         player.ingest(Data([0x03]))
-        openSocket(connection: connection, token: token)
+        openSocket(connection: connection, token: token, why: why)
     }
 
     /// PC 가 같은 WebSocket 글자로 보내는 것:
@@ -1081,7 +1101,7 @@ final class DuckCastSession: NSObject, ObservableObject {
             hardReconnect(reason: "PC 그림이 계속 안 와요 — 다시 연결할게요")
         } else {
             showNotice("PC 그림이 5초째 안 와요 — 연결을 새로 맺을게요")
-            reopenSocketAfterRestart()
+            reopenSocketAfterRestart(why: "frames")
         }
     }
 
@@ -1211,7 +1231,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                             self.consecutiveStateTimeouts = 0
                             self.touchFrameClock()
                             self.showNotice("PC 상태 응답이 없어요 — 연결을 새로 맺을게요")
-                            self.reopenSocketAfterRestart()
+                            self.reopenSocketAfterRestart(why: "state")
                         }
                     }
                 }
@@ -1266,6 +1286,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         player.setMediaMuted(state.mode == "media")
         // v0.3.6 (#807-1) — 즉각 모드 목표 버퍼는 PC 송출 fps(그림 간격)로 정한다.
         if state.fps > 0 { player.setSourceFPS(state.fps) }
+        // v0.3.9 · 클로드 #842 — 밖(터널) 연결이면 즉각 모드 목표·여유를 넉넉히(집 안 LAN 은 저지연 그대로).
+        player.setOutside(connection?.isOutside == true)
 
         // v0.3.4 · PC v0.10.3 — 밖 주소: 남은 시간을 키체인에 적어 두고, 다 되면 바로 지우고 안내한다.
         if state.outsideMost > 0 || state.outsideLeft > 0 {
@@ -1325,7 +1347,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                 // v0.3.4 — 음소거 풀고 최근 소리 조각(recentAudio)도 새로 채운다.
                 configureAudioSession()
                 player.recoverAudio()
-                reopenSocketAfterRestart()
+                reopenSocketAfterRestart(why: "media")
             }
         }
         if state.vodGeneration >= 0 {
@@ -1565,6 +1587,34 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — 앱이 백그라운드로 갈 때 시각을 적어 둔다(복귀 때 `back` 판단).
+    func handleAppBackground() {
+        backgroundedAt = Date()
+    }
+
+    /// 앱이 다시 앞으로 나왔을 때 — 2초 넘게 쉬었고 그동안 영상 조각이 끊겼으면 `why=back` 으로 소켓만 새로 연다.
+    func handleAppActive() {
+        guard !intentionalDisconnect, connection != nil, status.isConnected else {
+            backgroundedAt = nil
+            return
+        }
+        let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        // 영상(HLS)·파일 재생 중이거나 PC 가 절전·대기·송출 중지면 실시간 조각이 안 오는 게 정상이다.
+        if mediaPlayer.isActive || pcState.mode == "media" || pcState.sleeping || pcState.resting || !pcState.streaming {
+            touchFrameClock()
+            return
+        }
+        if away >= 2 && secondsSinceLastFrame() >= 2.0 {
+            reopenSocketAfterRestart(why: "back")
+        }
+    }
+
+    /// v0.3.9 — 아이패드 도구 사이드바를 접어 달라는 타격(PlayerScreen 이 받아 `sidebarOpen = false`).
+    func requestSidebarCollapse() {
+        sidebarCollapseTick &+= 1
+    }
+
     /// 밖에서 쓰기 남은 시간(초) — 받은 시각부터 흘러간 시간을 빼서 화면에서 1초마다 센다.
     func outsideControlRemaining(now: Date = Date()) -> Int {
         guard outsideControlLeft > 0 else { return 0 }
@@ -1598,11 +1648,16 @@ final class DuckCastSession: NSObject, ObservableObject {
             if outsideControlMost != 0 { outsideControlMost = 0 }
             if !outsideControlAddress.isEmpty { outsideControlAddress = "" }
             if !outsideControlCode.isEmpty { outsideControlCode = "" }
+            if !outsideControlLink.isEmpty { outsideControlLink = "" }
             if !outsideControlStep.isEmpty { outsideControlStep = "" }
         }
         // 여는 중(opening) → 열림(open)이 되었거나, 열려 있는데 주소·코드를 아직 모르면 한 번 받아 온다.
+        // v0.3.9 — 주소는 있는데 코드만 빈 경우(아직 안 받았거나 코드를 쓴 뒤 새 코드 전)에도 다시 받아 온다.
+        //          단, 코드를 이미 쓴 뒤(`used`)에는 코드가 비어 있는 게 정상이라 더 묻지 않는다.
         if phase == "open" {
-            if phase != previousPhase || (outsideControlAddress.isEmpty && Date().timeIntervalSince(lastOutsideStateFetchAt) > 3) {
+            let needCode = outsideControlCode.isEmpty && !outsideControlUsed
+            let missing = outsideControlAddress.isEmpty || needCode
+            if phase != previousPhase || (missing && Date().timeIntervalSince(lastOutsideStateFetchAt) > 3) {
                 refreshOutsideState()
             }
         }
@@ -1779,11 +1834,17 @@ final class DuckCastSession: NSObject, ObservableObject {
         if let most = (json["most"] as? NSNumber)?.intValue {
             outsideControlMost = max(0, most)
         }
-        if let address = json["address"] as? String, !address.isEmpty {
+        if let address = json["address"] as? String {
+            // v0.3.9 — PC 가 빈 문자열을 주면(문이 닫히는 중 등) 그대로 비운다.
             outsideControlAddress = address
         }
-        if let code = json["code"] as? String, !code.isEmpty {
+        if let code = json["code"] as? String {
+            // v0.3.9 — 코드를 쓴 뒤 PC 는 `code: ""` 를 준다(예전에는 빈 문자열을 무시해 쓴 코드를 계속 보여 줬다).
             outsideControlCode = code
+        }
+        if let link = json["link"] as? String {
+            // v0.3.9 · PC v0.10.7 — QR 에 그대로 넣을 주소(`""` 이면 쓴 코드라 QR 없음).
+            outsideControlLink = link
         }
         if let can = json["can"] as? Bool {
             outsideControlCan = can
@@ -1805,6 +1866,7 @@ final class DuckCastSession: NSObject, ObservableObject {
             outsideControlMost = 0
             outsideControlAddress = ""
             outsideControlCode = ""
+            outsideControlLink = ""
             outsideControlStep = ""
             if ok && errorText.isEmpty {
                 outsideControlUsed = false

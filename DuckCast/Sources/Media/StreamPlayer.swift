@@ -48,6 +48,24 @@ enum StreamMode: String, CaseIterable, Identifiable {
 
     /// 즉각 모드 최대 앞섬(µs): 80ms — 넘으면 바로 최신 쪽으로 건너뛴다.
     static let instantMaxLeadUS: Int64 = 80_000
+
+    // v0.3.9 — 즉각 모드 `rate_changes` 폭주 방지(실기 diag.json: 2분에 1,229회, buffer 36ms / target 37ms).
+    /// 다시 출발할 때 목표에 더해 두는 여유(µs) — 37→77ms. 멈칫 뒤 곧바로 다시 멈추는 핑퐁을 줄인다.
+    static let instantResumeMarginUS: Int64 = 40_000
+    /// 출발한 뒤 이만큼(0.9초)은 버퍼가 얇아져도 시계를 세우지 않는다(정말 바닥났을 때만 세운다).
+    static let instantMinPlayUS: Int64 = 900_000
+    /// 최신 쪽으로 건너뛰기(시계 옮기기)의 데드밴드(µs) — 목표+최대앞섬+30ms 를 넘을 때만.
+    static let instantSkipBandUS: Int64 = 30_000
+    /// 건너뛰기는 마지막 배율 변경 뒤 이만큼(0.5초) 지나야 한다.
+    static let instantSkipCooldown: TimeInterval = 0.5
+
+    // v0.3.9 · 클로드 #842 — 밖(터널) 연결일 때 즉각 모드 여유(집 안 LAN 저지연 값은 그대로).
+    /// 밖에서 목표 버퍼에 더하는 값(µs): 60fps 37→117ms.
+    static let instantOutsideTargetBonusUS: Int64 = 80_000
+    /// 밖에서 최대 앞섬(건너뛰기)·데드밴드에 더하는 값(µs): 80→200ms.
+    static let instantOutsideLeadBonusUS: Int64 = 120_000
+    /// 밖에서 다시 출발할 때 목표에 더하는 여유(µs): 목표+100ms.
+    static let instantOutsideResumeMarginUS: Int64 = 100_000
 }
 
 /// `{"t":"st", …}` 로 PC 에 보내는 재생 숫자(#776).
@@ -98,14 +116,31 @@ final class StreamPlayer {
     private var mode: StreamMode = .smooth
     /// v0.3.6 (#807) — PC 송출 fps(`/state.screen.fps`). 즉각 모드 목표(그림 간격 + 20ms)를 정한다. 모르면 60.
     private var sourceFPS: Int = 60
+    /// v0.3.9 · 클로드 #842 — 밖(외부 터널) 연결인지. 터널은 흔들림이 커서 즉각 모드도 여유를 넉넉히 둔다(집 안 LAN 은 그대로).
+    private var isOutside = false
+    /// 밖일 때 즉각 모드 목표에 더하는 여유(60fps 37→117ms).
+    private var instantOutsideExtraUS: Int64 { isOutside ? StreamMode.instantOutsideTargetBonusUS : 0 }
     private var targetFloorUS: Int64 {
-        mode == .smooth ? StreamMode.smoothTargetUS : StreamMode.instantTargetUS(fps: sourceFPS)
+        mode == .smooth ? StreamMode.smoothTargetUS
+            : StreamMode.instantTargetUS(fps: sourceFPS) + instantOutsideExtraUS
     }
     private var targetCeilUS: Int64 {
-        mode == .smooth ? StreamMode.smoothMaxTargetUS : StreamMode.instantMaxTargetUS(fps: sourceFPS)
+        mode == .smooth ? StreamMode.smoothMaxTargetUS
+            : StreamMode.instantMaxTargetUS(fps: sourceFPS) + instantOutsideExtraUS
     }
     private var maxLeadUS: Int64 {
-        mode == .smooth ? StreamMode.smoothMaxLeadUS : StreamMode.instantMaxLeadUS
+        mode == .smooth ? StreamMode.smoothMaxLeadUS
+            : StreamMode.instantMaxLeadUS + (isOutside ? StreamMode.instantOutsideLeadBonusUS : 0)
+    }
+    /// 버퍼가 바닥나 멈춘 뒤 다시 출발할 때 목표에 더해 두는 여유. 밖은 더 크게.
+    private var resumeMarginUS: Int64 {
+        guard mode == .instant else { return 0 }
+        return isOutside ? StreamMode.instantOutsideResumeMarginUS : StreamMode.instantResumeMarginUS
+    }
+    /// 최신 쪽으로 건너뛰기 데드밴드. 밖은 더 크게.
+    private var skipBandUS: Int64 {
+        guard mode == .instant else { return 0 }
+        return StreamMode.instantSkipBandUS + (isOutside ? StreamMode.instantOutsideLeadBonusUS : 0)
     }
 
     /// 버퍼가 마른 뒤 목표를 다시 내리는 한 걸음과, 안 마른 채 지나야 하는 조용한 시간.
@@ -123,6 +158,8 @@ final class StreamPlayer {
     private var currentRate: Float = 1.0
     /// v0.3.3 — 우리가 시계 배율을 바꾼 시각. 시스템 자동 flush 가 이 때문인지 가른다.
     private var lastRateChangeAt: TimeInterval = 0
+    /// v0.3.9 — 마지막으로 `playing`(배율 1.0)으로 출발한 시각. 즉각 모드의 최소 재생 시간(히스테리시스)에 쓴다.
+    private var lastStartAt: TimeInterval = 0
     private var lastUnderrunAt: TimeInterval = CACurrentMediaTime()
     /// 지금 시계와 버퍼 끝 사이(초). PC 자동 화질·통계에 ahead 로 보낸다.
     private var aheadUS: Int64 = 0
@@ -236,6 +273,23 @@ final class StreamPlayer {
                 let ceil = self.targetCeilUS
                 self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
                 self.currentTargetUS = min(ceil, max(floor, self.currentTargetUS))
+            }
+        }
+    }
+
+    /// v0.3.9 · 클로드 #842 — 밖(외부 터널) 연결이면 즉각 모드 목표·여유를 넉넉히 잡는다(집 안 LAN 은 기존 저지연 유지).
+    func setOutside(_ outside: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self = self, self.isOutside != outside else { return }
+            self.isOutside = outside
+            let floor = self.targetFloorUS
+            let ceil = self.targetCeilUS
+            if self.mode == .instant {
+                self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
+                self.currentTargetUS = min(ceil, max(floor, self.currentTargetUS))
+            } else {
+                self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
+                self.currentTargetUS = self.steadyTargetUS
             }
         }
     }
@@ -529,12 +583,20 @@ final class StreamPlayer {
                 playbackState = .playing
                 changeRate(1.0, time: CMTime(value: firstPTS, timescale: 1_000_000))
                 currentRate = 1.0
+                lastStartAt = now
             }
         case .playing:
             let clock = clockUS()
             let ahead = maxEndUS - clock
             aheadUS = max(0, ahead)
-            if ahead < lowWater {
+            // v0.3.9 — 즉각 모드 히스테리시스: 출발 뒤 0.9초 동안은 버퍼가 얇아져도(0 < ahead < lowWater)
+            // 시계를 세우지 않는다. 정말 바닥났을 때(ahead <= 0)만 세운다 — 2분에 1,200번 넘게 배율을
+            // 바꾸며 소리·그림을 떨던 폭주를 줄인다(부드러운 모드는 예전 그대로).
+            let instant = mode == .instant
+            let empty = ahead <= 0
+            let playedLongEnough = !instant
+                || now - lastStartAt >= Double(StreamMode.instantMinPlayUS) / 1_000_000
+            if ahead < lowWater && (empty || playedLongEnough) {
                 // 버퍼가 말기 전에 시계를 세운다. 시계가 미디어 끝을 넘어서 있으면 끝보다 앞쪽에 다시 세운다.
                 let pauseAt = clock <= maxEndUS ? clock : max(0, maxEndUS - lowWater)
                 playbackState = .buffering
@@ -543,22 +605,30 @@ final class StreamPlayer {
                 underrunCount += 1
                 steadyTargetUS = min(ceil, steadyTargetUS + targetStepUS)
                 lastUnderrunAt = now
-            } else if ahead > target + maxLeadUS {
-                // 아주 오래 밀렸을 때만(부드러운 2초·즉각 80ms) 최신 쪽으로 건너뛴다.
-                let newTime = maxEndUS - target
-                if newTime > clock {
-                    changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
-                    currentRate = 1.0
+            } else {
+                // 아주 오래 밀렸을 때만(부드러운 2초·즉각 80ms(+30ms 데드밴드)) 최신 쪽으로 건너뛴다.
+                let skipBand = skipBandUS
+                let skipReady = !instant || now - lastRateChangeAt >= StreamMode.instantSkipCooldown
+                if ahead > target + maxLeadUS + skipBand && skipReady {
+                    let newTime = maxEndUS - target
+                    if newTime > clock {
+                        changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                        currentRate = 1.0
+                        lastStartAt = now
+                    }
                 }
             }
         case .buffering:
             // 시계를 세운 시각(clockUS)부터 목표만큼 다시 모이면 재개한다.
+            // v0.3.9 — 즉각 모드는 목표 + 40ms 여유까지 모였을 때 다시 출발한다(잠깐 모였다 바로 멈추는 핑퐁 방지).
             let clock = clockUS()
             aheadUS = max(0, maxEndUS - clock)
-            if maxEndUS - clock >= target {
+            let resumeNeed = target + resumeMarginUS
+            if maxEndUS - clock >= resumeNeed {
                 playbackState = .playing
                 changeRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
                 currentRate = 1.0
+                lastStartAt = now
             }
         }
     }
