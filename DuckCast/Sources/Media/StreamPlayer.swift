@@ -9,7 +9,9 @@ import UIKit
 ///
 /// - 부드러운(smooth, 기본): PC 가 조각을 버리지 않고 4초까지 쌓아 준다. 앱은 0.5초쯤 모아 두고
 ///   시계 배율을 바꾸지 않는다(소리 렌더러가 버퍼를 비우지 않게). 조작 반응은 0.5초쯤 늦다.
-/// - 즉각(instant): PC 가 0.3초 넘게 밀리면 옛 조각을 버리고 다음 키프레임부터 준다. 앱은 0.1초만 모아 둔다.
+/// - 즉각(instant): PC 가 밀리면 옛 조각을 버리고 다음 키프레임부터 준다.
+///   v0.3.6 (#807) — 목표를 그림 간격(fps) + 20ms(적어도 30ms)로 줄이고, 한도는 목표 + 50ms,
+///   최대 앞섬은 80ms 로 낮춰 밀리면 바로 최신 프레임으로 건너뛴다. 부드러운 모드 값은 그대로 둔다.
 enum StreamMode: String, CaseIterable, Identifiable {
     case smooth
     case instant
@@ -24,12 +26,28 @@ enum StreamMode: String, CaseIterable, Identifiable {
         self == .smooth ? "부드러운" : "즉각"
     }
 
+    // 부드러운 모드(기본) — 합격한 값이므로 v0.3.6 에서도 절대 바꾸지 않는다.
     /// 버퍼 목표(µs).
-    var targetUS: Int64 { self == .smooth ? 500_000 : 100_000 }
+    static let smoothTargetUS: Int64 = 500_000
     /// 버퍼가 말라 오른 목표의 한도(µs).
-    var maxTargetUS: Int64 { self == .smooth ? 1_200_000 : 400_000 }
+    static let smoothMaxTargetUS: Int64 = 1_200_000
     /// 목표보다 이만큼 밀리면 최신 쪽으로 건너뛴다(µs).
-    var maxLeadUS: Int64 { self == .smooth ? 2_000_000 : 500_000 }
+    static let smoothMaxLeadUS: Int64 = 2_000_000
+
+    // 즉각 모드 — PC 송출 fps(`/state.screen.fps`)로 그림 간격을 계산한다(모르면 60fps).
+    /// 즉각 모드 목표(µs): `max(30_000, frameIntervalUS + 20_000)` — 60fps 36.7ms · 30fps 53.3ms · 15fps 86.7ms.
+    static func instantTargetUS(fps: Int) -> Int64 {
+        let clamped = max(1, min(120, fps))
+        return max(30_000, 1_000_000 / Int64(clamped) + 20_000)
+    }
+
+    /// 즉각 모드 한도(µs): 목표 + 50ms.
+    static func instantMaxTargetUS(fps: Int) -> Int64 {
+        instantTargetUS(fps: fps) + 50_000
+    }
+
+    /// 즉각 모드 최대 앞섬(µs): 80ms — 넘으면 바로 최신 쪽으로 건너뛴다.
+    static let instantMaxLeadUS: Int64 = 80_000
 }
 
 /// `{"t":"st", …}` 로 PC 에 보내는 재생 숫자(#776).
@@ -50,7 +68,7 @@ struct StreamStats {
 ///   `AVSampleBufferAudioRenderer` 는 배율을 바꿀 때마다 담아 둔 소리를 비우기 때문이다
 ///   (`AVSampleBufferAudioRendererWasFlushedAutomatically`). 이제 배율은 처음 시작·멈춤·건너뛰기 때만 바꾸고,
 ///   최근 1초 남짓한 소리 조각을 들고 있다가 자동으로 비워지면 지금 시계 이후부터 다시 채운다.
-/// - 모드별 목표 버퍼: 부드러운 500ms(안 마르면 1.2s 까지 늘림) · 즉각 100ms(최대 400ms).
+/// - 모드별 목표 버퍼: 부드러운 500ms(안 마르면 1.2s 까지 늘림) · 즉각은 그림 간격+20ms(최대 목표+50ms, 최대 앞섬 80ms).
 ///   버퍼가 lowWater(8ms) 아래로 떨어지면 시계를 세우고(멈춤 +1), 목표만큼 차면 다시 출발한다.
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -78,9 +96,17 @@ final class StreamPlayer {
 
     /// v0.3.4 — 보기 모드(부드러운·즉각). 처음은 부드러운 영상 모드다.
     private var mode: StreamMode = .smooth
-    private var targetFloorUS: Int64 { mode.targetUS }
-    private var targetCeilUS: Int64 { mode.maxTargetUS }
-    private var maxLeadUS: Int64 { mode.maxLeadUS }
+    /// v0.3.6 (#807) — PC 송출 fps(`/state.screen.fps`). 즉각 모드 목표(그림 간격 + 20ms)를 정한다. 모르면 60.
+    private var sourceFPS: Int = 60
+    private var targetFloorUS: Int64 {
+        mode == .smooth ? StreamMode.smoothTargetUS : StreamMode.instantTargetUS(fps: sourceFPS)
+    }
+    private var targetCeilUS: Int64 {
+        mode == .smooth ? StreamMode.smoothMaxTargetUS : StreamMode.instantMaxTargetUS(fps: sourceFPS)
+    }
+    private var maxLeadUS: Int64 {
+        mode == .smooth ? StreamMode.smoothMaxLeadUS : StreamMode.instantMaxLeadUS
+    }
 
     /// 버퍼가 마른 뒤 목표를 다시 내리는 한 걸음과, 안 마른 채 지나야 하는 조용한 시간.
     private let recoverStepUS: Int64 = 25_000
@@ -91,9 +117,9 @@ final class StreamPlayer {
     private let lowWaterUS: Int64 = 8_000
 
     /// 감상 목표(버퍼가 말라 올라갔다가 3분씩 조용하면 25ms 씩 내려온다).
-    private var steadyTargetUS: Int64 = StreamMode.smooth.targetUS
+    private var steadyTargetUS: Int64 = StreamMode.smoothTargetUS
     /// 화면에 쓰는 목표.
-    private var currentTargetUS: Int64 = StreamMode.smooth.targetUS
+    private var currentTargetUS: Int64 = StreamMode.smoothTargetUS
     private var currentRate: Float = 1.0
     /// v0.3.3 — 우리가 시계 배율을 바꾼 시각. 시스템 자동 flush 가 이 때문인지 가른다.
     private var lastRateChangeAt: TimeInterval = 0
@@ -171,10 +197,33 @@ final class StreamPlayer {
         renderQueue.async { [weak self] in
             guard let self = self, self.mode != newMode else { return }
             self.mode = newMode
-            let floor = newMode.targetUS
-            self.steadyTargetUS = min(newMode.maxTargetUS, max(floor, self.steadyTargetUS))
+            let floor = self.targetFloorUS
+            let ceil = self.targetCeilUS
+            if newMode == .instant {
+                // 즉각 모드로 바꾸면 부드러운 모드에서 오른 목표를 버리고 바로 최저 목표에서 시작한다.
+                self.steadyTargetUS = floor
+            } else {
+                self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
+            }
             self.currentTargetUS = floor
             self.lastUnderrunAt = CACurrentMediaTime()
+        }
+    }
+
+    /// v0.3.6 (#807) — PC 송출 fps(`/state.screen.fps`)에 맞춰 즉각 모드 목표를 다시 잡는다.
+    func setSourceFPS(_ fps: Int) {
+        guard fps > 0 else { return }
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            let clamped = max(1, min(120, fps))
+            guard self.sourceFPS != clamped else { return }
+            self.sourceFPS = clamped
+            if self.mode == .instant {
+                let floor = self.targetFloorUS
+                let ceil = self.targetCeilUS
+                self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
+                self.currentTargetUS = min(ceil, max(floor, self.currentTargetUS))
+            }
         }
     }
 
@@ -401,7 +450,7 @@ final class StreamPlayer {
         guard let firstPTS = firstPTSUS else { return }
         let now = CACurrentMediaTime()
 
-        // v0.3.4 — 목표는 모드가 정한다(부드러운 500ms · 즉각 100ms). 버퍼가 말라 오른 만큼만 천천히 내린다.
+        // v0.3.4 — 목표는 모드가 정한다(부드러운 500ms · 즉각은 그림 간격+20ms). 버퍼가 말라 오른 만큼만 천천히 내린다.
         let floor = targetFloorUS
         let ceil = targetCeilUS
         if steadyTargetUS < floor { steadyTargetUS = floor }
@@ -449,7 +498,7 @@ final class StreamPlayer {
                 steadyTargetUS = min(ceil, steadyTargetUS + targetStepUS)
                 lastUnderrunAt = now
             } else if ahead > target + maxLeadUS {
-                // 아주 오래 밀렸을 때만(부드러운 2초·즉각 0.5초) 최신 쪽으로 건너뛴다.
+                // 아주 오래 밀렸을 때만(부드러운 2초·즉각 80ms) 최신 쪽으로 건너뛴다.
                 let newTime = maxEndUS - target
                 if newTime > clock {
                     changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))

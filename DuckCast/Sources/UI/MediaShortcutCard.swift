@@ -24,6 +24,8 @@ struct MediaShortcutCard: View {
     /// v0.3.3 — 지금 재생 중인 영상 URL 자동 채움(✕로 지우면 이 재생에서는 다시 채우지 않는다).
     @State private var lastAutoFilledURL = ""
     @State private var autoFillDismissed = false
+    /// v0.3.6 (#807-4) — 링크 입력칸 포커스(탭하면 자동으로 채워진/보여 주던 URL 을 지운다).
+    @FocusState private var linkFocused: Bool
 
     private var nowPlaying: PlaylistNow? { session.pcState.playlistNow }
     private var trimmedLink: String { session.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -97,6 +99,15 @@ struct MediaShortcutCard: View {
         .onChange(of: session.pcState.vodHLS) { value in
             if !value.isEmpty { opening = false }
         }
+        .onChange(of: linkFocused) { focused in
+            guard focused else { return }
+            // v0.3.6 (#807-4) — 직접 치려고 입력칸을 탭(포커스)하면 채워진 URL·placeholder 를 깨끗이 지워 바로 타이핑하게.
+            autoFillDismissed = true
+            let text = session.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty && (text == clipboardFirstURL || text == session.currentPlayURL || text == lastAutoFilledURL) {
+                clearLinkField()
+            }
+        }
         .fullScreenCover(isPresented: $showScanner) {
             QRScannerScreen(onCode: { code in
                 if FileConnection.parseQR(code) == nil {
@@ -143,17 +154,39 @@ struct MediaShortcutCard: View {
         autoFillDismissed = true
     }
 
+    // MARK: - 링크 칸 placeholder (v0.3.6 · #807-4)
+
+    /// 클립보드 1번 항목의 URL — 입력칸이 비어 있을 때 회색 placeholder 로 보여 준다.
+    private var clipboardFirstURL: String {
+        guard let first = session.clipItems.first, !first.url.isEmpty else { return "" }
+        return first.url
+    }
+
+    /// 입력칸이 비어 있을 때 [바로 재생] 이 쓸 주소 — 클립보드 1번, 없으면 지금 재생 중인 링크.
+    private var suggestedURL: String {
+        if !clipboardFirstURL.isEmpty { return clipboardFirstURL }
+        return session.currentPlayURL
+    }
+
+    /// 포커스 중에는 URL 대신 일반 안내만 띄운다(탭하면 보여 주던 URL 이 깨끗이 사라진다).
+    private var promptText: String {
+        if linkFocused { return "유튜브·영상 링크 (https://…)" }
+        if !suggestedURL.isEmpty { return suggestedURL }
+        return "유튜브·영상 링크 (https://…)"
+    }
+
     // MARK: - 링크 바로 재생
 
     private var linkRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                TextField("유튜브·영상 링크 (https://…)", text: $session.linkDraft)
+                TextField("", text: $session.linkDraft, prompt: Text(promptText))
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .font(.footnote)
+                    .focused($linkFocused)
                 if !session.linkDraft.isEmpty {
                     // v0.3.3 — 지우기(✕) 버튼.
                     Button {
@@ -177,7 +210,7 @@ struct MediaShortcutCard: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(trimmedLink.isEmpty || model.busy || opening)
+                .disabled((trimmedLink.isEmpty && suggestedURL.isEmpty) || model.busy || opening)
             }
             if opening {
                 HStack(spacing: 6) {
@@ -187,7 +220,9 @@ struct MediaShortcutCard: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text("PC 가 링크를 HLS 조각으로 바꾸면 AVPlayer + AirPlay 로 바로 열려요.")
+                Text(trimmedLink.isEmpty && !suggestedURL.isEmpty
+                     ? "칸이 비어 있으면 회색 글씨로 뜬 주소(클립보드 1번)로 [바로 재생]해요. 칸을 탭하면 깨끗이 지워지고 바로 칠 수 있어요."
+                     : "PC 가 링크를 HLS 조각으로 바꾸면 AVPlayer + AirPlay 로 바로 열려요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -195,8 +230,12 @@ struct MediaShortcutCard: View {
     }
 
     private func playTapped() {
-        let url = trimmedLink
+        // v0.3.6 (#807-4) — 칸이 비어 있으면 흐릿하게 떠있는 클립보드 1번 URL(또는 지금 링크)로 바로 재생.
+        let url = trimmedLink.isEmpty ? suggestedURL : trimmedLink
         guard !url.isEmpty else { return }
+        if trimmedLink.isEmpty {
+            session.linkDraft = url
+        }
         prepare()
         if model.loggedIn {
             let basePlayId = session.pcState.playId

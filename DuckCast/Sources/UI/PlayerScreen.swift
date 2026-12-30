@@ -157,11 +157,14 @@ struct PlayerScreen: View {
             } label: {
                 Label("잠금모드", systemImage: "lock.fill")
             }
+            // v0.3.6 · PC v0.10.4 (#807-5) — 대기모드 → 절전모드(PC 화면 어두워짐).
+            // 구버전 PC(`/state.api.power != 1`)는 기존 대기모드(goResting)로 폴백한다.
             Button {
                 closeInputBar()
-                session.goResting()
+                session.togglePowerSleeping()
             } label: {
-                Label("대기모드", systemImage: "pause.circle")
+                Label(session.pcState.sleeping ? "절전 해제 (PC 화면 어두워짐)" : "절전모드",
+                      systemImage: session.pcState.sleeping ? "sun.max.fill" : "moon.zzz.fill")
             }
             Divider()
             Button(role: .destructive) {
@@ -342,7 +345,10 @@ struct VideoArea: View {
                 ExternalDisplayHint()
             }
             statusOverlay
-            if session.pcState.resting && session.status.isConnected {
+            if session.pcState.sleeping && session.status.isConnected {
+                // v0.3.6 · PC v0.10.4 (#807-5) — PC 화면이 절전모드로 어두워진 상태.
+                SleepingBanner()
+            } else if session.pcState.resting && session.status.isConnected {
                 RestingBanner()
             }
             if session.zoomScale > 1.01 {

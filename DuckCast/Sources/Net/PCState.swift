@@ -111,6 +111,12 @@ struct PCState: Equatable {
     var apiModes: Int = 0
     /// v0.3.4 · PC v0.10.3 — `/state.api.stats == 1` 이면 5초마다 `{"t":"st",…}` 를 보낸다.
     var apiStats: Int = 0
+    /// v0.3.6 · PC v0.10.4 — `/state.api.power == 1` 이면 `POST /power`(d=sleep|wake) 로 절전모드를 켜고 끈다.
+    var apiPower: Int = 0
+    /// v0.3.6 · PC v0.10.4 — `/state.api.outside == 1` 이면 앱에서 `POST /outside` 로 밖에서 쓰기를 제어한다.
+    var apiOutside: Int = 0
+    /// v0.3.6 · PC v0.10.4 — `/state.clips`: PC 클립보드 번호. 바뀌면 `GET /api/clipboard` 로 다시 받는다.
+    var clipsTick: Int = 0
 
     /// v0.3.4 · PC v0.10.3 — `/state.source`: 지금 트는 링크(`kind`="link"·`url`·`host`) 또는 PC 파일(`kind`="file").
     var sourceKind: String = ""
@@ -124,16 +130,29 @@ struct PCState: Equatable {
     var screenResPresets: [String] = []
     var screenFpsPresets: [Int] = []
     var screenQualityPresets: [String] = []
+    /// v0.3.6 · PC v0.10.4 — `/state.screen.sound_to`(`"device"`|`"both"`)와 안 되는 까닭(`sound_to_note`).
+    var screenSoundTo: String = ""
+    var screenSoundToNote: String = ""
+    /// v0.3.6 · PC v0.10.4 — `/state.screen.sleeping`: PC 화면이 절전모드로 어두워진 상태인지.
+    var sleeping: Bool = false
 
     /// v0.3.4 · PC v0.10.3 — 밖 주소(`/state.outside`): 남은 초(`left`)와 열어 둔 전체 초(`most`).
-    /// 0 이면 집 안 주소다.
+    /// 0 이면 집 안 주소다. v0.3.6 · PC v0.10.4 — 밖에서 들어온 앱에만 내려온다(집 안에서는 `null`).
     var outsideLeft: Int = 0
     var outsideMost: Int = 0
+    /// v0.3.6 · PC v0.10.4 (#807-7, #809) — `/state.door`(집·밖 모두): `phase`(off|opening|open)·`left`·`most`·`can`.
+    var doorPhase: String = ""
+    var doorLeft: Int = 0
+    var doorMost: Int = 0
+    var doorCan: Bool = false
 
     var hasScreenPlaylistAPI: Bool { apiPlaylists >= 1 }
     var hasClipboardAPI: Bool { apiClipboard >= 1 }
     var hasStreamModes: Bool { apiModes >= 1 }
     var hasStreamStats: Bool { apiStats >= 1 }
+    var hasPowerAPI: Bool { apiPower >= 1 }
+    var hasOutsideAPI: Bool { apiOutside >= 1 }
+    var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
     var isPlayingLink: Bool { mode == "media" }
@@ -185,6 +204,11 @@ struct PCState: Equatable {
         if let fps = pcIntValue(dict["fps"]) { state.screenFps = fps }
         if let quality = dict["quality"] as? String, !quality.isEmpty { state.screenQuality = quality }
         if let fpsReal = pcIntValue(dict["fps_real"]) { state.fpsReal = max(0, fpsReal) }
+        // v0.3.6 · PC v0.10.4 — 수신 기기에서만 소리(sound_to)와 안 되는 까닭(sound_to_note).
+        if let soundTo = dict["sound_to"] as? String, !soundTo.isEmpty {
+            state.screenSoundTo = soundTo
+            state.screenSoundToNote = dict["sound_to_note"] as? String ?? ""
+        }
         if let presets = dict["presets"] as? [String: Any] {
             if let resList = presets["res"] as? [String] {
                 state.screenResPresets = resList
@@ -228,9 +252,13 @@ struct PCState: Equatable {
         if let files = pcIntValue(root["files"]) {
             state.filesPort = max(0, files)
         }
+        if let clips = pcIntValue(root["clips"]) {
+            state.clipsTick = max(0, clips)
+        }
         if let screen = root["screen"] as? [String: Any] {
             state.resting = screen["resting"] as? Bool ?? false
             state.streaming = screen["streaming"] as? Bool ?? true
+            state.sleeping = screen["sleeping"] as? Bool ?? false
             state.rotate = pcIntValue(screen["rotate"]) ?? state.rotate
             state.captureSize = screen["capture"] as? String ?? ""
             state.streamSize = screen["stream"] as? String ?? ""
@@ -250,11 +278,19 @@ struct PCState: Equatable {
             state.apiClipboard = pcIntValue(api["clipboard"]) ?? 0
             state.apiModes = pcIntValue(api["modes"]) ?? 0
             state.apiStats = pcIntValue(api["stats"]) ?? 0
+            state.apiPower = pcIntValue(api["power"]) ?? 0
+            state.apiOutside = pcIntValue(api["outside"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""
             state.sourceURL = source["url"] as? String ?? ""
             state.sourceHost = source["host"] as? String ?? ""
+        }
+        if let door = root["door"] as? [String: Any] {
+            state.doorPhase = door["phase"] as? String ?? ""
+            state.doorLeft = max(0, pcIntValue(door["left"]) ?? 0)
+            state.doorMost = max(0, pcIntValue(door["most"]) ?? 0)
+            state.doorCan = door["can"] as? Bool ?? false
         }
         if let outside = root["outside"] as? [String: Any] {
             state.outsideLeft = max(0, pcIntValue(outside["left"]) ?? 0)

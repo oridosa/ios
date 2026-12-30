@@ -96,6 +96,27 @@ struct RestingBanner: View {
     }
 }
 
+/// v0.3.6 · PC v0.10.4 (#807-5) — PC가 절전모드(화면 어두워짐)일 때 영상 위에 뜨는 띠.
+struct SleepingBanner: View {
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "moon.zzz.fill")
+                .font(.system(size: 34))
+            Text("PC 화면 어두워짐 · 절전모드")
+                .font(.subheadline.weight(.semibold))
+            Text("PC에서 아무 키나 마우스를 누르거나, 왼쪽 위 메뉴의 [절전 해제]를 누르면 돌아와요.")
+                .font(.caption)
+                .multilineTextAlignment(.center)
+        }
+        .foregroundStyle(.white)
+        .padding(18)
+        .background(
+            RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.7))
+        )
+        .padding(24)
+    }
+}
+
 /// 어두운 영상 위에 얹는 동그란 버튼 배경.
 struct FloatingIconButton: View {
     let systemName: String

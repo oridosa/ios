@@ -111,6 +111,25 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 지금 PC 가 재생 중인 영상의 주소(앱이 시작했거나 클립보드에서 찾음 — `/state` 에는 주소가 없다).
     @Published var currentPlayURL: String = ""
 
+    // v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기(임시 주소)' 제어
+    /// `/state.door.phase` — `off` | `opening` | `open`.
+    @Published var outsideControlPhase: String = "off"
+    @Published var outsideControlLeft: Int = 0
+    @Published var outsideControlMost: Int = 0
+    /// 주소·코드는 `POST /outside` 답에만 온다(집 안에서 열기·새 코드가 될 때 받는다).
+    @Published var outsideControlAddress: String = ""
+    @Published var outsideControlCode: String = ""
+    /// `/state.door.can` — 이 기기에서 열기·새 코드를 할 수 있는 상태인지(false 면 [켜기]를 흐리게).
+    @Published var outsideControlCan: Bool = false
+    /// 여는 중 진행 문구(`step`).
+    @Published var outsideControlStep: String = ""
+    /// `used` — true 면 코드를 이미 썼으니 [새 코드] 가 필요하다.
+    @Published var outsideControlUsed: Bool = false
+    /// `note` — 집 와이파이에서는 아직 안 열릴 때의 안내 문구.
+    @Published var outsideControlHint: String = ""
+    @Published var outsideControlNote: String? = nil
+    @Published var outsideControlBusy: Bool = false
+
     // 화면 확대(핀치 1~4배)
     @Published var zoomScale: CGFloat = 1.0
     @Published var zoomPan: CGPoint = .zero
@@ -160,6 +179,22 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var hardwareObservers: [NSObjectProtocol] = []
     /// v0.3.4 — 밖 주소가 닫혔다는 안내를 한 번만 하기 위한 표시.
     private var outsideClosedHandled = false
+    /// v0.3.6 (#803) — 밖 주소가 530·없는 주소로 연속 실패한 횟수(3번이면 주소가 닫힌 것으로 본다).
+    private var outsideDeadStreak = 0
+    /// v0.3.6 (#807-3) — PC 클립보드 번호(`/state.clips`·`{"clips":번호}`) 마지막 값과 받는 중 재요청 표시.
+    private var lastClipsTick = -1
+    private var clipNeedsRefresh = false
+    /// 클립보드를 자동으로 처음 받을 때의 재시도 간격(5초)을 재기 위한 시각.
+    private var lastClipboardAttemptAt = Date.distantPast
+    /// v0.3.6 (#807-7) — `POST /outside d=state` 를 동시에 여러 번 부르지 않게 하는 표시.
+    private var outsideStateFetching = false
+    private var lastOutsideStateFetchAt = Date.distantPast
+    /// 밖에서 쓰기 남은 시간을 받은 시각(화면 카운트다운 계산용).
+    private var outsideControlSyncedAt = Date()
+    /// v0.3.6 · #809 — `phase == opening` 동안 `POST /outside d=state` 를 2초마다 묻는 타이머.
+    private var outsidePhaseTimer: Timer?
+    /// v0.3.6 (#803) — 마지막 연결이 밖 주소였는지. 이 값이 참일 때만 앱을 켜면 자동으로 밖 연결을 시도한다.
+    private static let lastConnectionOutsideKey = "duckcast.lastConnectionOutside"
 
     override init() {
         super.init()
@@ -297,6 +332,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         if connection.isOutside && (connection.token ?? "").isEmpty {
             OutsideSessionStore.clear()
         }
+        // v0.3.6 (#803) — 앱을 다시 켰을 때 자동으로 밖 연결을 시도할지는 '마지막 연결이 밖이었는지'로 정한다.
+        UserDefaults.standard.set(connection.isOutside, forKey: DuckCastSession.lastConnectionOutsideKey)
         self.connection = connection
         self.status = .connecting
         self.pcState = PCState()
@@ -323,6 +360,25 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.clipLoaded = false
         self.clipLoading = false
         self.clipError = nil
+        self.clipNeedsRefresh = false
+        self.lastClipsTick = -1
+        self.lastClipboardAttemptAt = Date.distantPast
+        self.outsideControlPhase = "off"
+        self.outsideControlLeft = 0
+        self.outsideControlMost = 0
+        self.outsideControlAddress = ""
+        self.outsideControlCode = ""
+        self.outsideControlCan = false
+        self.outsideControlStep = ""
+        self.outsideControlUsed = false
+        self.outsideControlHint = ""
+        self.outsideControlNote = nil
+        self.outsideControlBusy = false
+        self.outsideStateFetching = false
+        self.lastOutsideStateFetchAt = Date.distantPast
+        self.outsideControlSyncedAt = Date()
+        self.stopOutsidePhasePolling()
+        self.outsideDeadStreak = 0
         self.linkDraft = ""
         self.currentPlayURL = ""
         self.pendingPlayURL = nil
@@ -389,6 +445,25 @@ final class DuckCastSession: NSObject, ObservableObject {
         clipLoaded = false
         clipLoading = false
         clipError = nil
+        clipNeedsRefresh = false
+        lastClipsTick = -1
+        lastClipboardAttemptAt = Date.distantPast
+        outsideControlPhase = "off"
+        outsideControlLeft = 0
+        outsideControlMost = 0
+        outsideControlAddress = ""
+        outsideControlCode = ""
+        outsideControlCan = false
+        outsideControlStep = ""
+        outsideControlUsed = false
+        outsideControlHint = ""
+        outsideControlNote = nil
+        outsideControlBusy = false
+        outsideStateFetching = false
+        lastOutsideStateFetchAt = Date.distantPast
+        outsideControlSyncedAt = Date()
+        stopOutsidePhasePolling()
+        outsideDeadStreak = 0
         currentPlayURL = ""
         pendingPlayURL = nil
         pendingBasePlayId = -1
@@ -416,6 +491,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func disconnectInternal(resetPlayer: Bool) {
         intentionalDisconnect = true
         stopPolling()
+        stopOutsidePhasePolling()
         reconnectScheduled = false
         reconnectAttempt = 0
         reconnectGeneration += 1
@@ -474,6 +550,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                                                          query: currentStateQuery())
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
+                self.outsideDeadStreak = 0
                 self.token = token
                 if connection.isOutside { self.connection?.token = token }
                 self.applyState(state)
@@ -482,12 +559,39 @@ final class DuckCastSession: NSObject, ObservableObject {
         } catch {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, !self.intentionalDisconnect, self.connection?.id == connection.id else { return }
-                if connection.isOutside, DuckCastSession.isOutsideClosed(error) {
-                    self.handleOutsideClosed((error as? DuckCastAPIError)?.errorDescription, connectionID: connection.id)
-                    return
+                if connection.isOutside {
+                    if DuckCastSession.isOutsideClosed(error) {
+                        self.handleOutsideClosed((error as? DuckCastAPIError)?.errorDescription, connectionID: connection.id)
+                        return
+                    }
+                    // v0.3.6 (#803) — 밖 주소가 닫히면 410 대신 530(터널 끊김)이나 '없는 주소'(DNS)가 온다.
+                    // 그런 응답이 3번 이어지면 주소가 닫힌 것으로 보고 안내한다(15초마다 끝없이 두드리지 않게).
+                    if DuckCastSession.isOutsideDeadError(error) {
+                        self.outsideDeadStreak += 1
+                        if self.outsideDeadStreak >= 3 {
+                            self.handleOutsideClosed("주소가 닫힌 것 같아요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.",
+                                                    connectionID: connection.id)
+                            return
+                        }
+                    } else {
+                        self.outsideDeadStreak = 0
+                    }
                 }
                 self.handleConnectFailure(error)
             }
+        }
+    }
+
+    /// v0.3.6 (#803) — 밖 주소가 닫혔을 때 오는 응답: Cloudflare 530(터널 끊김) 또는 호스트를 못 찾음(DNS).
+    private static func isOutsideDeadError(_ error: Error) -> Bool {
+        guard let api = error as? DuckCastAPIError else { return false }
+        switch api {
+        case .hostNotFound:
+            return true
+        case .http(let code, _):
+            return code == 530
+        default:
+            return false
         }
     }
 
@@ -586,6 +690,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         reconnectGeneration += 1
         status = .failed(message)
         stopPolling()
+        stopOutsidePhasePolling()
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         wsSession?.invalidateAndCancel()
@@ -696,6 +801,15 @@ final class DuckCastSession: NSObject, ObservableObject {
                 } else {
                     self.autoKeyboardHideTick += 1
                 }
+            }
+        }
+        // v0.3.6 · PC v0.10.4 (#807-3) — PC 에서 복사(Ctrl+C)로 클립보드가 바뀔 때마다 `{"clips": 번호}` 가 온다.
+        // 번호가 바뀌면 새로고침 버튼 없이도 클립보드를 다시 받는다. `/state.clips` 도 같은 번호다.
+        if let clips = object["clips"] as? NSNumber {
+            let value = clips.intValue
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.intentionalDisconnect else { return }
+                self.noteClipsTick(value)
             }
         }
         // `null`(모를 때)은 지금 상태를 그대로 둔다.
@@ -835,6 +949,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         setPCState(state)
         // v0.3.3 — PC 영상(media)을 AVPlayer 로 보는 동안 실시간 스트림 소리는 음소거(PC 소리 겹침 방지).
         player.setMediaMuted(state.mode == "media")
+        // v0.3.6 (#807-1) — 즉각 모드 목표 버퍼는 PC 송출 fps(그림 간격)로 정한다.
+        if state.fps > 0 { player.setSourceFPS(state.fps) }
 
         // v0.3.4 · PC v0.10.3 — 밖 주소: 남은 시간을 키체인에 적어 두고, 다 되면 바로 지우고 안내한다.
         if state.outsideMost > 0 || state.outsideLeft > 0 {
@@ -846,12 +962,19 @@ final class DuckCastSession: NSObject, ObservableObject {
                 OutsideSessionStore.touch(left: state.outsideLeft, most: state.outsideMost)
             }
         }
+        // v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기' 상태(`/state.door`: phase·left·most·can).
+        if state.hasOutsideAPI {
+            syncOutsideControl(from: state)
+        }
+        // v0.3.6 · PC v0.10.4 (#807-3) — `/state.clips` 번호가 바뀌면 클립보드를 다시 받는다.
+        noteClipsTick(state.clipsTick)
+        // v0.3.6 — 클립보드는 화면 모드에서도 한 번 받아 둔다(링크 입력칸 placeholder 가 클립보드 1번 URL 을 보여 준다).
+        if state.hasClipboardAPI && !clipLoaded && !clipLoading && Date().timeIntervalSince(lastClipboardAttemptAt) > 5 {
+            refreshClipboard(silent: true)
+        }
 
         // ── 지금 재생 중인 영상 URL 추적(PC v0.10.3 `/state.source` → 앱이 시작했거나 클립보드·기억한 제목) ──
         if state.mode == "media" {
-            if state.hasClipboardAPI && !clipLoaded && !clipLoading {
-                refreshClipboard(silent: true)
-            }
             if let pending = pendingPlayURL, state.playId > pendingBasePlayId {
                 // 앱이 시작한 영상이 실제로 열렸다 — 그 주소로 확정하고 기다리던 값을 지운다.
                 urlPlayId = state.playId
@@ -1028,9 +1151,14 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// `GET /api/clipboard` — PC 에서 복사한 링크 최근 5개.
     func refreshClipboard(silent: Bool = false) {
         guard !intentionalDisconnect, pcState.hasClipboardAPI, let connection = connection else { return }
-        if clipLoading { return }
+        if clipLoading {
+            // 받는 중에 클립보드가 또 바뀌었으면(자동 동기화) 끝난 뒤 한 번 더 받는다.
+            clipNeedsRefresh = true
+            return
+        }
         let token = self.token
         clipLoading = true
+        lastClipboardAttemptAt = Date()
         if !silent { clipError = nil }
         Task { [weak self] in
             do {
@@ -1045,15 +1173,311 @@ final class DuckCastSession: NSObject, ObservableObject {
                     if self.pcState.mode == "media", self.currentPlayURL.isEmpty {
                         self.currentPlayURL = self.matchClipURL(for: self.pcState.title)
                     }
+                    if self.clipNeedsRefresh {
+                        self.clipNeedsRefresh = false
+                        self.refreshClipboard(silent: true)
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard let self = self, self.connection == connection else { return }
                     self.clipLoading = false
+                    self.clipNeedsRefresh = false
                     if !silent { self.clipError = DuckCastSession.describe(error) }
                 }
             }
         }
+    }
+
+    /// v0.3.6 · PC v0.10.4 (#807-3) — PC 클립보드 번호(`{"clips": 번호}`·`/state.clips`)가 바뀌면
+    /// 새로고침 버튼 없이도 `GET /api/clipboard` 로 다시 받는다.
+    private func noteClipsTick(_ value: Int) {
+        guard value != lastClipsTick else { return }
+        let firstSeen = lastClipsTick < 0
+        lastClipsTick = value
+        if !firstSeen, pcState.hasClipboardAPI {
+            refreshClipboard(silent: true)
+        }
+    }
+
+    // MARK: - v0.3.6 · PC v0.10.4 (#807-5, #807-7) — 절전모드 · 앱 안 '밖에서 쓰기'
+
+    /// `POST /power d=sleep|wake` — PC 화면을 검게 덮고 보내기를 쉬는 절전모드.
+    /// `/state.api.power != 1` 인 구버전 PC 는 호출하지 않는다(`togglePowerSleeping` 이 `goResting()` 으로 폴백).
+    func setPowerSleeping(_ sleep: Bool) {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        let d = sleep ? "sleep" : "wake"
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/power",
+                                                      form: ["d": d], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection?.id == connection.id else { return }
+                    let ok = (json["ok"] as? Bool) ?? (json["error"] == nil)
+                    if ok {
+                        var state = self.pcState
+                        if let sleeping = json["sleeping"] as? Bool {
+                            state.sleeping = sleeping
+                        } else if let screen = json["screen"] as? [String: Any], let sleeping = screen["sleeping"] as? Bool {
+                            state.sleeping = sleeping
+                        } else {
+                            state.sleeping = sleep
+                        }
+                        self.pcState = state
+                        self.showNotice(sleep ? "절전모드 — PC 화면을 꺼 두었어요" : "절전 해제 — PC 화면이 돌아왔어요")
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        self.showNotice(json["error"] as? String ?? "절전모드를 바꾸지 못했어요.")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// 화면 전환 카드·상단 메뉴의 [🌙 절전모드] 버튼.
+    /// 새 PC(`/state.api.power == 1`)는 `/power`, 구버전 PC 는 예전 대기모드(`goResting()`)로 폴백한다.
+    func togglePowerSleeping() {
+        if pcState.hasPowerAPI {
+            setPowerSleeping(!pcState.sleeping)
+        } else {
+            goResting()
+        }
+    }
+
+    /// 밖에서 쓰기 남은 시간(초) — 받은 시각부터 흘러간 시간을 빼서 화면에서 1초마다 센다.
+    func outsideControlRemaining(now: Date = Date()) -> Int {
+        guard outsideControlLeft > 0 else { return 0 }
+        let elapsed = Int(now.timeIntervalSince(outsideControlSyncedAt))
+        return max(0, outsideControlLeft - max(0, elapsed))
+    }
+
+    /// `/state.door`(phase·left·most·can)를 앱의 '밖에서 쓰기' 상태에 반영한다.
+    /// v0.3.6 · #809 — `door` 는 집·밖 모두에 내려온다(`/state.outside` 는 밖에서 들어온 앱에만).
+    /// 주소와 코드는 `/state` 에 없고 `POST /outside` 답에만 있으므로 열려 있을 때 따로 받아 온다.
+    private func syncOutsideControl(from state: PCState) {
+        let previousPhase = outsideControlPhase
+        if outsideControlCan != state.doorCan { outsideControlCan = state.doorCan }
+        let left = state.doorLeft > 0 ? state.doorLeft : (state.isOutside ? state.outsideLeft : 0)
+        let most = state.doorMost > 0 ? state.doorMost : (state.isOutside ? state.outsideMost : 0)
+        if outsideControlMost != most { outsideControlMost = most }
+        if outsideControlLeft != left {
+            outsideControlLeft = left
+            outsideControlSyncedAt = Date()
+        }
+        var phase = state.doorPhase.isEmpty ? (state.isOutside ? "open" : "off") : state.doorPhase
+        if phase == "opening" && outsideControlPhase == "open" && !outsideControlAddress.isEmpty {
+            // 이미 열린 것을 받았으면 오래된 /state 가 되돌리지 않게.
+            phase = "open"
+        }
+        if outsideControlPhase != phase { outsideControlPhase = phase }
+        if phase == "off" {
+            if outsideControlLeft != 0 { outsideControlLeft = 0 }
+            if outsideControlMost != 0 { outsideControlMost = 0 }
+            if !outsideControlAddress.isEmpty { outsideControlAddress = "" }
+            if !outsideControlCode.isEmpty { outsideControlCode = "" }
+            if !outsideControlStep.isEmpty { outsideControlStep = "" }
+        }
+        // 여는 중(opening) → 열림(open)이 되었거나, 열려 있는데 주소·코드를 아직 모르면 한 번 받아 온다.
+        if phase == "open" {
+            if phase != previousPhase || (outsideControlAddress.isEmpty && Date().timeIntervalSince(lastOutsideStateFetchAt) > 3) {
+                refreshOutsideState()
+            }
+        }
+        updateOutsidePhasePolling()
+    }
+
+    /// v0.3.6 · #809 — `phase == opening` 동안 `POST /outside d=state` 를 2초마다 묻는다(여는 데 2~3분).
+    /// 다시 `off` 가 되면 답의 `error` 에 실패 까닭이 들어 있다.
+    private func updateOutsidePhasePolling() {
+        let opening = pcState.hasOutsideAPI && outsideControlPhase == "opening" && !intentionalDisconnect && connection != nil
+        if opening {
+            if outsidePhaseTimer == nil {
+                let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+                    self?.refreshOutsideState()
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                outsidePhaseTimer = timer
+            }
+        } else {
+            stopOutsidePhasePolling()
+        }
+    }
+
+    private func stopOutsidePhasePolling() {
+        outsidePhaseTimer?.invalidate()
+        outsidePhaseTimer = nil
+    }
+
+    /// v0.3.6 · PC v0.10.4 (#807-7) — `POST /outside d=state`: 밖에서 쓰기 상태와 주소·코드를 받는다.
+    func refreshOutsideState(quiet: Bool = true) {
+        guard !intentionalDisconnect, pcState.hasOutsideAPI, let connection = connection, !outsideStateFetching else { return }
+        let token = self.token
+        outsideStateFetching = true
+        lastOutsideStateFetchAt = Date()
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "state"], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.outsideStateFetching = false
+                    guard self.connection?.id == connection.id else { return }
+                    self.applyOutsideResponse(json)
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.outsideStateFetching = false
+                    if !quiet { self.showNotice(DuckCastSession.describe(error)) }
+                }
+            }
+        }
+    }
+
+    /// `POST /outside d=open min=15|30|60|240` — 집 안 와이파이의 앱만(PC 가 밖에서 들어온 앱은 거절한다).
+    func openOutside(minutes: Int) {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        outsideControlBusy = true
+        outsideControlNote = nil
+        outsideStateFetching = false
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "open", "min": String(minutes)], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    self.applyOutsideResponse(json, showError: true)
+                    self.pollState()
+                    self.pollStateBurst()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    self.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// `POST /outside d=close` — 열려 있는 밖 주소를 닫는다(밖에서 들어온 앱도 닫기만은 된다).
+    func closeOutside() {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        outsideControlBusy = true
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "close"], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    self.applyOutsideResponse(json, showError: true)
+                    self.pollState()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    self.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// `POST /outside d=code` — 새 8자리 코드를 받는다(집 안 와이파이의 앱만).
+    func requestNewOutsideCode() {
+        guard !uiLocked, let connection = connection else { return }
+        let token = self.token
+        outsideControlBusy = true
+        outsideControlNote = nil
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "code"], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    self.applyOutsideResponse(json, showError: true)
+                    self.pollState()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.outsideControlBusy = false
+                    self.showNotice(DuckCastSession.describe(error))
+                }
+            }
+        }
+    }
+
+    /// `POST /outside` 답(`phase`, `address`, `code`, `left`, `most`, `error`, `step`, `used`, `note`)을 상태에 반영한다.
+    private func applyOutsideResponse(_ json: [String: Any], showError: Bool = false) {
+        let errorText = (json["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ok = (json["ok"] as? Bool) ?? errorText.isEmpty
+        if !errorText.isEmpty {
+            outsideControlNote = errorText
+            if showError { showNotice(errorText) }
+        } else if ok {
+            outsideControlNote = nil
+        }
+        if let phase = json["phase"] as? String, !phase.isEmpty {
+            if outsideControlPhase != phase { outsideControlPhase = phase }
+        }
+        if let left = (json["left"] as? NSNumber)?.intValue {
+            outsideControlLeft = max(0, left)
+            outsideControlSyncedAt = Date()
+        }
+        if let most = (json["most"] as? NSNumber)?.intValue {
+            outsideControlMost = max(0, most)
+        }
+        if let address = json["address"] as? String, !address.isEmpty {
+            outsideControlAddress = address
+        }
+        if let code = json["code"] as? String, !code.isEmpty {
+            outsideControlCode = code
+        }
+        if let can = json["can"] as? Bool {
+            outsideControlCan = can
+        }
+        // v0.3.6 · #809 — 여는 중 진행 문구(`step`), 코드를 이미 썼는지(`used`), 안 열릴 때의 안내(`note`).
+        if let step = json["step"] as? String {
+            outsideControlStep = step
+        }
+        if let used = json["used"] as? Bool {
+            outsideControlUsed = used
+        }
+        if let note = json["note"] as? String {
+            outsideControlHint = note
+        } else if ok && errorText.isEmpty && outsideControlPhase != "opening" {
+            outsideControlHint = ""
+        }
+        if outsideControlPhase == "off" {
+            outsideControlLeft = 0
+            outsideControlMost = 0
+            outsideControlAddress = ""
+            outsideControlCode = ""
+            outsideControlStep = ""
+            if ok && errorText.isEmpty {
+                outsideControlUsed = false
+                outsideControlHint = ""
+            }
+        }
+        if !ok, errorText.isEmpty, showError {
+            showNotice("밖에서 쓰기를 바꾸지 못했어요.")
+        }
+        updateOutsidePhasePolling()
     }
 
     /// 앱이 링크를 시작했을 때 부른다 — PC `/state.play` 가 `fromPlayId` 보다 커지면 그 영상의 주소로 확정한다.
@@ -1583,6 +2007,13 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    /// v0.3.6 · PC v0.10.4 (#807-2) — `POST /screen-settings sound_to=device|both`.
+    /// device 면 PC 스피커는 끄고 수신 기기(아이패드·TV)에서만 소리가 난다.
+    /// 안 되는 까닭은 `/state.screen.sound_to_note` 로 온다.
+    func setSoundToDevice(_ on: Bool) {
+        setScreenSetting("sound_to", on ? "device" : "both")
+    }
+
     // MARK: - 새로고침 · 재생목록 넘기기(v0.3.1)
 
     /// 사이드바 상단 [새로고침] — 연결돼 있으면 **다시 로그인하지 않고** 스트림(WebSocket)만 새로 붙이고
@@ -1831,8 +2262,11 @@ final class DuckCastSession: NSObject, ObservableObject {
     // MARK: - v0.3.4 (#787) — 앱을 다시 켤 때 밖 주소로 자동 연결
 
     /// 키체인에 유효한 밖 주소 세션이 있으면 바로 연결한다(만료됐으면 바로 지운다).
+    /// v0.3.6 (#803) — 마지막 연결이 밖이었을 때만 저절로 붙는다.
+    /// 집 안 PC 에 연결한 뒤에는 남아 있는 밖 세션([밖 연결 이어 하기])으로 먼저 붙지 않는다.
     func restoreOutsideIfNeeded() {
         guard connection == nil, status == .idle else { return }
+        guard UserDefaults.standard.bool(forKey: DuckCastSession.lastConnectionOutsideKey) else { return }
         guard let saved = OutsideSessionStore.load() else { return }
         if saved.remaining <= 5 {
             OutsideSessionStore.clear()

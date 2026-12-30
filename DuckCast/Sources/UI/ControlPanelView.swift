@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 /// 카드 한 칸(제목 + 내용) 껍데기. (v0.3.4 — 대부분의 카드는 오른쪽 위 컴팩트 탭이 있는 `CompactCard` 를 쓴다.)
 struct PanelCard<Content: View>: View {
@@ -125,6 +126,9 @@ struct ControlPanelView: View {
                 DisplayCard()
                 VideoModeCard()
                 SoundCard()
+                if session.pcState.hasOutsideAPI {
+                    OutsideCard()
+                }
             }
             .padding(14)
         }
@@ -184,8 +188,9 @@ struct ConnectionCard: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if session.pcState.isOutside {
+            if session.connection?.isOutside == true, session.pcState.isOutside {
                 // v0.3.4 · PC v0.10.3 — 밖 주소는 남은 시간이 지나면 닫힌다.
+                // v0.3.6 (#809) — `/state.outside` 는 밖에서 들어온 앱에만 내려온다(집 안의 밖에서 쓰기는 `/state.door`).
                 Text("밖 주소 · 남은 시간 \(ConnectionCard.clock(session.pcState.outsideLeft)) (최대 \(max(1, session.pcState.outsideMost / 60))분)")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.orange)
@@ -237,7 +242,7 @@ struct ConnectionCard: View {
             let fps = session.receivedFPS > 0 ? session.receivedFPS : session.pcState.fps
             var text = session.status.text
             if fps > 0 { text += " · \(fps)fps" }
-            if session.pcState.isOutside {
+            if session.connection?.isOutside == true, session.pcState.isOutside {
                 text += " · 밖 \(ConnectionCard.clock(session.pcState.outsideLeft))"
             }
             return text
@@ -262,6 +267,9 @@ struct ConnectionCard: View {
         let state = session.pcState
         if state.isPlayingLink {
             return state.title.isEmpty ? "PC가 영상 링크를 재생 중이에요" : "영상 링크 재생 중: \(state.title)"
+        }
+        if state.sleeping {
+            return "PC가 절전모드예요 (PC 화면 어두워짐)"
         }
         if state.resting {
             return "PC가 대기 모드예요 (창을 PC로 돌려보냄)"
@@ -295,7 +303,10 @@ struct ControlCard: View {
 
     /// v0.3.3 · PC v0.10.2 — `/state.control.keys` 에 있는 것만 보인다(지금 누를 수 있는 단축키).
     /// v0.3.4 (#15) — 되돌리기·다시하기 아이콘을 직관적인 화살표(`arrow.uturn.*`)와 글자로 바꿨다.
+    /// v0.3.6 (#807-9) — 뒤로 가기(`Alt+ArrowLeft`) · 앞으로 가기(`Alt+ArrowRight`)를 PC v0.10.4 부터 추가.
     private let shortcuts: [Shortcut] = [
+        Shortcut(id: "Alt+ArrowLeft", title: "뒤로 가기", key: "Alt+ArrowLeft", accessible: "뒤로 가기 (Alt+←)", symbol: "arrow.left"),
+        Shortcut(id: "Alt+ArrowRight", title: "앞으로 가기", key: "Alt+ArrowRight", accessible: "앞으로 가기 (Alt+→)", symbol: "arrow.right"),
         Shortcut(id: "Win+Shift+S", title: "📷 캡처", key: "Win+Shift+S", accessible: "화면 캡처 (Win+Shift+S)", symbol: nil),
         Shortcut(id: "Escape", title: "Esc", key: "Escape", accessible: "Esc", symbol: nil),
         Shortcut(id: "Ctrl+Z", title: "되돌리기", key: "Ctrl+Z", accessible: "되돌리기 (Ctrl+Z)", symbol: "arrow.uturn.backward"),
@@ -328,6 +339,10 @@ struct ControlCard: View {
                 }
                 if session.pcState.controlLocked {
                     Text("PC에서 꺼 두었어요. PC에서 켜 주세요")
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                } else if session.pcState.sleeping {
+                    Text("PC가 절전모드예요 (PC 화면 어두워짐). 왼쪽 위 메뉴의 [절전 해제]를 누르면 화면이 돌아와요.")
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                 } else if session.pcState.resting {
@@ -394,39 +409,51 @@ struct ControlCard: View {
                 }
 
                 if !availableShortcuts.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(availableShortcuts) { item in
-                            Button {
-                                session.sendKey(item.key)
-                            } label: {
-                                VStack(spacing: 2) {
-                                    if let symbol = item.symbol {
-                                        Image(systemName: symbol)
-                                            .font(.system(size: 15, weight: .semibold))
-                                        Text(item.title)
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
-                                    } else {
-                                        Text(item.title)
-                                            .font(.footnote.weight(.semibold))
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.8)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 40)
+                    if availableShortcuts.count > 4 {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            ForEach(availableShortcuts) { item in
+                                shortcutButton(item)
                             }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel(item.accessible)
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            ForEach(availableShortcuts) { item in
+                                shortcutButton(item)
+                            }
                         }
                     }
-                } else if session.controlEnabled && session.pcState.mode != "media" && !session.pcState.resting {
-                    Text("PC v0.10.2 에서 제어를 켜면 📷 캡처 · Esc · 되돌리기 · 다시하기 단축키가 여기 나타나요.")
+                } else if session.controlEnabled && session.pcState.mode != "media" && !session.pcState.resting && !session.pcState.sleeping {
+                    Text("PC에서 제어를 켜면 📷 캡처 · Esc · 되돌리기 · 다시하기 단축키가 여기 나타나요. (PC v0.10.4 는 뒤로 가기 · 앞으로 가기도)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
         }
+    }
+
+    private func shortcutButton(_ item: Shortcut) -> some View {
+        Button {
+            session.sendKey(item.key)
+        } label: {
+            VStack(spacing: 2) {
+                if let symbol = item.symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(item.title)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                } else {
+                    Text(item.title)
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 40)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(item.accessible)
     }
 }
 
@@ -679,14 +706,14 @@ struct WindowsCard: View {
                 .accessibilityLabel("PC 전체 화면으로 전환")
 
                 Button {
-                    session.goResting()
+                    session.togglePowerSleeping()
                 } label: {
-                    Text("↩ 대기모드")
+                    Text(session.pcState.sleeping ? "☀️ 절전 해제" : "🌙 절전모드")
                         .font(.footnote.weight(.medium))
                         .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.bordered)
-                .accessibilityLabel("대기모드로 전환")
+                .accessibilityLabel(session.pcState.sleeping ? "절전모드 해제" : "절전모드로 전환")
 
                 Button {
                     session.refreshWindows()
@@ -700,10 +727,28 @@ struct WindowsCard: View {
             }
             .padding(.top, 10)
 
+            // v0.3.6 · PC v0.10.4 (#807-5) — PC 화면이 절전모드로 어두워진 상태인지 배지로 보여 준다.
+            if session.pcState.sleeping {
+                Label("PC 화면 어두워짐 · 절전모드", systemImage: "moon.zzz.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+                    .padding(.top, 6)
+            } else if !session.pcState.hasPowerAPI && session.pcState.resting {
+                Label("PC가 대기 모드예요 (구버전 PC)", systemImage: "pause.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+                    .padding(.top, 6)
+            }
+
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("PC에서 'TV에서 이 PC 조종'을 켜고 PIN을 쓰면 PC 전체 화면과 창을 바꿀 수 있어요. 영상 보는 중에도 전체 화면·창을 고르면 영상이 멈추고 바로 바뀌어요. 창은 최대 \(session.windowMax)개까지 고를 수 있어요(고른 차례가 자리).")
                         .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(session.pcState.hasPowerAPI
+                         ? "절전모드는 PC 화면을 검게 덮고 보내기를 쉬어요. PC에서 아무 키나 마우스를 누르거나 위 [절전 해제]를 누르면 돌아와요."
+                         : "지금 PC는 구버전이라 [절전모드]를 누르면 예전 대기모드(창을 PC로 돌려보냄)로 바뀌어요.")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
 
                     if session.windowsLoaded {
@@ -980,7 +1025,7 @@ struct VideoModeCard: View {
 
                 Text(session.streamMode == .smooth
                      ? "부드러운 영상 모드 — 0.5초쯤 모아 두고 소리를 끊지 않아요. 조작 반응은 0.5초쯤 늦어요. (기본·추천)"
-                     : "즉각 모드 — 0.1초만 모아 바로 보여 줘요. 와이파이가 흔들리면 화면이 건너뛰거나 소리가 끊길 수 있어요.")
+                     : "즉각 모드 — 그림 간격+20ms(60fps 약 37ms · 30fps 약 53ms)만 모아 바로 보여 줘요. 밀리면 최신 그림으로 건너뛰어요. 와이파이가 흔들리면 소리가 끊길 수 있어요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 if !session.pcState.hasStreamModes {
@@ -1019,6 +1064,24 @@ struct SoundCard: View {
                 .buttonStyle(.bordered)
                 .tint(session.muted ? Color.red : Color.accentColor)
 
+                // v0.3.6 · PC v0.10.4 (#807-2) — 수신 기기에서만 소리(PC 스피커 끄기).
+                if session.pcState.hasSoundToSetting {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(isOn: Binding(get: { session.pcState.screenSoundTo == "device" },
+                                             set: { session.setSoundToDevice($0) })) {
+                            Text("수신 기기에서만 소리 (PC 스피커 끄기)")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .tint(Color.accentColor)
+                        if !session.pcState.screenSoundToNote.isEmpty {
+                            Text(session.pcState.screenSoundToNote)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
                 if !session.hasAudio {
                     Text("PC 덕캐스트에서 'PC 소리도 함께 보내기'를 켜면 소리가 영상과 함께 와요.")
                         .font(.caption)
@@ -1044,6 +1107,327 @@ struct SoundCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+// MARK: - 8. 밖에서 쓰기 (임시 외부 주소 · PC v0.10.4 · v0.3.6)
+
+/// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안에서 임시 외부 주소(밖에서 쓰기)를 켜고 끈다.
+/// - `/state.door = {phase, left, most, can}` (집·밖 모두) · `/state.outside = {left, most}` (밖에서 들어온 앱에만)
+/// - `POST /outside` `d=state|open(min=15|30|60|240)|close|code`
+/// - 집 안 와이파이의 앱만 열기·새 코드가 된다. 밖에서 들어온 앱은 남은 시간 보기와 닫기만.
+struct OutsideCard: View {
+    @EnvironmentObject var session: DuckCastSession
+    @State private var expanded = false
+    @State private var now = Date()
+    @State private var showOutsideCloseConfirm = false
+    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    static let durations: [Int] = [15, 30, 60, 240]
+
+    static func durationLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 240: return "4시간"
+        case 60: return "1시간"
+        default: return "\(minutes)분"
+        }
+    }
+
+    private var isOutsideConnection: Bool { session.connection?.isOutside == true }
+    private var phase: String { session.outsideControlPhase }
+    private var remaining: Int { session.outsideControlRemaining(now: now) }
+
+    private var summary: String {
+        switch phase {
+        case "open": return "켜짐 · \(ConnectionCard.clock(remaining))"
+        case "opening": return "여는 중…"
+        default: return ""
+        }
+    }
+
+    /// QR 에 들어가는 꼴: `https://주소#dc=1&c=코드8자` (첫 화면의 '밖 주소로 연결' 칸에 그대로 넣어도 된다).
+    private var shareLink: String {
+        let addr = session.outsideControlAddress
+        let code = session.outsideControlCode
+        guard !addr.isEmpty, !code.isEmpty else { return addr }
+        if addr.contains("#") { return addr }
+        return "\(addr)#dc=1&c=\(code)"
+    }
+
+    var body: some View {
+        CompactCard(title: "밖에서 쓰기", systemImage: "globe", summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+        }
+        .onReceive(ticker) { date in now = date }
+        .onChange(of: expanded) { open in
+            if open { session.refreshOutsideState(quiet: false) }
+        }
+        .onChange(of: phase) { newPhase in
+            if expanded && newPhase == "open" { session.refreshOutsideState() }
+        }
+        .alert("밖 주소 닫기", isPresented: $showOutsideCloseConfirm) {
+            Button("닫기", role: .destructive) { session.closeOutside() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 앱은 밖 주소로 연결돼 있어요. 닫으면 이 연결도 끊기고, PC에서 새 주소를 열어야 다시 들어올 수 있어요.")
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if phase == "opening" {
+            HStack(alignment: .top, spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(session.outsideControlStep.isEmpty
+                     ? "밖 주소를 여는 중… (터널 연결을 확인하고 있어요 · 2~3분 걸려요)"
+                     : session.outsideControlStep)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let note = session.outsideControlNote, !note.isEmpty {
+                errorRow(note)
+            }
+            if !isOutsideConnection {
+                closeButton(title: "여기서 그만두기")
+            }
+        } else if phase == "open" {
+            openContent
+        } else {
+            offContent
+        }
+
+        if !session.outsideControlHint.isEmpty {
+            Text(session.outsideControlHint)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if phase != "opening", let note = session.outsideControlNote, !note.isEmpty {
+            errorRow(note)
+        }
+    }
+
+    // MARK: 꺼짐
+
+    @ViewBuilder
+    private var offContent: some View {
+        if isOutsideConnection {
+            Text("밖에서 쓰기가 꺼져 있어요.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("PC 덕캐스트를 잠깐 밖(LTE·다른 와이파이)에서도 열 수 있게 임시 주소를 만들어요. 집 안 와이파이의 앱에서만 열고 새 코드를 받을 수 있고, 들어올 때는 8자리 코드와 PC 화면 PIN 이 있어야 해요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                ForEach(OutsideCard.durations, id: \.self) { minutes in
+                    Button {
+                        session.openOutside(minutes: minutes)
+                    } label: {
+                        Text(OutsideCard.durationLabel(minutes))
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!session.outsideControlCan || session.outsideControlBusy)
+                    .opacity(session.outsideControlCan ? 1 : 0.45)
+                    .accessibilityLabel("밖에서 쓰기 \(OutsideCard.durationLabel(minutes)) 동안 켜기")
+                }
+            }
+            if !session.outsideControlCan {
+                Text("지금은 PC에서 열 수 없어요. PC 덕캐스트 화면이 잠겨 있거나 송출이 꺼져 있을 수 있어요.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if session.outsideControlBusy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("여는 중…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    // MARK: 켜짐
+
+    @ViewBuilder
+    private var openContent: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "timer")
+                .foregroundStyle(.orange)
+            Text("남은 시간 \(ConnectionCard.clock(remaining))")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.orange)
+            if session.outsideControlMost > 0 {
+                Text("(최대 \(max(1, session.outsideControlMost / 60))분)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                session.refreshOutsideState(quiet: false)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("밖에서 쓰기 상태 새로고침")
+        }
+
+        if !isOutsideConnection {
+            if session.outsideControlAddress.isEmpty || session.outsideControlCode.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("주소·코드를 받아오는 중…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                addressRow
+                codeRow
+                Button {
+                    UIPasteboard.general.string = shareLink
+                    session.showNotice("밖 주소+코드를 복사했어요")
+                } label: {
+                    Label("주소+코드 한 번에 복사", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(shareLink.isEmpty)
+            }
+            if session.outsideControlUsed {
+                Label("이 코드는 이미 썼어요. [새 코드]를 받아 다시 보여 주세요.", systemImage: "exclamationmark.circle")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                newCodeButton
+                closeButton(title: "밖에서 쓰기 끄기")
+            }
+        } else {
+            Text("PC 화면과 글자는 클라우드플레어 서버를 거쳐요. 데이터는 1080p 30fps 한 시간에 1.7GB쯤(720p 0.75GB) 들어요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            closeButton(title: "밖에서 쓰기 끄기")
+        }
+    }
+
+    @ViewBuilder
+    private var newCodeButton: some View {
+        if session.outsideControlUsed {
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.orange)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        } else {
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        }
+    }
+
+    private func closeButton(title: String) -> some View {
+        Button(role: .destructive) {
+            if isOutsideConnection {
+                showOutsideCloseConfirm = true
+            } else {
+                session.closeOutside()
+            }
+        } label: {
+            Label(title, systemImage: "xmark.circle")
+                .font(.footnote.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.bordered)
+        .tint(.red)
+        .disabled(session.outsideControlBusy)
+    }
+
+    private var addressRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("주소")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(session.outsideControlAddress)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            Button {
+                UIPasteboard.general.string = session.outsideControlAddress
+                session.showNotice("밖 주소를 복사했어요")
+            } label: {
+                Label("복사", systemImage: "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+    }
+
+    private var codeRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("코드")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(session.outsideControlCode)
+                    .font(.system(.footnote, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.primary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                UIPasteboard.general.string = session.outsideControlCode
+                session.showNotice("코드를 복사했어요")
+            } label: {
+                Label("복사", systemImage: "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+    }
+
+    private func errorRow(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 }

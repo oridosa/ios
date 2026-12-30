@@ -93,7 +93,21 @@ final class QRCameraViewController: UIViewController, AVCaptureVideoDataOutputSa
     private var lastValue = ""
     private var lastReportDate = Date.distantPast
     /// Vision 에 넘길 이미지 방향(메인에서 갱신, videoQueue 에서 읽는다).
-    private var visionOrientation: CGImagePropertyOrientation = .right
+    private let orientationLock = NSLock()
+    private var storedVisionOrientation: CGImagePropertyOrientation = .right
+    private var visionOrientation: CGImagePropertyOrientation {
+        orientationLock.lock()
+        defer { orientationLock.unlock() }
+        return storedVisionOrientation
+    }
+    private func setVisionOrientation(_ orientation: CGImagePropertyOrientation) {
+        orientationLock.lock()
+        storedVisionOrientation = orientation
+        orientationLock.unlock()
+    }
+    /// v0.3.6 (#807-6) — 가로↔반대 가로 회전은 화면 크기가 같아 viewWillTransition 이 오지 않는다.
+    /// 기기 방향 알림을 받아 다시 맞추기 위한 구독.
+    private var orientationObserver: NSObjectProtocol?
     private let statusLabel = UILabel()
 
     override func viewDidLoad() {
@@ -138,24 +152,25 @@ final class QRCameraViewController: UIViewController, AVCaptureVideoDataOutputSa
     }
 
     private func scheduleOrientationUpdate() {
-        DispatchQueue.main.async { [weak self] in
-            self?.updateVideoOrientation()
-        }
+        DispatchQueue.main.async { [weak self] in self?.updateVideoOrientation() }
+        // 기기에 따라 창 방향이 조금 늦게 바뀌므로 한 번 더 맞춘다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.updateVideoOrientation() }
     }
 
     private var currentInterfaceOrientation: UIInterfaceOrientation {
         view.window?.windowScene?.interfaceOrientation ?? .portrait
     }
 
-    /// 미리보기 레이어 방향(화면 방향에 맞춘다 — 가로는 좌우를 바꿔야 바로 선다).
+    /// 미리보기 레이어 방향(화면 방향에 맞춘다 — v0.3.6 #807-6: interfaceOrientation 이름 그대로 넣는다).
+    /// 전에는 가로에서 좌우를 바꿔 넣어 아이패드 가로에서 180° 뒤집혔다.
     private func updateVideoOrientation() {
         let orientation = currentInterfaceOrientation
         if let connection = previewLayer?.connection, connection.isVideoOrientationSupported {
             switch orientation {
             case .landscapeLeft:
-                connection.videoOrientation = .landscapeRight
-            case .landscapeRight:
                 connection.videoOrientation = .landscapeLeft
+            case .landscapeRight:
+                connection.videoOrientation = .landscapeRight
             case .portraitUpsideDown:
                 connection.videoOrientation = .portraitUpsideDown
             default:
@@ -163,27 +178,43 @@ final class QRCameraViewController: UIViewController, AVCaptureVideoDataOutputSa
             }
         }
         // 뒤 카메라의 원본 버퍼는 가로 기준이다 — 화면 방향에 맞춰 Vision 이미지 방향을 정한다.
+        // v0.3.6 (#807-6) — .landscapeRight → .up, .landscapeLeft → .down.
         switch orientation {
         case .portrait:
-            visionOrientation = .right
+            setVisionOrientation(.right)
         case .portraitUpsideDown:
-            visionOrientation = .left
+            setVisionOrientation(.left)
         case .landscapeLeft:
-            visionOrientation = .up
+            setVisionOrientation(.down)
         case .landscapeRight:
-            visionOrientation = .down
+            setVisionOrientation(.up)
         @unknown default:
-            visionOrientation = .right
+            setVisionOrientation(.right)
         }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // v0.3.6 (#807-6) — 가로↔반대 가로 회전은 화면 크기가 같아 viewWillTransition 이 오지 않는다.
+        // 기기 방향 알림으로도 다시 맞춘다(창의 interfaceOrientation 을 다시 읽어 계산).
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        if orientationObserver == nil {
+            orientationObserver = NotificationCenter.default.addObserver(
+                forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleOrientationUpdate()
+            }
+        }
+        scheduleOrientationUpdate()
         checkPermissionAndConfigure()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if let observer = orientationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            orientationObserver = nil
+        }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
         sessionQueue.async { [captureSession] in
             if captureSession.isRunning {
                 captureSession.stopRunning()

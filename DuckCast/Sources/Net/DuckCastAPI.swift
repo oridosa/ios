@@ -12,6 +12,8 @@ enum DuckCastAPIError: LocalizedError {
     case outsideDenied(String, tries: Int?)
     /// v0.3.4 — 밖 주소가 닫혔거나(410) token 이 만료됐다(401).
     case outsideClosed(String)
+    /// v0.3.6 · #803 — 밖 주소의 호스트를 찾지 못했다(DNS). 주소가 닫히면 Cloudflare 가 530 이나 '없는 주소'를 준다.
+    case hostNotFound(String)
 
     var errorDescription: String? {
         switch self {
@@ -31,6 +33,8 @@ enum DuckCastAPIError: LocalizedError {
             return message.isEmpty
                 ? "밖 주소가 닫혔어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요."
                 : message
+        case .hostNotFound(let message):
+            return "주소를 찾지 못했어요. 주소가 닫혔는지 확인해 주세요. (\(message))"
         case .denied(let reason, let message):
             switch reason {
             case "full":
@@ -119,10 +123,10 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.5"
+    static let appVersion = "0.3.6"
 
     /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
-    /// 예: `DuckCast-iOS/0.3.5 (iPad)`
+    /// 예: `DuckCast-iOS/0.3.6 (iPad)`
     static let userAgent: String = {
         let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return "DuckCast-iOS/\(appVersion) (\(idiom))"
@@ -271,7 +275,21 @@ enum DuckCastAPI {
         } catch let error as DuckCastAPIError {
             throw error
         } catch {
+            if DuckCastAPI.isHostNotFound(error) {
+                throw DuckCastAPIError.hostNotFound(error.localizedDescription)
+            }
             throw DuckCastAPIError.network(error.localizedDescription)
+        }
+    }
+
+    /// v0.3.6 · #803 — 밖 주소의 호스트를 찾지 못했다(DNS). 터널이 닫혀 주소가 사라졌을 때 530 과 함께 온다.
+    static func isHostNotFound(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
         }
     }
 
@@ -355,6 +373,9 @@ enum DuckCastAPI {
         } catch let error as DuckCastAPIError {
             throw error
         } catch {
+            if DuckCastAPI.isHostNotFound(error) {
+                throw DuckCastAPIError.hostNotFound(error.localizedDescription)
+            }
             throw DuckCastAPIError.network(error.localizedDescription)
         }
     }
