@@ -975,13 +975,14 @@ final class DuckCastSession: NSObject, ObservableObject {
                         self.handleOutsideClosed(message, connectionID: connection.id)
                         return
                     }
-                    // v0.3.7 · PC v0.10.5 (규격 라) — 403 full·kicked(밖 409)를 조용히 버리지 않고
+                    // v0.3.7 · PC v0.10.5 (규격 라) — 403 full·kicked·밖 409 를 조용히 버리지 않고
                     // PC 가 준 사유와 함께 실패 화면(다시 시도)으로 넘긴다.
+                    // (밖 409 답은 error 와 message 에  같은 안내 글을 둘 다 담고 온다 — 어느 쪽을 읽어도 된다.)
                     if let api = error as? DuckCastAPIError {
                         switch api {
-                        case .denied(let reason, _) where reason.isEmpty || reason == "full" || reason == "kicked":
+                        case .denied:
                             self.fail(DuckCastSession.describe(error))
-                        case .http(let code, _) where code == 409:
+                        case .http(let code, _) where code == 409 || code == 403:
                             self.fail(DuckCastSession.describe(error))
                         default:
                             break
