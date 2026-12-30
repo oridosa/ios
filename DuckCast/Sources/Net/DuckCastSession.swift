@@ -121,6 +121,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var outsideControlCode: String = ""
     /// `/state.door.can` — 이 기기에서 열기·새 코드를 할 수 있는 상태인지(false 면 [켜기]를 흐리게).
     @Published var outsideControlCan: Bool = false
+    /// v0.3.7 · PC v0.10.5 (규격 가) — `/state.door.why`: `can == false` 인 까닭(예: "PC 에서 연결 프로그램을 받는 중이에요(37%)").
+    @Published var outsideControlWhy: String = ""
     /// 여는 중 진행 문구(`step`).
     @Published var outsideControlStep: String = ""
     /// `used` — true 면 코드를 이미 썼으니 [새 코드] 가 필요하다.
@@ -156,6 +158,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var reconnectScheduled = false
     /// 예약된 재연결을 새 연결·즉시 재접속으로 갈음할 때 오래된 예약이 깨어나지 않게 하는 번호.
     private var reconnectGeneration = 0
+    /// v0.3.7 — `.connecting` 이 15초 넘게 이어지면 타임아웃으로 보고 실패 화면으로 넘기는 작업.
+    private var connectTimeoutWork: DispatchWorkItem?
+    private static let connectTimeout: TimeInterval = 15
     private var intentionalDisconnect = true
     private var frameCount = 0
     private var totalCount = 0
@@ -329,6 +334,11 @@ final class DuckCastSession: NSObject, ObservableObject {
     // MARK: - 연결 / 끊기
 
     func connect(_ connection: DuckConnection) {
+        // v0.3.7 · PC v0.10.5 (규격 다) — 다른 주소로 옮길 때, 옛 연결이 /state.api.leave == 1 이면 자리를 바로 비운다.
+        // (같은 주소로의 재시도에는 보내지 않는다 — 늦게 도착한 /leave 가 새 자리를 풀어 버리지 않게.)
+        if let previous = self.connection, previous.id != connection.id {
+            leaveCurrentSeatIfNeeded()
+        }
         disconnectInternal(resetPlayer: true)
         // v0.3.5 (#801-5) — 집 안 PC 로 연결해도 저장해 둔 밖 주소 세션(token)은 지우지 않는다.
         // 새 밖 주소 코드로 들어갈 때만(일회용 코드, token 없음) 예전에 기억한 밖 세션을 지운다.
@@ -372,6 +382,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.outsideControlAddress = ""
         self.outsideControlCode = ""
         self.outsideControlCan = false
+        self.outsideControlWhy = ""
         self.outsideControlStep = ""
         self.outsideControlUsed = false
         self.outsideControlHint = ""
@@ -412,6 +423,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         configureAudioSession()
         UIApplication.shared.isIdleTimerDisabled = true
         startPolling()
+        // v0.3.7 — 15초 안에 .connecting 이 끝나지 않으면 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
+        scheduleConnectTimeout(connectionID: connection.id)
         Task { [weak self] in
             await self?.startConnection(connection)
         }
@@ -421,6 +434,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// (실패 화면의 돌아가기 → 첫 화면의 [밖 연결 이어 하기] 로 바로 다시 붙는다).
     func disconnect(requestScan: Bool = false, clearOutsideSession: Bool = true) {
         let shouldScan = requestScan
+        // v0.3.7 · PC v0.10.5 (규격 다) — [연결 끊기] 를 누르면 POST /leave 로 자리를 바로 비운다.
+        leaveCurrentSeatIfNeeded()
         // 사용자가 [연결 끊기] 로 직접 끊으면 기억한 밖 주소 세션도 지운다(다음 실행에 자동으로 안 붙게).
         if clearOutsideSession {
             OutsideSessionStore.clear()
@@ -458,6 +473,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         outsideControlAddress = ""
         outsideControlCode = ""
         outsideControlCan = false
+        outsideControlWhy = ""
         outsideControlStep = ""
         outsideControlUsed = false
         outsideControlHint = ""
@@ -493,8 +509,36 @@ final class DuckCastSession: NSObject, ObservableObject {
         connect(connection)
     }
 
+    // MARK: - v0.3.7 · PC v0.10.5 — 자리 비우기(/leave) · .connecting 15초 타임아웃
+
+    /// v0.3.7 · PC v0.10.5 (규격 다) — `/state.api.leave == 1` 인 PC 에서 [연결 끊기]·다른 주소로 옮길 때
+    /// `POST /leave` 로 자리를 바로 비운다. 실패해도 조용히 무시한다(fire-and-forget).
+    private func leaveCurrentSeatIfNeeded() {
+        guard pcState.hasLeaveAPI, let connection = connection else { return }
+        let token = self.token ?? connection.token
+        Task { await DuckCastAPI.leave(connection: connection, token: token) }
+    }
+
+    /// v0.3.7 — `.connecting` 이 15초 넘게 이어지면 타임아웃으로 보고 까닭과 [다시 시도] 버튼이 있는 실패 화면으로 넘긴다.
+    private func scheduleConnectTimeout(connectionID: UUID) {
+        cancelConnectTimeout()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.intentionalDisconnect, self.connection?.id == connectionID else { return }
+            guard case .connecting = self.status else { return }
+            self.fail("PC에서 응답이 없어요. 15초 안에 연결되지 않았어요. PC 덕캐스트가 켜져 있는지, 같은 와이파이인지 확인한 뒤 다시 시도해 주세요.")
+        }
+        connectTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DuckCastSession.connectTimeout, execute: work)
+    }
+
+    private func cancelConnectTimeout() {
+        connectTimeoutWork?.cancel()
+        connectTimeoutWork = nil
+    }
+
     private func disconnectInternal(resetPlayer: Bool) {
         intentionalDisconnect = true
+        cancelConnectTimeout()
         stopPolling()
         stopOutsidePhasePolling()
         reconnectScheduled = false
@@ -651,6 +695,9 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func scheduleReconnect(message: String) {
         guard !intentionalDisconnect, !reconnectScheduled, let connection = connection else { return }
+        cancelConnectTimeout()
+        // v0.3.7 — 끊긴 뒤 재연결하는 동안 옛 정지 그림이 남지 않게 화면을 비운다.
+        player.clearDisplay()
         let outside = connection.isOutside
         if outside {
             // v0.3.5 (#801-4) — 밖 주소는 남은 유효시간이 다 되면 포기한다(그 전까지는 계속 다시 붙는다).
@@ -693,6 +740,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func fail(_ message: String) {
         reconnectScheduled = false
         reconnectGeneration += 1
+        cancelConnectTimeout()
+        // v0.3.7 — 실패 화면 뒤에 옛 정지 그림이 남지 않게 화면을 비운다.
+        player.clearDisplay()
         status = .failed(message)
         stopPolling()
         stopOutsidePhasePolling()
@@ -725,7 +775,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        request.setValue(DuckCastAPI.userAgent, forHTTPHeaderField: "User-Agent")
+        // v0.3.7 · PC v0.10.5 (규격 나) — /ws 요청에도 X-DuckCast-Device 머리말을 붙인다.
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -905,6 +956,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     func pollState() {
         guard !intentionalDisconnect, let connection = connection else { return }
+        // v0.3.7 — 실패 화면으로 넘어간 뒤에는 더 묻지 않는다.
+        if status.isFailed { return }
         let token = self.token
         let query = currentStateQuery()
         Task { [weak self] in
@@ -915,11 +968,25 @@ final class DuckCastSession: NSObject, ObservableObject {
                     self.applyState(state)
                 }
             } catch {
-                guard connection.isOutside, DuckCastSession.isOutsideClosed(error) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.connection?.id == connection.id, !self.intentionalDisconnect else { return }
-                    let message = (error as? DuckCastAPIError)?.errorDescription
-                    self.handleOutsideClosed(message, connectionID: connection.id)
+                    if connection.isOutside && DuckCastSession.isOutsideClosed(error) {
+                        let message = (error as? DuckCastAPIError)?.errorDescription
+                        self.handleOutsideClosed(message, connectionID: connection.id)
+                        return
+                    }
+                    // v0.3.7 · PC v0.10.5 (규격 라) — 403 full·kicked(밖 409)를 조용히 버리지 않고
+                    // PC 가 준 사유와 함께 실패 화면(다시 시도)으로 넘긴다.
+                    if let api = error as? DuckCastAPIError {
+                        switch api {
+                        case .denied(let reason, _) where reason.isEmpty || reason == "full" || reason == "kicked":
+                            self.fail(DuckCastSession.describe(error))
+                        case .http(let code, _) where code == 409:
+                            self.fail(DuckCastSession.describe(error))
+                        default:
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -1268,6 +1335,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func syncOutsideControl(from state: PCState) {
         let previousPhase = outsideControlPhase
         if outsideControlCan != state.doorCan { outsideControlCan = state.doorCan }
+        // v0.3.7 · PC v0.10.5 (규격 가) — can 이 false 인 까닭(why)을 /state 에서 바로 받는다.
+        if outsideControlWhy != state.doorWhy { outsideControlWhy = state.doorWhy }
         let left = state.doorLeft > 0 ? state.doorLeft : (state.isOutside ? state.outsideLeft : 0)
         let most = state.doorMost > 0 ? state.doorMost : (state.isOutside ? state.outsideMost : 0)
         if outsideControlMost != most { outsideControlMost = most }
@@ -2385,6 +2454,7 @@ extension DuckCastSession: URLSessionWebSocketDelegate {
             self.reconnectAttempt = 0
             self.reconnectScheduled = false
             self.lastErrorHint = nil
+            self.cancelConnectTimeout()
             self.status = .connected
             self.pollState()
         }

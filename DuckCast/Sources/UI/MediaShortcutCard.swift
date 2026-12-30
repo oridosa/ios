@@ -109,23 +109,20 @@ struct MediaShortcutCard: View {
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
+            // v0.3.7 — QR 인식 직후 비동기로 연결(인증서 고정 + 파일 PIN 로그인)이 끝난 뒤,
+            // 성공했을 때만 스캐너를 닫는다. 실패 문구·다시 찍기는 QRScannerScreen 이 맡는다.
             QRScannerScreen(onCode: { code in
                 if FileConnection.parseQR(code) == nil {
                     return "PC 덕캐스트 [파일 주고받기] 탭에 있는 QR 코드를 찍어 주세요."
                 }
-                Task {
-                    let error = await model.connectQR(code)
+                let error = await model.connectQR(code)
+                if error == nil {
                     await MainActor.run {
-                        if error == nil {
-                            showScanner = false
-                            pinText = ""
-                            startOpeningIfNeeded()
-                        } else {
-                            model.errorMessage = error
-                        }
+                        pinText = ""
+                        startOpeningIfNeeded()
                     }
                 }
-                return nil
+                return error
             }, onClose: {
                 showScanner = false
             })

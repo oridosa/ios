@@ -36,11 +36,13 @@ enum DuckCastAPIError: LocalizedError {
         case .hostNotFound(let message):
             return "주소를 찾지 못했어요. 주소가 닫혔는지 확인해 주세요. (\(message))"
         case .denied(let reason, let message):
+            // v0.3.7 · PC v0.10.5 (규격 라) — PC 가 message 에 까닭과 할 일을 적어 내려 주면 그대로 보여 준다.
             switch reason {
             case "full":
-                let base = message.isEmpty ? "다른 기기가 이미 보고 있어요." : message
-                return "\(base) PC 덕캐스트 앱에서 보는 기기를 정리하거나 잠시 뒤 다시 시도해 주세요."
+                if !message.isEmpty { return message }
+                return "다른 기기가 이미 보고 있어요. PC 덕캐스트 앱에서 보는 기기를 정리하거나 잠시 뒤 다시 시도해 주세요."
             case "kicked":
+                if !message.isEmpty { return message }
                 return "PC에서 이 기기를 내보냈어요. PC에서 PIN을 새로 만든 뒤 QR 코드를 다시 찍어 주세요."
             case "wrong_pin", "pin":
                 return "PIN이 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요."
@@ -123,10 +125,42 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.6"
+    static let appVersion = "0.3.7"
+
+    /// v0.3.7 · PC v0.10.5 (규격 나) — 앱을 설치할 때 한 번 만든 임의의 영문·숫자 24자리.
+    /// 기기 고유번호·IDFV 는 쓰지 않는다. 모든 요청(`/ws`·`/outside/enter`·`/state`·POST 전부)에
+    /// `X-DuckCast-Device` 머리말로 붙여 PC 가 같은 기기의 자리를 하나로 합치게 한다.
+    static let deviceHeaderName = "X-DuckCast-Device"
+    private static let deviceTokenKey = "duckcast.deviceToken"
+    static let deviceToken: String = {
+        if let saved = UserDefaults.standard.string(forKey: deviceTokenKey), isValidDeviceToken(saved) {
+            return saved
+        }
+        let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let token = String((0..<24).map { _ in alphabet[Int.random(in: 0..<alphabet.count)] })
+        UserDefaults.standard.set(token, forKey: deviceTokenKey)
+        return token
+    }()
+
+    /// 영문·숫자만으로 16~64자 — PC 가 받는 `X-DuckCast-Device` 규격.
+    static func isValidDeviceToken(_ text: String) -> Bool {
+        guard (16...64).contains(text.count) else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 65 && scalar.value <= 90)
+                || (scalar.value >= 97 && scalar.value <= 122)
+        }
+    }
+
+    /// 요청 하나에 공통으로 붙이는 머리말(User-Agent·X-DuckCast-Device).
+    static func applyCommonHeaders(to request: inout URLRequest) {
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(deviceToken, forHTTPHeaderField: deviceHeaderName)
+    }
+
 
     /// PC v0.10.0 시청자 목록에 `'아이패드 앱'`/`'아이폰 앱'`으로 뜨게 기기 이름을 붙인다.
-    /// 예: `DuckCast-iOS/0.3.6 (iPad)`
+    /// 예: `DuckCast-iOS/0.3.7 (iPad)`
     static let userAgent: String = {
         let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return "DuckCast-iOS/\(appVersion) (\(idiom))"
@@ -140,12 +174,15 @@ enum DuckCastAPI {
         var vp9: Bool = false
     }
 
-    /// 403·401 본문(JSON)의 `error`·`message` 를 읽는다.
-    /// PC 덕캐스트는 `{"error":"full","reason":true,"message":"다른 기기가 이미 보고 있어요."}` 꼴로 답한다.
+    /// 403·401·409 본문(JSON)의 `error`·`message` 를 읽는다.
+    /// PC 덕캐스트는 `{"error":"full","message":"지금 2대(아이폰 앱, TV)가 보고 있어서 자리가 없어요. …"}` 꼴로 답한다.
+    /// v0.3.7 · PC v0.10.5 — `error` 없이 `message` 만 오는 경우도 받는다.
     static func parseDenied(_ data: Data) -> (reason: String, message: String)? {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let reason = object["error"] as? String, !reason.isEmpty else { return nil }
-        return (reason, object["message"] as? String ?? "")
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let reason = object["error"] as? String ?? ""
+        let message = object["message"] as? String ?? ""
+        if reason.isEmpty && message.isEmpty { return nil }
+        return (reason, message)
     }
 
     // MARK: - PIN 로그인
@@ -162,7 +199,7 @@ enum DuckCastAPI {
         request.httpMethod = "GET"
         request.timeoutInterval = 8
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
 
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -226,7 +263,7 @@ enum DuckCastAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 12
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         let body: [String: Any] = [
             "code": connection.code,
             "pin": connection.pin,
@@ -246,7 +283,11 @@ enum DuckCastAPI {
                 throw DuckCastAPIError.network("응답이 없어요.")
             }
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let message = json?["error"] as? String ?? ""
+            // v0.3.7 · PC v0.10.5 (규격 라) — 자리가 꽉 찼을 때(409) PC 가 `message` 에 까닭·할 일을 적어 준다.
+            // `message` 가 있으면 그걸 그대로, 없으면 `error`(코드·PIN 안내)를 쓴다.
+            let errorText = json?["error"] as? String ?? ""
+            let messageText = json?["message"] as? String ?? ""
+            let message = messageText.isEmpty ? errorText : messageText
             let tries: Int?
             if let number = json?["tries"] as? NSNumber {
                 tries = number.intValue
@@ -330,7 +371,7 @@ enum DuckCastAPI {
         request.httpMethod = "GET"
         request.timeoutInterval = 6
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -359,6 +400,13 @@ enum DuckCastAPI {
                     throw DuckCastAPIError.denied(denied.reason, denied.message)
                 }
                 throw DuckCastAPIError.pinIncorrect
+            }
+            // v0.3.7 · PC v0.10.5 (규격 라) — 밖 주소에서 자리가 꽉 찼을 때는 409 `{"error":"full","message":"…"}`.
+            if http.statusCode == 409 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("full", "")
             }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
@@ -390,7 +438,7 @@ enum DuckCastAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -421,6 +469,12 @@ enum DuckCastAPI {
                 }
                 throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
             }
+            if http.statusCode == 409 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("full", "")
+            }
             if http.statusCode == 404 {
                 return ["ok": false, "error": "PC 덕캐스트 버전이 낮아 이 기능을 쓸 수 없어요."]
             }
@@ -441,6 +495,12 @@ enum DuckCastAPI {
         }
     }
 
+    /// v0.3.7 · PC v0.10.5 (규격 다) — `POST /leave`: [연결 끊기]나 다른 주소로 옮길 때 이 기기의 자리를 바로 비운다.
+    /// 답은 `{"ok":true}` 이고, 실패해도 조용히 무시한다(fire-and-forget).
+    static func leave(connection: DuckConnection, token: String?) async {
+        _ = try? await post(connection: connection, path: "/leave", form: [:], token: token)
+    }
+
     // MARK: - 재생목록 (PC v0.10.1 · 8765 화면 서버, 화면 PIN 쿠키만)
 
     /// PC v0.10.1 `GET /api/playlists?name=이름` — 8766 파일 서버(8자리 파일 PIN) 없이
@@ -456,7 +516,7 @@ enum DuckCastAPI {
         request.httpMethod = "GET"
         request.timeoutInterval = 8
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token, !token.isEmpty {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -496,7 +556,7 @@ enum DuckCastAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token, !token.isEmpty {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -533,7 +593,7 @@ enum DuckCastAPI {
         request.httpMethod = "GET"
         request.timeoutInterval = 8
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token, !token.isEmpty {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }

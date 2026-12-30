@@ -115,6 +115,8 @@ struct PCState: Equatable {
     var apiPower: Int = 0
     /// v0.3.6 · PC v0.10.4 — `/state.api.outside == 1` 이면 앱에서 `POST /outside` 로 밖에서 쓰기를 제어한다.
     var apiOutside: Int = 0
+    /// v0.3.7 · PC v0.10.5 (규격 다) — `/state.api.leave == 1` 이면 [연결 끊기]·다른 주소로 옮길 때 `POST /leave` 로 자리를 바로 비운다.
+    var apiLeave: Int = 0
     /// v0.3.6 · PC v0.10.4 — `/state.clips`: PC 클립보드 번호. 바뀌면 `GET /api/clipboard` 로 다시 받는다.
     var clipsTick: Int = 0
 
@@ -145,6 +147,8 @@ struct PCState: Equatable {
     var doorLeft: Int = 0
     var doorMost: Int = 0
     var doorCan: Bool = false
+    /// v0.3.7 · PC v0.10.5 (규격 가) — `/state.door.why`: `can == false` 인 까닭(예: "PC 에서 연결 프로그램을 받는 중이에요(37%)").
+    var doorWhy: String = ""
 
     var hasScreenPlaylistAPI: Bool { apiPlaylists >= 1 }
     var hasClipboardAPI: Bool { apiClipboard >= 1 }
@@ -152,6 +156,7 @@ struct PCState: Equatable {
     var hasStreamStats: Bool { apiStats >= 1 }
     var hasPowerAPI: Bool { apiPower >= 1 }
     var hasOutsideAPI: Bool { apiOutside >= 1 }
+    var hasLeaveAPI: Bool { apiLeave >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
@@ -280,6 +285,7 @@ struct PCState: Equatable {
             state.apiStats = pcIntValue(api["stats"]) ?? 0
             state.apiPower = pcIntValue(api["power"]) ?? 0
             state.apiOutside = pcIntValue(api["outside"]) ?? 0
+            state.apiLeave = pcIntValue(api["leave"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""
@@ -291,6 +297,8 @@ struct PCState: Equatable {
             state.doorLeft = max(0, pcIntValue(door["left"]) ?? 0)
             state.doorMost = max(0, pcIntValue(door["most"]) ?? 0)
             state.doorCan = door["can"] as? Bool ?? false
+            // v0.3.7 · PC v0.10.5 (규격 가) — can 이 false 인 까닭을 /state.door.why 로 즉시 받는다.
+            state.doorWhy = (door["why"] as? String) ?? ""
         }
         if let outside = root["outside"] as? [String: Any] {
             state.outsideLeft = max(0, pcIntValue(outside["left"]) ?? 0)

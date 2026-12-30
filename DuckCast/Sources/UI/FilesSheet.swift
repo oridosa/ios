@@ -74,17 +74,14 @@ struct FilesSheet: View {
             model.prepare(host: session.connection?.host ?? "", port: port)
         }
         .fullScreenCover(isPresented: $showScanner) {
+            // v0.3.7 — QR 인식 직후 비동기로 연결(인증서 고정 + 파일 PIN 로그인)을 끝낸 뒤
+            // 성공했을 때만 스캐너를 닫는다. 실패 문구·다시 찍기는 QRScannerScreen 이 맡는다.
+            // (전에는 QR 을 읽자마자 return nil 을 돌려줘 카메라가 connectQR 완료 전에 멈춰 얼어붙었다.)
             QRScannerScreen(onCode: { code in
-                if FileConnection.parseQR(code) != nil {
-                    Task {
-                        let error = await model.connectQR(code)
-                        await MainActor.run {
-                            if error == nil { showScanner = false } else { model.errorMessage = error }
-                        }
-                    }
-                    return nil
+                if FileConnection.parseQR(code) == nil {
+                    return "PC 덕캐스트 [파일 주고받기] 탭에 있는 QR 코드를 찍어 주세요."
                 }
-                return "PC 덕캐스트 [파일 주고받기] 탭에 있는 QR 코드를 찍어 주세요."
+                return await model.connectQR(code)
             }, onClose: {
                 showScanner = false
             })

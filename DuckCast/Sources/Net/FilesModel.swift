@@ -111,12 +111,14 @@ final class FilesModel: ObservableObject {
         }
     }
 
-    /// 8자리 파일 PIN 으로 로그인.
-    func connect(pin: String, seal: String = "") async {
+    /// 8자리 파일 PIN 으로 로그인. 성공이면 nil, 실패면 까닭 문구를 돌려준다(같은 문구를 errorMessage 에도 남긴다).
+    @discardableResult
+    func connect(pin: String, seal: String = "") async -> String? {
         let digits = String(pin.filter { $0.isNumber }.prefix(8))
         guard digits.count == 8 else {
-            await MainActor.run { self.errorMessage = "파일 PIN 8자리를 넣어 주세요." }
-            return
+            let message = "파일 PIN 8자리를 넣어 주세요."
+            await MainActor.run { self.errorMessage = message }
+            return message
         }
         await MainActor.run {
             self.busy = true
@@ -133,16 +135,19 @@ final class FilesModel: ObservableObject {
                 self.busy = false
             }
             await loadPlaylists(name: playlistName)
+            return nil
         } catch {
+            let message = self.describe(error)
             await MainActor.run {
                 self.busy = false
                 self.loggedIn = false
-                self.errorMessage = self.describe(error)
+                self.errorMessage = message
             }
+            return message
         }
     }
 
-    /// 파일 QR(`https://host:port/#pin=8자리&fp=...`)로 들어간다.
+    /// 파일 QR(`https://host:port/#pin=8자리&fp=...`)로 들어간다. 성공이면 nil, 실패면 까닭 문구.
     func connectQR(_ raw: String) async -> String? {
         guard let connection = FileConnection.parseQR(raw) else {
             return "파일 주고받기 QR 코드가 아니에요. PC 덕캐스트의 [파일 주고받기] 탭에 있는 QR을 찍어 주세요."
@@ -153,8 +158,8 @@ final class FilesModel: ObservableObject {
             self.configuredHost = "\(connection.host):\(connection.port)"
         }
         client.configure(host: connection.host, port: connection.port, seal: connection.seal)
-        await connect(pin: connection.pin, seal: connection.seal)
-        return nil
+        // v0.3.7 — 실패 까닭을 그대로 돌려줘 스캐너 화면 위에 보여 줄 수 있게 한다(전에는 늘 nil 을 돌려줬다).
+        return await connect(pin: connection.pin, seal: connection.seal)
     }
 
     /// 다른 기기가 파일 자리를 차지하고 있을 때 이 기기로 바꾼다.

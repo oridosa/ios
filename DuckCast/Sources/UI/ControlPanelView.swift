@@ -1207,7 +1207,11 @@ struct OutsideCard: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         if phase != "opening", let note = session.outsideControlNote, !note.isEmpty {
-            errorRow(note)
+            // v0.3.7 — /state.door.why 와 같은 문구면 두 번 보여 주지 않는다.
+            let whyText = session.outsideControlWhy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !(!whyText.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == whyText) {
+                errorRow(note)
+            }
         }
     }
 
@@ -1240,9 +1244,22 @@ struct OutsideCard: View {
                 }
             }
             if !session.outsideControlCan {
+                // v0.3.7 · PC v0.10.5 (규격 가) — /state.door.why 로 can 이 false 인 까닭을 버튼 바로 아래에 즉시 보여 준다.
+                let whyText = session.outsideControlWhy.trimmingCharacters(in: .whitespacesAndNewlines)
                 // v0.3.6 · #812 — PC 가 d=state 의 error 로 까닭을 주면 그 문구만 보여 주고, 기본 안내는 error 가 없을 때만 띄운다.
                 let errorText = (session.outsideControlNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if errorText.isEmpty {
+                if !whyText.isEmpty {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "hourglass")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(whyText)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                } else if errorText.isEmpty {
                     Text("지금은 PC에서 열 수 없어요. PC 덕캐스트 화면이 잠겨 있거나 송출이 꺼져 있을 수 있어요.")
                         .font(.caption2)
                         .foregroundStyle(.orange)

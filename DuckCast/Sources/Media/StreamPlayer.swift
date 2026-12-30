@@ -155,6 +155,9 @@ final class StreamPlayer {
 
     private(set) var hasAudioTrack = false
 
+    /// v0.3.7 — 옛 정지 그림을 지우려고 레이어를 숨긴 상태인지(다음 새 그림이 들어오면 다시 보인다).
+    private var frameHidden = false
+
     var onVideoSize: ((CGSize) -> Void)?
     var onAudioChange: ((Bool) -> Void)?
     var onEvent: ((String) -> Void)?
@@ -254,6 +257,34 @@ final class StreamPlayer {
     func reset() {
         renderQueue.async { [weak self] in
             self?.resetLocked()
+        }
+    }
+
+    /// v0.3.7 — 끊김·재연결·새 연결 시 옛 정지 그림(마지막 화면)이 남지 않도록 버퍼·화면 레이어를 깔끔히 비운다.
+    /// 다음 새 영상 조각이 들어올 때까지 검은 화면으로 둔다.
+    func clearDisplay() {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.resetStreamState(keepTarget: true)
+            self.hideDisplayLocked()
+        }
+    }
+
+    /// renderQueue 위 — 화면 레이어를 숨긴다(메인 스레드에서 적용).
+    private func hideDisplayLocked() {
+        guard !frameHidden else { return }
+        frameHidden = true
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLayer.isHidden = true
+        }
+    }
+
+    /// renderQueue 위 — 새 그림을 넣기 직전에 숨겨 뒀던 레이어를 다시 보인다.
+    private func showDisplayIfNeededLocked() {
+        guard frameHidden else { return }
+        frameHidden = false
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLayer.isHidden = false
         }
     }
 
@@ -362,6 +393,8 @@ final class StreamPlayer {
         flushCount = 0
         rateChangeCount = 0
         resetStreamState()
+        // v0.3.7 — 새 연결을 시작할 때 옛 정지 그림을 지운다.
+        hideDisplayLocked()
         if hasAudioTrack {
             hasAudioTrack = false
             DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
@@ -554,6 +587,8 @@ final class StreamPlayer {
         }
         while displayLayer.isReadyForMoreMediaData, !videoQueue.isEmpty {
             let buffer = videoQueue.removeFirst()
+            // v0.3.7 — 숨겨 뒀던 화면 레이어는 다음 새 그림이 들어올 때 다시 보인다.
+            showDisplayIfNeededLocked()
             displayLayer.enqueue(buffer)
             if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
                 recoverVideo()
