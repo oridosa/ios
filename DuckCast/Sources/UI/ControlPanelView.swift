@@ -1381,6 +1381,8 @@ struct OutsideCard: View {
     /// v0.3.9 — 주소+코드 QR 그림. 상태가 바뀔 때만 다시 만든다(1초 카운트다운마다 새로 그리지 않게).
     @State private var qrImage: UIImage?
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// v0.3.10 · 클로드 #846-3 — 카드를 펴 둔 동안만 10초마다 상태를 새로 받는다(다른 기기가 코드를 썼을 때 QR/코드 갱신).
+    private let slowTicker = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     static let durations: [Int] = [15, 30, 60, 240]
 
@@ -1424,6 +1426,11 @@ struct OutsideCard: View {
             }
         }
         .onReceive(ticker) { date in now = date }
+        .onReceive(slowTicker) { _ in
+            // v0.3.10 · 클로드 #846-3 — 펴 둔 동안만 10초마다 새로고침(다른 기기가 코드를 쓰면 QR·코드가 바로 갱신된다).
+            guard expanded, phase == "open", !isOutsideConnection, !session.outsideControlBusy else { return }
+            session.refreshOutsideState()
+        }
         .onAppear { refreshQR() }
         .onChange(of: expanded) { open in
             if open {
@@ -1468,7 +1475,7 @@ struct OutsideCard: View {
             offContent
         }
 
-        if !session.outsideControlHint.isEmpty {
+        if !session.outsideControlHint.isEmpty && !noteShownInContent {
             Text(session.outsideControlHint)
                 .font(.caption2)
                 .foregroundStyle(.orange)
@@ -1480,6 +1487,26 @@ struct OutsideCard: View {
             if !(!whyText.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == whyText) {
                 errorRow(note)
             }
+        }
+    }
+
+    /// v0.3.10 — 본문의 주소/코드 자리에 `note` 안내를 대신 보여 주고 있어 아래 줄에 또 쓰지 않는다.
+    private var noteShownInContent: Bool {
+        guard !isOutsideConnection, phase == "open", !session.outsideControlHint.isEmpty else { return false }
+        if session.outsideControlAddress.isEmpty { return true }
+        return session.outsideControlCode.isEmpty && !session.outsideControlUsed
+    }
+
+    /// v0.3.10 · 클로드 #846-2 — 도는 스피너 대신 PC 가 준 `note` 문구만 보여 준다(집 와이파이가 아닌데 집 주소로 붙은 앱).
+    private func noteOnlyRow(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 
@@ -1574,11 +1601,16 @@ struct OutsideCard: View {
         if !isOutsideConnection {
             if session.outsideControlAddress.isEmpty {
                 // 주소를 아직 못 받았을 때만 잠깐 도는 표시를 보여 준다.
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("주소를 받아오는 중…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                // v0.3.10 · 클로드 #846-2 — PC 가 note 를 주면(집 와이파이가 아닌데 집 주소로 붙은 앱) 스피너 대신 그 문구만.
+                if !session.outsideControlHint.isEmpty {
+                    noteOnlyRow(session.outsideControlHint)
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("주소를 받아오는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 // v0.3.9 — 주소·코드가 오면 아이패드 카드 안에 바로 QR·주소·8자리 코드를 보여 준다.
@@ -1603,6 +1635,9 @@ struct OutsideCard: View {
                     .disabled(shareLink.isEmpty)
                 } else if session.outsideControlUsed {
                     usedCodeRow
+                } else if !session.outsideControlHint.isEmpty {
+                    // v0.3.10 · 클로드 #846-2 — PC 가 note 를 주면 도는 스피너 대신 그 문구만 보여 준다(무한 스피너 방지).
+                    noteOnlyRow(session.outsideControlHint)
                 } else {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)

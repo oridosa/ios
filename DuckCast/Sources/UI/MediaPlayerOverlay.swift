@@ -343,13 +343,16 @@ struct MediaPlayerOverlay: View {
     }
 
     /// 1행 — 왼쪽 현재 시간 · 재생바 · 오른쪽 전체 시간.
+    /// v0.3.10 — 재생바를 직접 그려 미리 받아 둔(버퍼) 구간을 트랙 위에 반투명하게 보여 준다.
     private var timeRow: some View {
         HStack(spacing: 8) {
             Text(MediaPlayerOverlay.clock(displayTime))
                 .font(.footnote.monospacedDigit().weight(.medium))
                 .foregroundStyle(.white)
                 .frame(minWidth: 36, alignment: .trailing)
-            Slider(value: scrubBinding, in: 0...max(1, displayDuration)) { editing in
+            BufferedSeekBar(value: scrubBinding,
+                            duration: max(1, displayDuration),
+                            buffered: controller.bufferedRanges) { editing in
                 noteActivity()
                 if editing {
                     scrubTime = controller.displayTime
@@ -359,7 +362,7 @@ struct MediaPlayerOverlay: View {
                     commitScrub(scrubTime)
                 }
             }
-            .tint(Color(red: 0.25, green: 0.62, blue: 0.98))
+            .frame(height: 28)
             .disabled(displayDuration <= 0)
             Text(MediaPlayerOverlay.clock(displayDuration))
                 .font(.footnote.monospacedDigit().weight(.medium))
@@ -893,5 +896,83 @@ struct MediaPlayerOverlay: View {
         let s = total % 60
         if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+/// v0.3.10 — 링크 재생바(시크바).
+/// - 트랙(반투명 회색) 위에 **미리 받아 둔(버퍼) 구간**을 더 밝게 겹쳐 보여 주고,
+///   지금 재생 위치까지 파란색으로 채운다.
+/// - 아무 곳이나 누르거나 끌어서 위치를 옮긴다(`Slider` 의 `onEditingChanged` 와 같은 때에 알린다).
+struct BufferedSeekBar: View {
+    @Binding var value: Double
+    let duration: Double
+    let buffered: [ClosedRange<Double>]
+    let onEditingChanged: (Bool) -> Void
+
+    @State private var dragging = false
+
+    private let trackHeight: CGFloat = 4
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let height = max(1, geo.size.height)
+            let span = max(0.001, duration)
+            let progress = CGFloat(min(1, max(0, value / span)))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(width: width, height: trackHeight)
+                    .position(x: width / 2, y: height / 2)
+                ForEach(Array(buffered.indices), id: \.self) { index in
+                    let range = buffered[index]
+                    let lo = CGFloat(min(1, max(0, range.lowerBound / span)))
+                    let hi = CGFloat(min(1, max(0, range.upperBound / span)))
+                    let barWidth = max(2, width * (hi - lo))
+                    Capsule()
+                        .fill(Color.white.opacity(0.46))
+                        .frame(width: barWidth, height: trackHeight)
+                        .position(x: width * lo + barWidth / 2, y: height / 2)
+                }
+                Capsule()
+                    .fill(Color(red: 0.25, green: 0.62, blue: 0.98))
+                    .frame(width: max(0, width * progress), height: trackHeight)
+                    .position(x: max(0, width * progress) / 2, y: height / 2)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: dragging ? 16 : 12, height: dragging ? 16 : 12)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .position(x: min(max(0, width * progress), width), y: height / 2)
+            }
+            .frame(width: width, height: height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        if !dragging {
+                            dragging = true
+                            onEditingChanged(true)
+                        }
+                        let x = min(max(0, gesture.location.x), width)
+                        value = Double(x / width) * duration
+                    }
+                    .onEnded { gesture in
+                        let x = min(max(0, gesture.location.x), width)
+                        value = Double(x / width) * duration
+                        dragging = false
+                        onEditingChanged(false)
+                    }
+            )
+        }
+        .accessibilityElement()
+        .accessibilityLabel("재생 위치")
+        .accessibilityValue(MediaPlayerOverlay.clock(value))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: value = min(max(0, value + 10), max(0, duration))
+            case .decrement: value = max(0, value - 10)
+            default: break
+            }
+        }
     }
 }

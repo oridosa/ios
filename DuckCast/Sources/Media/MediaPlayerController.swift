@@ -27,6 +27,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
     @Published var isLoading = false
     /// v0.3.8 — AirPlay(TV) 로 직접 송출 중인지(`player.isExternalPlaybackActive`).
     @Published var isExternalPlaybackActive = false
+    /// v0.3.10 — 재생바(시크바)에 표시할 미리 받아 둔(버퍼) 구간. 표시 시간(전체 기준, 초).
+    @Published var bufferedRanges: [ClosedRange<Double>] = []
     /// v0.3.3 · PC v0.10.2 — 조각 0초가 원본의 몇 초인지(`/state.vod.start`).
     @Published var startOffset: Double = 0
     /// 만들어 둔 조각 길이(`/state.vod.media`). 이 너머로 시크할 때는 PC 에 다시 요청한다.
@@ -63,6 +65,29 @@ final class MediaPlayerController: NSObject, ObservableObject {
     private var retryWork: DispatchWorkItem?
     private static let maxAutoRetries = 2
 
+    // MARK: - v0.3.10 — 버퍼 구간 · 재생 정체(스톨) 자동 복구
+    /// 재생바에 미리 받아 둔 구간을 그리려고 `AVPlayerItem.loadedTimeRanges` 를 지켜본다.
+    private var loadedRangesObservation: NSKeyValueObservation?
+    private var stalledObserver: NSObjectProtocol?
+    /// 사용자가 재생을 원하는 상태인지(일시정지·끝남·실패와 구분).
+    private var wantsPlayback = false
+    /// 마지막으로 재생 시각이 움직인 때(초).
+    private var lastObservedTime: Double = -1
+    private var lastProgressAt = Date()
+    /// 스톨로 아이템을 다시 연 횟수와 마지막 시각.
+    private var stallRecoveryCount = 0
+    private var lastStallRecoveryAt = Date.distantPast
+    /// 시스템이 `AVPlayerItemPlaybackStalled` 를 보낸 시각.
+    private var stalledNoticeAt: Date?
+    private static let stallThreshold: TimeInterval = 5.0
+    private static let stalledNoticeThreshold: TimeInterval = 2.5
+    private static let maxStallRecoveries = 4
+    /// v0.3.10 — 멈춤이 길어져 PC 에도 다시 만들어 달라고 알린다(두 번째 복구부터).
+    var onStallNudge: (() -> Void)?
+    /// v0.3.10 · PC v0.10.8 (클로드 #851 규격 나) — PC 가 끊긴 영상을 다시 잇는 중(`vod.mending`).
+    /// 그동안은 스톨 자동 복구(포기·다시 열기)를 멈추고 새 hls 주소가 오길 기다린다.
+    private(set) var mending = false
+
     override init() {
         super.init()
         installPlayer()
@@ -74,7 +99,11 @@ final class MediaPlayerController: NSObject, ObservableObject {
         if let observer = endObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = stalledObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         statusObservation?.invalidate()
+        loadedRangesObservation?.invalidate()
     }
 
     // MARK: - v0.3.8 — AVPlayer 만들기 · 관찰자
@@ -84,20 +113,32 @@ final class MediaPlayerController: NSObject, ObservableObject {
         let next = AVPlayer()
         next.allowsExternalPlayback = true
         next.automaticallyWaitsToMinimizeStalling = true
-        // 유선 외부 화면(USB-C HDMI)은 화면 스트림(StreamPlayer)이 따로 맡으므로,
-        // AVPlayer 가 외부 화면 때문에 재생 방식을 바꾸지는 않게 둔다(AirPlay 영상 송출은 그대로 된다).
-        next.usesExternalPlaybackWhileExternalScreenIsActive = false
+        // v0.3.10 — AirPlay 로 TV 영상을 보낼 때(외부 화면이 살아 있을 때도) AVPlayer 가 외부 재생을 쓰게 둔다.
+        // 예전 false 는 AirPlay 영상 송출이 오디오 경로에 묶여 TV 가 '음악 재생'으로 보던 원인 중 하나였다.
+        next.usesExternalPlaybackWhileExternalScreenIsActive = true
         player = next
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = next.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self else { return }
             let seconds = time.seconds
-            if seconds.isFinite { self.currentTime = max(0, seconds) }
+            if seconds.isFinite {
+                let sec = max(0, seconds)
+                // v0.3.10 — 시각이 움직였으면 정체 시계를 다시 센다(스톨 자동 복구).
+                if abs(sec - self.lastObservedTime) > 0.05 {
+                    self.lastObservedTime = sec
+                    self.lastProgressAt = Date()
+                    self.stalledNoticeAt = nil
+                    if Date().timeIntervalSince(self.lastStallRecoveryAt) > 10 { self.stallRecoveryCount = 0 }
+                }
+                if self.currentTime != sec { self.currentTime = sec }
+            }
             if let item = self.player.currentItem {
                 let total = item.duration.seconds
                 if total.isFinite && total > 0 { self.duration = total }
             }
+            self.refreshBufferedRanges(self.player.currentItem)
             self.playbackAhead = self.computeAhead()
+            self.checkForStall()
         }
         timeControlObservation = next.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] player, _ in
             DispatchQueue.main.async {
@@ -143,8 +184,79 @@ final class MediaPlayerController: NSObject, ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             endObserver = nil
         }
+        if let observer = stalledObserver {
+            NotificationCenter.default.removeObserver(observer)
+            stalledObserver = nil
+        }
         statusObservation?.invalidate()
         statusObservation = nil
+        loadedRangesObservation?.invalidate()
+        loadedRangesObservation = nil
+    }
+
+    /// v0.3.10 — `loadedTimeRanges` → 표시 시간(전체 기준)의 버퍼 구간으로 바꿔 재생바에 알린다.
+    private func refreshBufferedRanges(_ item: AVPlayerItem?) {
+        var ranges: [ClosedRange<Double>] = []
+        if let item = item {
+            let offset = isHLS ? startOffset : 0
+            let total = displayDuration
+            for value in item.loadedTimeRanges {
+                let range = value.timeRangeValue
+                let start = range.start.seconds
+                let length = range.duration.seconds
+                guard start.isFinite, length.isFinite, length > 0.01 else { continue }
+                var lo = offset + start
+                var hi = offset + start + length
+                if lo < 0 { lo = 0 }
+                if total > 0 { hi = min(hi, total) }
+                if hi - lo > 0.05 { ranges.append(lo...hi) }
+            }
+            ranges.sort { $0.lowerBound < $1.lowerBound }
+            var merged: [ClosedRange<Double>] = []
+            for range in ranges {
+                if let last = merged.last, range.lowerBound <= last.upperBound + 0.05 {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+                } else {
+                    merged.append(range)
+                }
+            }
+            ranges = merged
+        }
+        if ranges != bufferedRanges { bufferedRanges = ranges }
+    }
+
+    /// v0.3.10 — 재생을 원하는데 시각이 일정 시간(5초, 시스템 스톨 알림 뒤엔 2.5초) 멈춰 있으면
+    /// 현재 위치를 보존한 채 새 `AVPlayerItem` 으로 다시 연다(화질을 바꾸면 풀리던 멈춤을 스스로 복구).
+    /// 두 번째 복구부터는 PC 에도 지금 자리부터 다시 만들어 달라고 알린다(`onStallNudge`).
+    private func checkForStall() {
+        guard isActive, wantsPlayback, !isLoading,
+              let item = player.currentItem, item.status == .readyToPlay else { return }
+        // PC 가 끊긴 영상을 다시 잇는 중이면(규격 나) 고정 멈춤 오류로 보고 끄지 않고 기다린다.
+        if mending {
+            lastProgressAt = Date()
+            return
+        }
+        let status = player.timeControlStatus
+        // 시스템이 멈춰 둔 것(일시정지)은 우리가 원하는 재생이 아니므로 건드리지 않는다.
+        guard status == .waitingToPlayAtSpecifiedRate || status == .playing else { return }
+        let threshold = stalledNoticeAt != nil
+            ? MediaPlayerController.stalledNoticeThreshold
+            : MediaPlayerController.stallThreshold
+        let frozen = Date().timeIntervalSince(lastProgressAt) >= threshold
+        guard frozen else { return }
+        if stallRecoveryCount >= MediaPlayerController.maxStallRecoveries {
+            wantsPlayback = false
+            isLoading = false
+            failedMessage = "영상이 계속 멈춰 있어요. [다시 시도]를 눌러 주세요."
+            return
+        }
+        stallRecoveryCount += 1
+        lastStallRecoveryAt = Date()
+        lastProgressAt = Date()      // 다음 판정까지 유예
+        stalledNoticeAt = nil
+        isLoading = true
+        if stallRecoveryCount >= 2 { onStallNudge?() }
+        reopenCurrentItem(keepPosition: true)
     }
 
     private func start(item: AVPlayerItem, title: String, hls: Bool, url: URL?) {
@@ -161,6 +273,11 @@ final class MediaPlayerController: NSObject, ObservableObject {
         self.duration = 0
         self.playbackAhead = 0
         self.pendingStartSeek = nil
+        self.bufferedRanges = []
+        self.wantsPlayback = true
+        self.lastObservedTime = -1
+        self.lastProgressAt = Date()
+        self.stalledNoticeAt = nil
         if !hls {
             // PC 화면 파일 바로 재생 — /state 의 vod 시작점·전체 길이는 쓰지 않는다.
             self.startOffset = 0
@@ -170,6 +287,16 @@ final class MediaPlayerController: NSObject, ObservableObject {
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                                object: item, queue: .main) { [weak self] _ in
             self?.isPlaying = false
+            self?.wantsPlayback = false
+        }
+        // v0.3.10 — 시스템이 스톨을 알려 주면 더 빨리(2.5초) 자동 복구를 시작한다.
+        stalledObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled,
+                                                                 object: item, queue: .main) { [weak self] _ in
+            self?.stalledNoticeAt = Date()
+        }
+        // v0.3.10 — 미리 받아 둔(버퍼) 구간이 바뀔 때마다 재생바로 알린다.
+        loadedRangesObservation = item.observe(\.loadedTimeRanges, options: [.new, .initial]) { [weak self] item, _ in
+            DispatchQueue.main.async { self?.refreshBufferedRanges(item) }
         }
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
@@ -179,6 +306,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
                     self.isLoading = false
                     self.failedMessage = nil
                     self.autoRetryCount = 0
+                    self.lastProgressAt = Date()
+                    self.lastObservedTime = -1
+                    self.stalledNoticeAt = nil
                     // v0.3.3 — 시크한 자리로 새 조각이 열리면 그 자리로 옮겨 간다.
                     if let pending = self.pendingStartSeek {
                         self.pendingStartSeek = nil
@@ -279,6 +409,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
         resourceLoader = nil
         currentSource = nil
         autoRetryCount = 0
+        stallRecoveryCount = 0
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         start(item: item, title: title.isEmpty ? "PC 영상" : title, hls: true, url: url)
@@ -289,12 +420,35 @@ final class MediaPlayerController: NSObject, ObservableObject {
         if abs(startOffset - start) > 0.005 { startOffset = start }
         if abs(mediaSpan - media) > 0.005 { mediaSpan = media }
         if abs(totalDuration - total) > 0.005 { totalDuration = total }
+        // v0.3.10 — 시작점·전체 길이가 바뀌면 버퍼 구간(절대 시간)을 다시 계산한다.
+        refreshBufferedRanges(player.currentItem)
     }
 
     /// PC 가 화면 송출로 돌아가면 HLS 재생을 멈춘다(직접 트는 파일은 건드리지 않는다).
     func stopHLS() {
         guard isHLS else { return }
         stop()
+    }
+
+    /// v0.3.10 · PC v0.10.8 (클로드 #851 규격 나) — `vod.mending` 반영.
+    /// `true` 이면 PC 가 끊긴 영상을 다시 잇는 중이라 스톨 복구를 멈추고(끄지 않는다) 도는 표시만 보여 준다.
+    /// `false` 로 바뀌고 새 hls 주소가 오면 `playHLS` 가 새 아이템을 열어 이어서 재생한다.
+    func setMending(_ on: Bool) {
+        guard mending != on else { return }
+        mending = on
+        if on {
+            isLoading = true
+            failedMessage = nil
+            wantsPlayback = true
+            stallRecoveryCount = 0
+            lastProgressAt = Date()
+            stalledNoticeAt = nil
+        } else {
+            lastProgressAt = Date()
+            stalledNoticeAt = nil
+            // 다시 잇기가 끝났다 — 새 hls 주소가 오면 playHLS 가 다시 isLoading=true 로 새 아이템을 연다.
+            isLoading = false
+        }
     }
 
     /// PC 파일을 `duckfile://` 자원 로더로 바로 재생한다.
@@ -314,6 +468,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         resourceLoader = loader
         currentSource = source
+        stallRecoveryCount = 0
         let item = AVPlayerItem(asset: asset)
         start(item: item, title: source.name, hls: false, url: nil)
         return true
@@ -323,6 +478,12 @@ final class MediaPlayerController: NSObject, ObservableObject {
         retryWork?.cancel()
         retryWork = nil
         autoRetryCount = 0
+        wantsPlayback = false
+        stallRecoveryCount = 0
+        lastObservedTime = -1
+        stalledNoticeAt = nil
+        mending = false
+        bufferedRanges = []
         player.pause()
         player.replaceCurrentItem(with: nil)
         detachObservers()
@@ -356,12 +517,16 @@ final class MediaPlayerController: NSObject, ObservableObject {
 
     func togglePlay() {
         if player.timeControlStatus == .playing {
+            wantsPlayback = false
             player.pause()
         } else {
             if player.currentItem == nil { return }
             if currentTime >= duration && duration > 0 {
                 player.seek(to: .zero)
             }
+            wantsPlayback = true
+            lastProgressAt = Date()
+            stalledNoticeAt = nil
             player.play()
         }
     }
@@ -369,6 +534,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
     func seek(to seconds: Double) {
         guard player.currentItem != nil else { return }
         let target = max(0, min(seconds, max(0, displayDuration)))
+        lastProgressAt = Date()
+        stalledNoticeAt = nil
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
 
@@ -376,6 +543,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
     func seekLocal(to seconds: Double) {
         guard player.currentItem != nil else { return }
         let target = max(0, seconds)
+        lastProgressAt = Date()
+        stalledNoticeAt = nil
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero)
     }

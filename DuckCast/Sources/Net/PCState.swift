@@ -95,6 +95,8 @@ struct PCState: Equatable {
     /// v0.3.3 · PC v0.10.2 — 조각 0초가 원본의 몇 초인지(`vod.start`)와 만들어 둔 길이(`vod.media`).
     var vodStart: Double = 0
     var vodMedia: Double = 0
+    /// v0.3.10 · PC v0.10.8 (클로드 #851 규격 나) — `vod.mending == true` 면 PC 가 끊긴 영상을 다시 잇는 중이다.
+    var vodMending: Bool = false
     /// v0.3.3 · PC v0.10.2 — 화질 목록(`qualities`)·모드(`quality_mode`)·지금 높이(`height`).
     var qualityMode: String = "auto"
     var qualityHeight: Int = 0
@@ -310,6 +312,8 @@ struct PCState: Equatable {
             state.vodToken = vod["token"] as? String ?? ""
             state.vodStart = pcDoubleValue(vod["start"]) ?? 0
             state.vodMedia = pcDoubleValue(vod["media"]) ?? 0
+            // v0.3.10 · PC v0.10.8 (클로드 #851 규격 나) — 끊긴 영상을 다시 잇는 중인지.
+            state.vodMending = vod["mending"] as? Bool ?? false
         }
         // 화질 — `/state`(영상 재생 중)에는 `quality_mode`·`height`·`qualities` 가 실려 온다.
         applyQuality(root, to: &state)

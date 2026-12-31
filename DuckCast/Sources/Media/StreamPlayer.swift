@@ -132,16 +132,36 @@ final class StreamPlayer {
         mode == .smooth ? StreamMode.smoothMaxLeadUS
             : StreamMode.instantMaxLeadUS + (isOutside ? StreamMode.instantOutsideLeadBonusUS : 0)
     }
-    /// 버퍼가 바닥나 멈춘 뒤 다시 출발할 때 목표에 더해 두는 여유. 밖은 더 크게.
-    private var resumeMarginUS: Int64 {
+    /// 버퍼가 바닥나 멈춘 뒤 다시 출발할 때 목표에 더해 두는 여유.
+    /// v0.3.10 · 클로드 #846-4 — 집 안 LAN 즉각 모드는 **첫 멈춤에는 여유를 더하지 않는다**(빠른 반응 유지).
+    /// 2초 안에 두 번째 멈춤이 왔을 때만 +40ms. 밖(터널)은 예전처럼 늘 +100ms.
+    private func resumeMarginUS(at now: TimeInterval) -> Int64 {
         guard mode == .instant else { return 0 }
-        return isOutside ? StreamMode.instantOutsideResumeMarginUS : StreamMode.instantResumeMarginUS
+        if isOutside { return StreamMode.instantOutsideResumeMarginUS }
+        let recent = underrunTimes.filter { now - $0 <= 2.0 }.count
+        return recent >= 2 ? StreamMode.instantResumeMarginUS : 0
     }
     /// 최신 쪽으로 건너뛰기 데드밴드. 밖은 더 크게.
     private var skipBandUS: Int64 {
         guard mode == .instant else { return 0 }
         return StreamMode.instantSkipBandUS + (isOutside ? StreamMode.instantOutsideLeadBonusUS : 0)
     }
+
+    // MARK: - v0.3.10 — 장시간 시청 버벅임 사전 방지(큐 상한 · 뒤처진 프레임 버리기 · 시계 재동기화)
+    /// 영상 큐 상한(60fps 4초) — 넘으면 가장 최근 키프레임 앞의 오래된 프레임은 버리고 시계를 최신 쪽으로 옮긴다.
+    private let maxVideoQueueCount = 240
+    /// 소리 큐 상한(AAC 48kHz 약 8.5초) — 넘으면 오래된 절반을 버린다.
+    private let maxAudioQueueCount = 400
+    /// 최근 2초 안에 버퍼가 말라 멈춘 시각들(즉각 모드 재출발 여유 판단).
+    private var underrunTimes: [TimeInterval] = []
+    /// v0.3.10 — 디코더 복구가 잇달아 일어나면 소켓을 새로 열어 키프레임부터 깨끗이 받는다(DuckCastSession 이 소켓을 다시 연다).
+    var onNeedsReopen: (() -> Void)?
+    private var recoverCount = 0
+    private var lastRecoverAt: TimeInterval = 0
+    private var reopenRequested = false
+    /// v0.3.10 · 클로드 #851-1 — 부드러운 모드에서 목표보다 0.5초 넘게 앞선 채로 있기 시작한 시각.
+    /// 10초가 지나면 한 번 건너뛰어 누적 지연을 되돌린다.
+    private var smoothOverSince: TimeInterval?
 
     /// 버퍼가 마른 뒤 목표를 다시 내리는 한 걸음과, 안 마른 채 지나야 하는 조용한 시간.
     private let recoverStepUS: Int64 = 25_000
@@ -391,6 +411,8 @@ final class StreamPlayer {
         let ok = parser.parseInit(data)
         // 소켓 재연결·화질 변경에서도 그동안 다듬은 목표 버퍼(steadyTargetUS)를 유지한다.
         resetStreamState(keepTarget: true)
+        recoverCount = 0
+        reopenRequested = false
 
         let size = parser.videoSize
         let hasAudio = parser.hasAudio
@@ -443,6 +465,8 @@ final class StreamPlayer {
         videoQueue.removeAll()
         audioQueue.removeAll()
         recentAudio.removeAll()
+        underrunTimes.removeAll()
+        smoothOverSince = nil
         displayLayer.flush()
         audioRenderer.flush()
         changeRate(0.0, time: .zero)
@@ -508,7 +532,67 @@ final class StreamPlayer {
         if !audioQueue.isEmpty {
             pumpAudio()
         }
+        // v0.3.10 — 오래 켜 둬도 큐·버퍼가 쌓여 점점 버벅이지 않게, 상한을 넘으면 오래된 프레임을 버리고 재동기화한다.
+        trimBacklogsIfNeeded()
         checkPlayback()
+    }
+
+    /// v0.3.10 — 큐가 상한을 넘으면 뒤처진 옛 프레임·소리를 버리고 시계를 최신 쪽으로 맞춘다.
+    private func trimBacklogsIfNeeded() {
+        if videoQueue.count > maxVideoQueueCount {
+            if let keyIndex = videoQueue.lastIndex(where: { isSyncSample($0) }), keyIndex > 0 {
+                // 가장 최근 키프레임 앞은 버린다(그 사이 프레임은 참조가 끊겨 디코딩되지 않는다).
+                let cutPTS = bufferStartUS(videoQueue[keyIndex])
+                videoQueue.removeFirst(keyIndex)
+                audioQueue.removeAll { bufferEndUS($0) < cutPTS }
+                jumpClockToLive(cutPTS: cutPTS)
+            } else if videoQueue.count > maxVideoQueueCount * 2 {
+                // 키프레임이 아예 없으면 다음 키프레임부터 깨끗이 받는다.
+                videoQueue.removeAll()
+                audioQueue.removeAll()
+                waitingForKeyframe = true
+                displayLayer.flush()
+            }
+        }
+        if audioQueue.count > maxAudioQueueCount {
+            let keep = maxAudioQueueCount / 2
+            audioQueue.removeFirst(audioQueue.count - keep)
+        }
+        if recentAudio.count > 220 {
+            recentAudio.removeFirst(recentAudio.count - 220)
+        }
+    }
+
+    /// 재생 중 시계가 뒤처졌으면 최신(방금 받은 끝 - 목표) 쪽으로 시계를 옮긴다.
+    private func jumpClockToLive(cutPTS: Int64) {
+        guard playbackState == .playing else { return }
+        let now = CACurrentMediaTime()
+        let newTime = max(cutPTS, maxEndUS - currentTargetUS)
+        let clock = clockUS()
+        if newTime > clock {
+            changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+            currentRate = 1.0
+            lastStartAt = now
+        }
+    }
+
+    /// 이 샘플 버퍼가 키프레임(동기 샘플)인지 — 첨부에 `NotSync` 가 없으면 동기다.
+    private func isSyncSample(_ buffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false),
+              CFArrayGetCount(attachments) > 0 else { return true }
+        let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFDictionary.self)
+        guard let value = CFDictionaryGetValue(dictionary,
+                                               Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque()) else {
+            return true
+        }
+        let notSync = unsafeBitCast(value, to: CFBoolean.self)
+        return !CFBooleanGetValue(notSync)
+    }
+
+    private func bufferStartUS(_ buffer: CMSampleBuffer) -> Int64 {
+        let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buffer))
+        guard pts.isFinite else { return 0 }
+        return Int64((pts * 1_000_000).rounded())
     }
 
     private func noteBuffered(ptsUS: Int64, durationUS: Int64) {
@@ -603,6 +687,8 @@ final class StreamPlayer {
                 changeRate(0.0, time: CMTime(value: pauseAt, timescale: 1_000_000))
                 currentRate = 0.0
                 underrunCount += 1
+                underrunTimes.append(now)
+                if underrunTimes.count > 8 { underrunTimes.removeFirst(underrunTimes.count - 8) }
                 steadyTargetUS = min(ceil, steadyTargetUS + targetStepUS)
                 lastUnderrunAt = now
             } else {
@@ -616,14 +702,32 @@ final class StreamPlayer {
                         currentRate = 1.0
                         lastStartAt = now
                     }
+                    smoothOverSince = nil
+                } else if mode == .smooth, ahead > target + 500_000 {
+                    // v0.3.10 · 클로드 #851-1 — 부드러운 모드: 목표보다 0.5초 넘게 앞선 채로 10초가 지나면 한 번 건너뛴다.
+                    // (와이파이가 잠깐 막힐 때마다 그만큼 늦어진 채 남아 최대 2.5초까지 쌓이던 지연을 스스로 되돌린다.)
+                    let since = smoothOverSince ?? now
+                    if smoothOverSince == nil { smoothOverSince = since }
+                    if now - since >= 10.0 {
+                        let newTime = maxEndUS - target
+                        if newTime > clock {
+                            changeRate(1.0, time: CMTime(value: newTime, timescale: 1_000_000))
+                            currentRate = 1.0
+                            lastStartAt = now
+                        }
+                        smoothOverSince = nil
+                    }
+                } else {
+                    smoothOverSince = nil
                 }
             }
         case .buffering:
             // 시계를 세운 시각(clockUS)부터 목표만큼 다시 모이면 재개한다.
-            // v0.3.9 — 즉각 모드는 목표 + 40ms 여유까지 모였을 때 다시 출발한다(잠깐 모였다 바로 멈추는 핑퐁 방지).
+            // v0.3.10 · 클로드 #846-4 — 집 안 LAN 즉각 모드는 첫 멈춤 뒤 바로 목표만큼만 모이면 재개(빠른 반응),
+            // 2초 안에 두 번째 멈춤이 왔을 때만 +40ms 여유.
             let clock = clockUS()
             aheadUS = max(0, maxEndUS - clock)
-            let resumeNeed = target + resumeMarginUS
+            let resumeNeed = target + resumeMarginUS(at: now)
             if maxEndUS - clock >= resumeNeed {
                 playbackState = .playing
                 changeRate(1.0, time: CMTime(value: clock, timescale: 1_000_000))
@@ -677,8 +781,11 @@ final class StreamPlayer {
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             recoverVideo()
         }
+        let clockNow = clockUS()
         while displayLayer.isReadyForMoreMediaData, !videoQueue.isEmpty {
             let buffer = videoQueue.removeFirst()
+            // v0.3.10 — 재생 중 시계보다 한참 지난(밀린) 프레임은 그리지 않고 버린다(쌓여 점점 버벅이는 것 방지).
+            if playbackState == .playing, bufferEndUS(buffer) < clockNow - 120_000 { continue }
             // v0.3.7 — 숨겨 뒀던 화면 레이어는 다음 새 그림이 들어올 때 다시 보인다.
             showDisplayIfNeededLocked()
             displayLayer.enqueue(buffer)
@@ -701,6 +808,15 @@ final class StreamPlayer {
         if playbackState == .playing {
             steadyTargetUS = min(targetCeilUS, steadyTargetUS + recoverStepUS)
             lastUnderrunAt = CACurrentMediaTime()
+        }
+        // v0.3.10 — 디코더 복구가 10초 안에 잇달아 일어나면 소켓을 새로 열어 키프레임부터 깨끗이 받는다.
+        let now = CACurrentMediaTime()
+        if now - lastRecoverAt > 10 { recoverCount = 0 }
+        lastRecoverAt = now
+        recoverCount += 1
+        if recoverCount >= 4, !reopenRequested {
+            reopenRequested = true
+            DispatchQueue.main.async { [weak self] in self?.onNeedsReopen?() }
         }
     }
 

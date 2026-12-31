@@ -92,10 +92,9 @@ struct PlayerScreen: View {
         .onReceive(session.$autoKeyboardShowTick) { _ in
             // PC 커서가 글 쓰는 곳(IDC_IBEAM)이라 {"typing": true} 가 왔다 —
             // v0.3.4 · PC v0.10.3 — 키보드는 자동으로 올리지 않고, 아래 가운데 입력바에 적혀 있던 글을 채워 띄운다.
+            // v0.3.10 — 입력칸을 누를 때마다 사용자가 접어 둔 도구상자(사이드바)를 자동으로 다시 펴지 않는다.
+            // (테두리 탭으로 접어 둔 사이드바가 글자 칸 탭·키보드 신호 때문에 튀어나오던 문제. 입력바만 띄운다.)
             guard session.controlEnabled else { return }
-            if usesPadSidebar && !sidebarOpen {
-                withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
-            }
             keyboardAuto = true
             withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = true }
             // 블루투스 키보드가 붙어 있거나 가상키보드를 꺼 두었을 때만 입력칸에 포커스를 준다(하드웨어 키 입력용).

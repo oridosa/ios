@@ -7,12 +7,22 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.9 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.10 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.9)
+## DuckCast iOS/iPadOS 수신기 (v0.3.10)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.10 빌드 16 (실기 피드백 2026-12-31 · 클로드 #846)**:
+  - **AirPlay TV '음악 재생' 오인식 · 무한 버퍼링**: `AirPlayButton` 의 `prioritizesVideoDevices` 를 영상(TV 화면) 우선 `true` 로(소리 전용은 인자로 `false`), `AVPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true` · `AVAudioSession` `.playback` / `.moviePlayback` / `.allowAirPlay` 유지.
+  - **입력칸을 누르면 접어 둔 도구상자가 튀어나오던 문제**: PC 의 `{"typing":true}` 신호로 사이드바를 자동으로 다시 펴던 코드를 제거(아래 입력바만 띄운다). 테두리 탭으로 접기는 그대로.
+  - **새로고침 시 제어 모드 풀림**: 새로고침 전 `제어 모드` 가 켜져 있었으면 새 연결에서 되살린다(PC 가 이미 허락했으면 토글만 복원, 로그인 토큰이 바뀌었으면 이미 허락된 기기임을 증명해 다시 켠다). PC 가 명시적으로 막아 둔 경우(`control.locked`)는 되살리지 않는다.
+  - **재생바에 받아 둔(버퍼) 구간 표시**: `AVPlayerItem.loadedTimeRanges` 를 지켜봐 시크바(`BufferedSeekBar`) 트랙 위에 미리 받아 둔 구간을 반투명하게 표시.
+  - **링크 재생 3분 영상 `1080p` 중간 멈춤 자동 복구**: 재생을 원하는데 5초(시스템 스톨 알림 뒤 2.5초) 동안 시각이 멈춰 있으면 현재 위치를 보존한 채 새 `AVPlayerItem` 으로 다시 연다(두 번째 복구부터는 PC 에 `/vod-seek` 로 그 자리부터 새 조각을 만들게 함). 4번까지 안 되면 `[다시 시도]` 안내.
+  - **PC 화면 장시간 보기 버벅임 사전 방지** (`StreamPlayer`): 영상·소리 큐 상한(240프레임 · 400조각) — 넘치면 가장 최근 키프레임 앞 오래된 프레임을 버리고 시계를 최신 쪽으로 재동기화, 시계보다 120ms 넘게 지난 프레임은 그리지 않고 버림, 디코더 복구가 잦으면 소켓을 새로 열어 키프레임부터 다시 받는다.
+  - **링크 재생 → `전체 화면` 복귀 먹통**: 전환 시 `mediaPlayer.hardReset()` 으로 AVPlayer·아이템·관찰자·AirPlay 경로까지 완전 정리하고, PC 가 실제로 화면 모드가 될 때까지(최대 5초) 기다렸다가 `/windows d=full` 을 보낸다. 화면 모드로 돌아오면 StreamPlayer 를 초기화하고 새 소켓(`why=media`)으로 초기화 조각부터 다시 받는다.
+  - **클로드 `#846` 4건**: ① 밖 연결(`isOutside`)·`note` 만 오는 경우 3초 `/outside` 재요청 생략 ② 집 와이파이가 아닌데 집 주소로 붙은 앱은 PC `note` 를 도는 스피너 대신 표시 ③ `밖에서 쓰기` 카드를 펴 둔 동안만 10초마다 새로고침 ④ 집 안 LAN 즉각 모드 +40ms 여유는 2초 안에 두 번째 멈춤부터(첫 멈춤은 바로 재개 — 반응 저하 해소).
+  - 버전 `0.3.10` (빌드 `16`).
 - **v0.3.9 빌드 15 (실기 피드백 #68224 · #69046~69088)**:
   - **상단 헤더 겹침 수정**: 왼쪽 위 `≡ 메뉴` 폭(48 + 제어·마우스패드 표시 폭) + 14pt 를 비운 `headerLeading` 만큼 영상 제목 캡슐을 오른쪽으로 띄워 절대 겹치지 않는다(아이폰은 상태 막대 아래로 내려온다).
   - **영상 플레이어 하단 컨트롤 바 개편** (`MediaPlayerOverlay`, 시안 `duckcast-player-bar-mockup-v2.png`): 1행 `현재 시간 · 재생바 · 전체 시간`(영상 바로 아래 밀착) · 2행 좌 `내 재생목록` 배지(탭 → **다른 재생목록 고르기 팝업**, 그 목록 첫 곡을 바로 재생) + `현재 N/M · 다음 K/M` + `다음: 제목` · 가운데 `이전 트랙 · -10초 · 재생/일시정지 · +10초 · 다음 트랙`(단축키 글자 없음) · 우 `음량` 슬라이더(아이콘 탭 → 음소거 토글, 아이콘 상태 변경) + 컴팩트 화질(`1080p ▾` 팝오버) + `AirPlay` + `가리기(⌄)` 아이콘(글자 없음). 좁은 폭(도구 펼침·세로)에서는 정보/우 조작 한 줄 + 가운데 조작 한 줄로 자동 전환.
@@ -69,7 +79,7 @@ PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으�
 
 ### 빌드
 
-Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.9-unsigned.ipa`로 묶습니다.
+Codemagic `duckcast-ios` 워크플로(`codemagic.yaml`)에서 XcodeGen으로 프로젝트를 만들고 무서명 Release 아카이브를 `DuckCast-0.3.10-unsigned.ipa`로 묶습니다.
 
 ```bash
 brew install xcodegen
@@ -79,7 +89,7 @@ xcodebuild -project DuckCast.xcodeproj -scheme DuckCast -configuration Release -
   -archivePath build/DuckCast.xcarchive archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 mkdir -p build/Payload && cp -R build/DuckCast.xcarchive/Products/Applications/DuckCast.app build/Payload/
-cd build && zip -r DuckCast-0.3.9-unsigned.ipa Payload
+cd build && zip -r DuckCast-0.3.10-unsigned.ipa Payload
 ```
 
 ## hello-duck 빌드
