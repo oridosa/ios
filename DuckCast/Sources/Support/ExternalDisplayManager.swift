@@ -2,21 +2,31 @@ import UIKit
 import AVFoundation
 import QuartzCore
 
-/// 아이패드에 USB-C ↔ HDMI 같은 외부 화면이 붙으면 그 TV 에 별도 `UIWindow` 를 띄워
-/// UI 없이 PC 영상 원본 비율 그대로 꽉 차게 보낸다.
+/// 아이패드에 USB-C ↔ HDMI 같은 외부 화면이 붙거나 **AirPlay 화면 미러링**을 켜면
+/// 그 TV 에 별도 `UIWindow` 를 띄워 UI 없이 PC 영상 원본 비율 그대로 꽉 차게 보낸다.
 /// - 영상을 그리는 `AVSampleBufferDisplayLayer` 를 외부 창으로 옮긴다(레이어 하나는 한 곳에만 그려진다).
 /// - 아이패드 화면은 마우스 패드·리모컨으로 쓴다(세션에서 자동으로 마우스 패드 모드로 바꾼다).
 /// - 마우스 패드 모드면 외부 TV 위에도 가상 커서를 그린다.
+///
+/// v0.3.12 — AirPlay 미러링은 `UIWindowSceneSessionRoleExternalDisplayNonInteractive` 씬(16:9)으로 들어온다.
+/// Info.plist 의 `UIApplicationSceneManifest → UISceneConfigurations` 와 `AppDelegate`·`ExternalDisplaySceneDelegate` 가
+/// 이 씬을 받아 준다. 링크 영상 AirPlay(`mediaPlayer.isExternalPlaybackActive`)나 앱 안 영상 재생 중에는
+/// TV 를 가로채지 않도록 외부 창을 잠시 내려 둔다.
 final class ExternalDisplayManager {
+    /// 외부 디스플레이 씬 대리자(`ExternalDisplaySceneDelegate`)가 이 매니저를 찾을 수 있게 둔다.
+    static weak var current: ExternalDisplayManager?
+
     weak var session: DuckCastSession?
 
     private var window: UIWindow?
     private var controller: ExternalDisplayViewController?
+    private var scene: UIWindowScene?
     private var observers: [NSObjectProtocol] = []
     private var started = false
 
     func start(session: DuckCastSession) {
         self.session = session
+        ExternalDisplayManager.current = self
         guard !started else { return }
         started = true
         let center = NotificationCenter.default
@@ -28,11 +38,9 @@ final class ExternalDisplayManager {
                 guard let self = self else { return }
                 guard let scene = note.object as? UIWindowScene else { return }
                 if name == UIScene.didDisconnectNotification {
-                    if let window = self.window, window.windowScene === scene {
-                        self.disconnect()
-                    }
+                    self.handleSceneDisconnect(scene)
                 } else {
-                    self.handle(scene: scene)
+                    self.handleExternalScene(scene)
                 }
             }
             observers.append(token)
@@ -44,35 +52,65 @@ final class ExternalDisplayManager {
         return role.contains("externaldisplay")
     }
 
+    /// 링크 영상 AirPlay·앱 안 영상 재생 동안에는 외부 TV 창을 내려 둔다.
+    /// (영상 AirPlay 가 TV 를 직접 쓰는 중이면 가로채면 안 되고, 앱 영상 재생 중엔 PC 화면 레이어가 멈춰 있어
+    ///  TV 에 얼어붙은 PC 화면이 나가 버린다.)
+    private var holdsForMedia: Bool {
+        guard let session = session else { return false }
+        return session.mediaActive || session.mediaPlayer.isExternalPlaybackActive
+    }
+
     /// 이미 붙어 있는 외부 화면이 있는지 다시 본다(RootView 가 화면에 뜰 때 부른다).
     func refresh() {
         var active: UIWindowScene?
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
+        for candidate in UIApplication.shared.connectedScenes {
+            guard let windowScene = candidate as? UIWindowScene else { continue }
             if isExternalDisplay(windowScene) {
                 active = windowScene
                 break
             }
         }
         if let active = active {
-            handle(scene: active)
-        } else if window != nil {
-            let scene = window?.windowScene
-            if scene == nil || !UIApplication.shared.connectedScenes.contains(where: { $0 === scene }) {
-                disconnect()
-            }
+            handleExternalScene(active)
+        } else if window != nil || scene != nil {
+            disconnect()
         }
     }
 
-    private func handle(scene: UIWindowScene) {
-        guard isExternalDisplay(scene) else { return }
-        if window?.windowScene === scene { return }
-        if window != nil { disconnect() }
-        connect(scene)
+    /// 외부 디스플레이 씬이 붙었을 때(알림 또는 `ExternalDisplaySceneDelegate`) 부른다. 여러 번 불려도 안전하다.
+    func handleExternalScene(_ windowScene: UIWindowScene) {
+        guard isExternalDisplay(windowScene) else { return }
+        if let current = scene, current !== windowScene {
+            disconnect()
+        }
+        scene = windowScene
+        if window?.windowScene === windowScene { return }
+        if window != nil { tearDownWindow(notify: false) }
+        if holdsForMedia { return }
+        connect(windowScene)
+    }
+
+    /// 외부 디스플레이 씬이 끊겼을 때.
+    func handleSceneDisconnect(_ windowScene: UIWindowScene) {
+        if window?.windowScene === windowScene || scene === windowScene {
+            disconnect()
+        }
+    }
+
+    /// 링크 영상 재생/AirPlay 상태가 바뀔 때 — 필요하면 외부 창을 내리거나 다시 붙인다.
+    func mediaStateChanged() {
+        if holdsForMedia {
+            if window != nil { tearDownWindow(notify: true) }
+            return
+        }
+        guard window == nil, let scene = scene else { return }
+        if UIApplication.shared.connectedScenes.contains(where: { $0 === scene }) {
+            connect(scene)
+        }
     }
 
     private func connect(_ scene: UIWindowScene) {
-        guard let session = session, window == nil else { return }
+        guard let session = session, window == nil, !holdsForMedia else { return }
         let viewController = ExternalDisplayViewController()
         let externalWindow = UIWindow(windowScene: scene)
         externalWindow.rootViewController = viewController
@@ -84,12 +122,17 @@ final class ExternalDisplayManager {
         session.externalDisplayChanged(true)
     }
 
-    private func disconnect() {
+    private func tearDownWindow(notify: Bool) {
         controller?.detach()
         window?.isHidden = true
         window = nil
         controller = nil
-        session?.externalDisplayChanged(false)
+        if notify { session?.externalDisplayChanged(false) }
+    }
+
+    private func disconnect() {
+        tearDownWindow(notify: true)
+        scene = nil
     }
 
     /// 마우스 패드 모드일 때 외부 TV 위에도 가상 커서를 그린다.

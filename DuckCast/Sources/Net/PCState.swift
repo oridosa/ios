@@ -20,7 +20,7 @@ struct PCQuality: Identifiable, Equatable {
     }
 }
 
-/// PC `/api/clipboard` 의 복사한 링크 하나 (PC v0.10.2).
+/// PC `/api/clipboard` 의 `items` — 틀 수 있는 링크 하나 (PC v0.10.2, 규격 다에서도 유지).
 struct PCClipItem: Identifiable, Equatable {
     let id: String
     let url: String
@@ -41,6 +41,74 @@ struct PCClipItem: Identifiable, Equatable {
                 title: row["title"] as? String ?? "",
                 age: pcIntValue(row["age"]) ?? 0
             ))
+        }
+        return result
+    }
+}
+
+/// v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — PC `/api/clipboard` 의 `texts` 한 줄.
+/// `preview` 는 앞 200자, `secret == true` 인 항목은 `preview` 가 비어 있고
+/// `GET /api/clipboard/text?id=..` 로 받아야 한다.
+struct PCClipTextItem: Identifiable, Equatable {
+    let id: String
+    let age: Int
+    let length: Int
+    let preview: String
+    let secret: Bool
+    let link: String
+
+    /// 비밀일 수 있는 글은 내용 대신 길이만 보여 준다.
+    var displayText: String {
+        if secret || preview.isEmpty { return "비밀일 수 있는 글 · \(max(length, preview.count))자" }
+        return preview
+    }
+
+    /// 복사할 때 전체 글을 따로 받아야 하는지(비밀 글·미리보기보다 긴 글).
+    var needsFetch: Bool { secret || preview.isEmpty || length > preview.count }
+
+    static func list(from json: [String: Any]) -> [PCClipTextItem] {
+        guard let rows = json["texts"] as? [[String: Any]] else { return [] }
+        var result: [PCClipTextItem] = []
+        for row in rows {
+            guard let id = row["id"] as? String, !id.isEmpty else { continue }
+            let preview = row["preview"] as? String ?? ""
+            let secret = row["secret"] as? Bool ?? false
+            let length = pcIntValue(row["length"]) ?? preview.count
+            result.append(PCClipTextItem(
+                id: id,
+                age: pcIntValue(row["age"]) ?? 0,
+                length: max(0, length),
+                preview: preview,
+                secret: secret,
+                link: row["link"] as? String ?? ""
+            ))
+        }
+        return result
+    }
+}
+
+/// v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — PC `/api/clipboard` 의 `images` 한 장(최근 2장, PNG).
+/// 썸네일은 `GET /api/clipboard/image?id=..&w=320`, 원본은 `w` 없이 받는다.
+struct PCClipImage: Identifiable, Equatable {
+    let id: String
+    let age: Int
+    let width: Int
+    let height: Int
+    let bytes: Int
+
+    static func list(from json: [String: Any]) -> [PCClipImage] {
+        guard let rows = json["images"] as? [[String: Any]] else { return [] }
+        var result: [PCClipImage] = []
+        for row in rows {
+            guard let id = row["id"] as? String, !id.isEmpty else { continue }
+            result.append(PCClipImage(
+                id: id,
+                age: pcIntValue(row["age"]) ?? 0,
+                width: pcIntValue(row["w"]) ?? 0,
+                height: pcIntValue(row["h"]) ?? 0,
+                bytes: pcIntValue(row["bytes"]) ?? 0
+            ))
+            if result.count >= 2 { break }
         }
         return result
     }
@@ -123,6 +191,15 @@ struct PCState: Equatable {
     var apiOutside: Int = 0
     /// v0.3.7 · PC v0.10.5 (규격 다) — `/state.api.leave == 1` 이면 [연결 끊기]·다른 주소로 옮길 때 `POST /leave` 로 자리를 바로 비운다.
     var apiLeave: Int = 0
+    /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 라) — `/state.api.bright == 1` 이면 `POST /bright` 로 모니터 밝기를 조절한다.
+    var apiBright: Int = 0
+    /// v0.3.12 — `/state.screen.bright`: `{on, level, busy, can, note}` (밝기·어둡게 상태).
+    var brightOn: Bool = false
+    var brightLevel: Int? = nil
+    var brightBusy: Bool = false
+    /// `can`: bool 또는 null(모를 때). nil 이면 아직 모른다.
+    var brightCan: Bool? = nil
+    var brightNote: String = ""
     /// v0.3.6 · PC v0.10.4 — `/state.clips`: PC 클립보드 번호. 바뀌면 `GET /api/clipboard` 로 다시 받는다.
     var clipsTick: Int = 0
 
@@ -167,6 +244,10 @@ struct PCState: Equatable {
     var hasPowerAPI: Bool { apiPower >= 1 }
     var hasOutsideAPI: Bool { apiOutside >= 1 }
     var hasLeaveAPI: Bool { apiLeave >= 1 }
+    /// v0.3.12 · PC v0.10.10 — `api.clipboard == 2` 면 글·이미지 목록(`texts`·`images`)도 내려온다.
+    var hasClipboardV2: Bool { apiClipboard >= 2 }
+    /// v0.3.12 · PC v0.10.10 (규격 라) — `api.bright == 1` 이면 `POST /bright` 를 쓸 수 있다.
+    var hasBrightAPI: Bool { apiBright >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
@@ -224,6 +305,15 @@ struct PCState: Equatable {
         }
     }
 
+    /// `/state.screen.bright`(또는 `POST /bright` 답의 `bright`·`screen.bright`)를 읽는다.
+    static func applyBright(_ dict: [String: Any], to state: inout PCState) {
+        if let on = dict["on"] as? Bool { state.brightOn = on }
+        state.brightLevel = pcIntValue(dict["level"])
+        state.brightBusy = dict["busy"] as? Bool ?? false
+        state.brightCan = dict["can"] as? Bool
+        state.brightNote = dict["note"] as? String ?? ""
+    }
+
     /// `/state.screen` (또는 `POST /screen-settings` 답의 `screen`)에서 PC 화면 송출 설정을 읽는다.
     static func applyScreen(_ dict: [String: Any], to state: inout PCState) {
         if let res = dict["res"] as? String, !res.isEmpty { state.screenRes = res }
@@ -243,6 +333,10 @@ struct PCState: Equatable {
         if let soundTo = dict["sound_to"] as? String, !soundTo.isEmpty {
             state.screenSoundTo = soundTo
             state.screenSoundToNote = dict["sound_to_note"] as? String ?? ""
+        }
+        // v0.3.12 · PC v0.10.10 (클로드 #867 규격 라) — `/state.screen.bright`: {on, level, busy, can, note}.
+        if let bright = dict["bright"] as? [String: Any] {
+            applyBright(bright, to: &state)
         }
         if let presets = dict["presets"] as? [String: Any] {
             if let resList = presets["res"] as? [String] {
@@ -319,6 +413,7 @@ struct PCState: Equatable {
             state.apiPower = pcIntValue(api["power"]) ?? 0
             state.apiOutside = pcIntValue(api["outside"]) ?? 0
             state.apiLeave = pcIntValue(api["leave"]) ?? 0
+            state.apiBright = pcIntValue(api["bright"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""

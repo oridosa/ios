@@ -177,6 +177,14 @@ struct PlayerScreen: View {
                 Label(session.touchpadMode ? "마우스 패드 끄기" : "마우스 패드 켜기",
                       systemImage: "cursorarrow")
             }
+            // v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 마우스 휠 클릭(가운데 단추).
+            if session.touchpadMode {
+                Button {
+                    session.middleClick(x: Double(session.cursorPoint.x), y: Double(session.cursorPoint.y))
+                } label: {
+                    Label("휠 클릭 (가운데 단추)", systemImage: "cursorarrow.rays")
+                }
+            }
             Button {
                 lockNow()
             } label: {

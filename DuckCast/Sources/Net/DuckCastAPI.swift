@@ -117,15 +117,19 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// PC v0.10.2 `GET /api/clipboard` 응답(복사한 링크 최근 5개).
+/// PC v0.10.2 `GET /api/clipboard` 응답(복사한 링크 최근 5개 → v0.3.12 · PC v0.10.10 규격 다: 글·이미지도).
 struct ClipboardSnapshot: Equatable {
     var on: Bool = false
     var items: [PCClipItem] = []
+    /// v0.3.12 — 규격 다: 최근 5개 글(`preview`·`secret`·`length`). 없으면 빈 배열.
+    var texts: [PCClipTextItem] = []
+    /// v0.3.12 — 규격 다: 최근 2장 이미지(PNG). 없으면 빈 배열.
+    var images: [PCClipImage] = []
 }
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.11"
+    static let appVersion = "0.3.12"
 
     // MARK: - v0.3.8 — 공용 URLSession (요청마다 새 세션을 만들지 않는다)
     /// v0.3.7 까지는 요청마다 `URLSession(configuration: .ephemeral)` 을 새로 만들고 `finishTasksAndInvalidate()` 했다.
@@ -659,7 +663,9 @@ enum DuckCastAPI {
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if (200..<300).contains(http.statusCode), let json = json, json["ok"] as? Bool != false {
                 return ClipboardSnapshot(on: json["on"] as? Bool ?? false,
-                                         items: PCClipItem.list(from: json))
+                                         items: PCClipItem.list(from: json),
+                                         texts: PCClipTextItem.list(from: json),
+                                         images: PCClipImage.list(from: json))
             }
             var message = ""
             if let json = json, let error = json["error"] as? String {
@@ -669,6 +675,76 @@ enum DuckCastAPI {
                 if message.count > 300 { message = String(message.prefix(300)) }
             }
             throw ScreenPlaylistError.http(http.statusCode, message)
+        } catch let error as ScreenPlaylistError {
+            throw error
+        } catch {
+            throw ScreenPlaylistError.network(DuckCastAPI.shortNetworkMessage(error))
+        }
+    }
+
+    /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — 글 하나의 전체 글: `GET /api/clipboard/text?id=..`
+    /// 응답 `{"ok":true,"text":".."}` (2만 자까지).
+    static func clipText(connection: DuckConnection, token: String?, id: String) async throws -> String {
+        guard let url = connection.httpURL(path: "/api/clipboard/text", query: [URLQueryItem(name: "id", value: id)],
+                                            includePin: token == nil) else {
+            throw ScreenPlaylistError.notConnected
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        let session = DuckCastAPI.sharedSession
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ScreenPlaylistError.network("응답이 없어요.")
+            }
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(http.statusCode), let json = json, let text = json["text"] as? String {
+                return text
+            }
+            let message = (json?["error"] as? String) ?? "글을 받아오지 못했어요."
+            throw ScreenPlaylistError.http(http.statusCode, message)
+        } catch let error as ScreenPlaylistError {
+            throw error
+        } catch {
+            throw ScreenPlaylistError.network(DuckCastAPI.shortNetworkMessage(error))
+        }
+    }
+
+    /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — 이미지: `GET /api/clipboard/image?id=..&w=320`
+    /// (`w` 를 안 주면 원본). 응답은 PNG 데이터.
+    static func clipImage(connection: DuckConnection, token: String?, id: String, width: Int?) async throws -> Data {
+        var query = [URLQueryItem(name: "id", value: id)]
+        if let width = width, width > 0 {
+            query.append(URLQueryItem(name: "w", value: String(width)))
+        }
+        guard let url = connection.httpURL(path: "/api/clipboard/image", query: query,
+                                            includePin: token == nil) else {
+            throw ScreenPlaylistError.notConnected
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        let session = DuckCastAPI.sharedSession
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ScreenPlaylistError.network("응답이 없어요.")
+            }
+            guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+                throw ScreenPlaylistError.http(http.statusCode, "이미지를 받지 못했어요.")
+            }
+            return data
         } catch let error as ScreenPlaylistError {
             throw error
         } catch {

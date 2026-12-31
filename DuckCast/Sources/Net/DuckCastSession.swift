@@ -37,6 +37,36 @@ enum SessionStatus: Equatable {
     }
 }
 
+/// v0.3.12 — 링크 재생 모드 반복 설정(`끔` → `전체 반복` → `한 곡 반복` → `끔`).
+enum MediaRepeatMode: String {
+    case off
+    case all
+    case one
+
+    var next: MediaRepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .off: return "반복 끔"
+        case .all: return "전체 반복"
+        case .one: return "한 곡 반복"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .off, .all: return "repeat"
+        case .one: return "repeat.1"
+        }
+    }
+}
+
 /// DuckCast 연결 하나를 다루는 상태 그릇.
 /// - PIN 로그인(쿠키 토큰) → `/state` 확인 → `/ws?fmt=h264` WebSocket 수신
 /// - 같은 WebSocket 위로 제어 명령(JSON 글자)을 보낸다
@@ -102,6 +132,13 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // v0.3.3 · PC v0.10.2 — PC 에서 복사한 링크(`GET /api/clipboard`)
     @Published var clipItems: [PCClipItem] = []
+    /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — 최근 5개 글(비밀 글은 미리보기 없이 길이만).
+    @Published var clipTexts: [PCClipTextItem] = []
+    /// `GET /api/clipboard/text?id=..` 로 받아 둔 전체 글(복사·보기용).
+    @Published var clipTextData: [String: String] = [:]
+    /// v0.3.12 — PC 가 보관한 최신 이미지 2장과 그 썸네일(`w=320`) 데이터.
+    @Published var clipImages: [PCClipImage] = []
+    @Published var clipImageThumbs: [String: Data] = [:]
     @Published var clipOn = false
     @Published var clipLoaded = false
     @Published var clipLoading = false
@@ -147,6 +184,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     // 자동 키보드(PC 가 {"typing": true} 보내면 띄운다)
     @Published var autoKeyboardShowTick = 0
     @Published var autoKeyboardHideTick = 0
+
+    // v0.3.12 — 링크 재생 모드 반복 설정(UserDefaults 에 기억).
+    @Published var mediaRepeatMode: MediaRepeatMode = .off
 
     let player = StreamPlayer()
     let mediaPlayer = MediaPlayerController()
@@ -242,6 +282,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var lastClipboardAttemptAt = Date.distantPast
     /// v0.3.6 (#807-7) — `POST /outside d=state` 를 동시에 여러 번 부르지 않게 하는 표시.
     private var outsideStateFetching = false
+    /// v0.3.12 — 따로 받는 클립보드 이미지를 이미 받는 중인지.
+    private var clipImageLoading = Set<String>()
     /// v0.3.6 · #812 — 여는 중→꺼짐 전환에서 실패 까닭(`error`)을 받으려고 부른 요청이 이미 묻는 중이면
     /// 그 답이 끝난 뒤 한 번 더 묻도록 남겨 두는 표시.
     private var outsideStateRefreshPending = false
@@ -285,12 +327,29 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
         mediaPlayer.$isActive
             .receive(on: RunLoop.main)
-            .sink { [weak self] active in self?.mediaActive = active }
+            .sink { [weak self] active in
+                self?.mediaActive = active
+                // v0.3.12 — 링크 영상 재생/AirPlay 상태가 바뀌면 외부 TV 창을 잠시 내리거나 다시 붙인다.
+                self?.externalDisplay.mediaStateChanged()
+            }
             .store(in: &bag)
+        mediaPlayer.$isExternalPlaybackActive
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.externalDisplay.mediaStateChanged() }
+            .store(in: &bag)
+        // v0.3.12 — 영상이 끝나면 반복 설정에 따라 다시 틀거나 다음 곡으로 넘긴다.
+        mediaPlayer.onPlaybackEnded = { [weak self] in
+            guard let self = self else { return }
+            if Thread.isMainThread { self.mediaPlaybackEnded() } else { DispatchQueue.main.async { self.mediaPlaybackEnded() } }
+        }
         // v0.3.4 — 저장해 둔 영상 모드·가상키보드 설정.
         if let saved = UserDefaults.standard.string(forKey: "duckcast.stream.mode"),
            let mode = StreamMode(rawValue: saved) {
             streamMode = mode
+        }
+        if let repeatSaved = UserDefaults.standard.string(forKey: "duckcast.media.repeatMode"),
+           let repeatMode = MediaRepeatMode(rawValue: repeatSaved) {
+            mediaRepeatMode = repeatMode
         }
         virtualKeyboardOff = UserDefaults.standard.bool(forKey: "duckcast.virtualKeyboardOff")
         player.setMode(streamMode)
@@ -443,6 +502,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.mediaControlWanted = false
         self.lastStateGeneration = -1
         self.clipItems = []
+        self.clipTexts = []
+        self.clipTextData = [:]
+        self.clipImages = []
+        self.clipImageThumbs = [:]
+        self.clipImageLoading.removeAll()
         self.clipOn = false
         self.clipLoaded = false
         self.clipLoading = false
@@ -548,6 +612,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         mediaControlWanted = false
         lastStateGeneration = -1
         clipItems = []
+        clipTexts = []
+        clipTextData = [:]
+        clipImages = []
+        clipImageThumbs = [:]
+        clipImageLoading.removeAll()
         clipOn = false
         clipLoaded = false
         clipLoading = false
@@ -894,6 +963,9 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func scheduleReconnect(message: String) {
         guard !intentionalDisconnect, !reconnectScheduled, let connection = connection else { return }
+        // v0.3.12 — 연결이 끊겼다가 자동으로 다시 붙을 때도 켜 둔 제어 모드를 기억했다가 되살린다.
+        // (실기 제보: "연결 끊겼다가 다시 연결되면 꺼지나보네")
+        if controlEnabled && !controlPending { restoreControlWanted = true }
         cancelConnectTimeout()
         // v0.3.7 빌드 13 · 클로드 #827 — 끊긴 뒤 재연결하는 동안 옛 정지 그림을 2초 뒤에 지운다(그 안에 붙으면 취소).
         scheduleDelayedClearDisplay()
@@ -1332,7 +1404,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         pcState = state
         // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
         // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
-        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia {
+        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia && !restoreControlWanted {
             autoDisableControlAfterPCRevoked()
         }
     }
@@ -1435,6 +1507,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         let previousMode = pcState.mode
         let enteringMedia = previousMode != "media" && state.mode == "media"
         let leavingMedia = previousMode == "media" && state.mode != "media"
+        // v0.3.12 — 화질 전환 등으로 새 조각 주소가 오면 보던 절대 시각으로 옮겨 간다(싱크 유지).
+        // 같은 영상(`playId` 가 같음)의 주소가 바뀐 화질 전환·재연결에만 쓴다(다른 영상이면 0초부터).
+        let previousVideoTime = (mediaPlayer.isActive && mediaPlayer.isHLS) ? mediaPlayer.displayTime : nil
+        let previousPlayId = pcState.playId
         // v0.3.11 — 링크 재생(media) 동안 켜져 있던 제어 모드를 기억했다가 PC 화면(screen)으로 돌아오면 되살린다.
         if enteringMedia {
             mediaControlWanted = controlEnabled || controlPending
@@ -1534,7 +1610,15 @@ final class DuckCastSession: NSObject, ObservableObject {
             if state.vodHLS != hlsSuppressedURL {
                 let isNewURL = state.vodHLS != lastOpenedHLSURL
                 if isNewURL { lastOpenedHLSURL = state.vodHLS }
-                mediaPlayer.playHLS(url: url, title: state.title)
+                // v0.3.12 — 새 주소(화질 전환·재연결)면 보던 자리로 tolerance 0 시크한 뒤 새 AVPlayer 시계로 재생한다.
+                var resumeLocal: Double? = nil
+                if isNewURL, state.playId == previousPlayId, let oldTime = previousVideoTime {
+                    var local = oldTime - state.vodStart
+                    if local < 0.05 { local = 0 }
+                    if state.vodMedia > 0, local > state.vodMedia { local = state.vodMedia }
+                    resumeLocal = local
+                }
+                mediaPlayer.playHLS(url: url, title: state.title, resumeLocal: resumeLocal)
                 mediaPlayer.updateVodMeta(start: state.vodStart, media: state.vodMedia, total: state.duration)
                 if isNewURL, let target = pendingSeekTarget {
                     pendingSeekTarget = nil
@@ -1681,6 +1765,17 @@ final class DuckCastSession: NSObject, ObservableObject {
                     self.clipLoading = false
                     self.clipOn = snapshot.on
                     self.clipItems = snapshot.items
+                    // v0.3.12 · 규격 다 — 글·이미지 목록도 반영(없으면 빈 배열).
+                    self.clipTexts = snapshot.texts
+                    self.clipImages = snapshot.images
+                    let textIds = Set(snapshot.texts.map { $0.id })
+                    if self.clipTextData.keys.contains(where: { !textIds.contains($0) }) {
+                        self.clipTextData = self.clipTextData.filter { textIds.contains($0.key) }
+                    }
+                    let imageIds = Set(snapshot.images.map { $0.id })
+                    if self.clipImageThumbs.keys.contains(where: { !imageIds.contains($0) }) {
+                        self.clipImageThumbs = self.clipImageThumbs.filter { imageIds.contains($0.key) }
+                    }
                     self.clipLoaded = true
                     self.clipError = nil
                     if self.pcState.mode == "media", self.currentPlayURL.isEmpty {
@@ -1710,6 +1805,69 @@ final class DuckCastSession: NSObject, ObservableObject {
         lastClipsTick = value
         if !firstSeen, pcState.hasClipboardAPI {
             refreshClipboard(silent: true)
+        }
+    }
+
+    // MARK: - v0.3.12 · PC v0.10.10 (클로드 #867 규격 다) — 클립보드 글·이미지
+
+    /// 글 하나의 전체 글을 돌려준다(이미 받아 뒀으면 그것, 미리보기로 충분하면 미리보기).
+    @MainActor
+    func clipFullText(for item: PCClipTextItem) async -> String? {
+        if let cached = clipTextData[item.id] { return cached }
+        if !item.needsFetch { return item.preview }
+        guard let connection = connection else { return nil }
+        let token = self.token
+        do {
+            let text = try await DuckCastAPI.clipText(connection: connection, token: token, id: item.id)
+            if self.connection?.id == connection.id { clipTextData[item.id] = text }
+            return text
+        } catch {
+            showNotice(DuckCastSession.describe(error))
+            return nil
+        }
+    }
+
+    /// `doc.on.doc` 복사 버튼 — 글을 받아(필요하면) `UIPasteboard.general.string` 에 넣는다.
+    @MainActor
+    func copyClipText(_ item: PCClipTextItem) async -> Bool {
+        guard let text = await clipFullText(for: item) else { return false }
+        UIPasteboard.general.string = text
+        return true
+    }
+
+    /// 이미지 썸네일(`w=320`)을 받아 둔다(클립보드 카드를 펼치거나 목록이 바뀔 때 부른다).
+    @MainActor
+    func loadClipThumbnail(_ image: PCClipImage) {
+        guard clipImageThumbs[image.id] == nil, !clipImageLoading.contains(image.id),
+              let connection = connection else { return }
+        clipImageLoading.insert(image.id)
+        let token = self.token
+        Task { [weak self] in
+            guard let self = self else { return }
+            let data = try? await DuckCastAPI.clipImage(connection: connection, token: token, id: image.id, width: 320)
+            self.clipImageLoading.remove(image.id)
+            if let data = data, self.connection?.id == connection.id {
+                self.clipImageThumbs[image.id] = data
+            }
+        }
+    }
+
+    /// 이미지 복사 아이콘 — 원본(`w` 없이)을 받아 `UIPasteboard.general.image` 에 넣는다.
+    @MainActor
+    func copyClipImage(_ image: PCClipImage) async -> Bool {
+        guard let connection = connection else { return false }
+        let token = self.token
+        do {
+            let data = try await DuckCastAPI.clipImage(connection: connection, token: token, id: image.id, width: nil)
+            guard let picture = UIImage(data: data) else {
+                showNotice("이미지를 읽지 못했어요.")
+                return false
+            }
+            UIPasteboard.general.image = picture
+            return true
+        } catch {
+            showNotice(DuckCastSession.describe(error))
+            return false
         }
     }
 
@@ -1763,6 +1921,122 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - v0.3.12 · PC v0.10.10 (클로드 #867 규격 라) — 모니터 밝기/어둡게
+
+    /// `POST /bright` — `d=dim`(가장 어둡게) · `d=back`(원래대로) · `d=set&level=30`(해당 밝기).
+    func postBright(d: String, level: Int? = nil) {
+        guard !uiLocked, pcState.hasBrightAPI, let connection = connection else { return }
+        let token = self.token
+        var form = ["d": d]
+        if let level = level { form["level"] = String(max(0, min(100, level))) }
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/bright", form: form, token: token)
+                DispatchQueue.main.async {
+                    guard let self = self, self.connection?.id == connection.id else { return }
+                    let ok = (json["ok"] as? Bool) ?? (json["error"] == nil)
+                    if ok {
+                        var state = self.pcState
+                        if let bright = json["bright"] as? [String: Any] {
+                            PCState.applyBright(bright, to: &state)
+                        } else if let screen = json["screen"] as? [String: Any],
+                                  let bright = screen["bright"] as? [String: Any] {
+                            PCState.applyBright(bright, to: &state)
+                        }
+                        self.pcState = state
+                        if let text = json["text"] as? String, !text.isEmpty { self.showNotice(text) }
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        self.showNotice(json["error"] as? String ?? "모니터 밝기를 바꾸지 못했어요.")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in self?.showNotice(DuckCastSession.describe(error)) }
+            }
+        }
+    }
+
+    /// 모니터 밝게/어둡게 토글.
+    /// - PC v0.10.10 밝기 API(`/state.api.bright == 1`)가 있고 `can != false` 면 `POST /bright`(dim/back).
+    /// - 없으면(구버전 PC) 기존 `resting`(절전/어두운 모드) 토글로 연결한다.
+    func toggleMonitorBright() {
+        guard !uiLocked, connection != nil else { return }
+        if pcState.hasBrightAPI, pcState.brightCan != false {
+            postBright(d: pcState.brightOn ? "back" : "dim")
+            return
+        }
+        if pcState.sleeping {
+            setPowerSleeping(false)
+            return
+        }
+        if pcState.resting {
+            chooseWindow("full")
+            showNotice("PC 모니터를 다시 밝혔어요")
+        } else {
+            goResting()
+        }
+    }
+
+    /// 밝기 슬라이더·단계 버튼 — `POST /bright d=set&level=`.
+    func setMonitorBrightness(_ level: Int) {
+        guard pcState.hasBrightAPI, pcState.brightCan != false else { return }
+        postBright(d: "set", level: level)
+    }
+
+    // MARK: - v0.3.12 — 링크 재생 반복(끔 → 전체 → 한 곡 → 끔)
+
+    /// 하단바 반복 버튼 — 상태를 UserDefaults 에 기억한다.
+    func cycleMediaRepeatMode() {
+        let next = mediaRepeatMode.next
+        mediaRepeatMode = next
+        UserDefaults.standard.set(next.rawValue, forKey: "duckcast.media.repeatMode")
+        showNotice(next == .off ? "반복을 껐어요" : (next == .all ? "전체 반복" : "한 곡 반복"))
+    }
+
+    /// 영상이 끝까지 재생됐을 때(`MediaPlayerController.onPlaybackEnded`) — 반복 설정대로 처리한다.
+    private func mediaPlaybackEnded() {
+        guard mediaPlayer.isActive else { return }
+        switch mediaRepeatMode {
+        case .off:
+            return
+        case .one:
+            mediaPlayer.replayFromStart()
+        case .all:
+            guard let now = pcState.playlistNow, !now.name.isEmpty else {
+                // 재생목록이 없으면 한 곡 반복처럼 처음부터 다시.
+                mediaPlayer.replayFromStart()
+                return
+            }
+            if now.hasNext {
+                stepPlaylist("next")
+            } else {
+                // 재생목록 마지막 곡 — 1번 곡부터 다시 재생.
+                replayPlaylistFromFirst(name: now.name)
+            }
+        }
+    }
+
+    private func replayPlaylistFromFirst(name: String) {
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let show = try await self.screenPlaylists(name: name)
+                if show.items.isEmpty {
+                    await MainActor.run { self.mediaPlayer.replayFromStart() }
+                    return
+                }
+                _ = try await self.screenPlaylistAct(["do": "play", "name": name, "index": 0, "mark": show.mark])
+                await MainActor.run {
+                    self.pollState()
+                    self.pollStateBurst()
+                }
+            } catch {
+                await MainActor.run { self.mediaPlayer.replayFromStart() }
+            }
+        }
+    }
+
     /// v0.3.9 · PC v0.10.7 (클로드 #842) — 앱이 백그라운드로 갈 때 시각을 적어 둔다(복귀 때 `back` 판단).
     func handleAppBackground() {
         backgroundedAt = Date()
@@ -1778,16 +2052,22 @@ final class DuckCastSession: NSObject, ObservableObject {
             pendingAwaySeconds += Int(away)
         }
         guard !intentionalDisconnect, connection != nil, status.isConnected else {
+            // 소켓이 끊겼으면 다음 재연결의 openSocket 이 pendingAwaySeconds 를 싣는다.
             return
         }
         // 영상(HLS)·파일 재생 중이거나 PC 가 절전·대기·송출 중지면 실시간 조각이 안 오는 게 정상이다.
+        // v0.3.12 · 클로드 #864 — 소켓을 그대로 두는 경우엔 쌓아 둔 away 를 0 으로 되돌린다
+        // (잠깐 백그라운드 갔다 왔는데 소켓이 안 끊겼으면 한참 뒤 재연결에 그 값이 붙지 않게).
         if mediaPlayer.isActive || pcState.mode == "media" || pcState.sleeping || pcState.resting || !pcState.streaming {
             touchFrameClock()
+            pendingAwaySeconds = 0
             return
         }
         if away >= 2 && secondsSinceLastFrame() >= 2.0 {
             reopenSocketAfterRestart(why: "back")
+            return
         }
+        pendingAwaySeconds = 0
     }
 
     /// v0.3.9 — 아이패드 도구 사이드바를 접어 달라는 타격(PlayerScreen 이 받아 `sidebarOpen = false`).
@@ -2423,6 +2703,14 @@ final class DuckCastSession: NSObject, ObservableObject {
             // v0.3.4 · PC v0.10.3 — `kb:2` 면 그 입력칸에 적혀 있던 글까지 `field.text` 로 함께 받는다.
             send(["t": "c", "x": x, "y": y, "b": "left", "kb": 2])
         }
+    }
+
+    /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 마우스 휠 클릭(가운데 단추) `b:"middle"`.
+    func middleClick(x: Double, y: Double) {
+        guard !uiLocked else { return }
+        noteUserInteraction()
+        guard requireControl() else { return }
+        send(["t": "c", "x": x, "y": y, "b": "middle"])
     }
 
     func dragDown(x: Double, y: Double) {

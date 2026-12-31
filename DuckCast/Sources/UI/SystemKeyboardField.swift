@@ -10,10 +10,12 @@ import UIKit
 struct SystemKeyboardField: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
     @Binding var focused: Bool
+    /// v0.3.12 — 입력칸의 지금 글(복사 아이콘 버튼이 이 값을 클립보드로 복사한다).
+    @Binding var text: String
     var placeholder: String = "PC로 보낼 글자 입력"
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, focused: $focused)
+        Coordinator(session: session, focused: $focused, text: $text)
     }
 
     func makeUIView(context: Context) -> DuckTextField {
@@ -78,6 +80,8 @@ struct SystemKeyboardField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextFieldDelegate {
         let session: DuckCastSession
         var focused: Binding<Bool>
+        /// v0.3.12 — 입력칸 글을 SwiftUI 쪽(복사 버튼)과 맞춘다.
+        var text: Binding<String>
         weak var field: DuckTextField?
         private var lastCommitted = ""
         /// v0.3.4 — 마지막으로 입력바에 비춘 PC 입력칸 글 번호.
@@ -87,9 +91,10 @@ struct SystemKeyboardField: UIViewRepresentable {
         /// v0.3.4 — 지금 inputView 를 빈 화면으로 꺼 두었는지.
         var virtualKeyboardOff = false
 
-        init(session: DuckCastSession, focused: Binding<Bool>) {
+        init(session: DuckCastSession, focused: Binding<Bool>, text: Binding<String>) {
             self.session = session
             self.focused = focused
+            self.text = text
         }
 
         /// 키보드 열기 — 아직 창에 안 붙었으면 잠깐 뒤에 다시 시도한다.
@@ -111,6 +116,11 @@ struct SystemKeyboardField: UIViewRepresentable {
             guard let field = field else { return }
             let value = text ?? ""
             field.text = value
+            // updateUIView 안에서 부르므로 상태 변경은 다음 틴으로 미룬다.
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.text.wrappedValue != value { self.text.wrappedValue = value }
+            }
             lastCommitted = value
             needsEndBeforeEdit = !value.isEmpty
             let end = field.endOfDocument
@@ -118,6 +128,7 @@ struct SystemKeyboardField: UIViewRepresentable {
         }
 
         @objc func editingChanged(_ textField: UITextField) {
+            if text.wrappedValue != (textField.text ?? "") { text.wrappedValue = textField.text ?? "" }
             flush(textField)
         }
 
@@ -188,6 +199,7 @@ struct SystemKeyboardField: UIViewRepresentable {
             flush(textField)
             session.sendKey("Enter")
             textField.text = ""
+            if text.wrappedValue != "" { text.wrappedValue = "" }
             lastCommitted = ""
             needsEndBeforeEdit = false
             return false
@@ -210,12 +222,28 @@ struct KeyboardInputBar: View {
     @ObservedObject var session: DuckCastSession
     @Binding var fieldFocused: Bool
     var onClose: () -> Void
+    /// v0.3.12 — 입력칸의 지금 글(복사 아이콘 버튼용).
+    @State private var currentText: String = ""
+    @State private var copied = false
+    @State private var copyResetWork: DispatchWorkItem?
 
     var body: some View {
         HStack(spacing: 8) {
-            SystemKeyboardField(session: session, focused: $fieldFocused,
+            SystemKeyboardField(session: session, focused: $fieldFocused, text: $currentText,
                                 placeholder: "PC로 보낼 글자 입력 (한글·Enter 가능)")
                 .frame(height: 38)
+            // v0.3.12 — 입력칸 글을 아이패드 클립보드로 복사(글자 없이 아이콘만, 복사하면 잠깐 체크).
+            Button {
+                copyCurrentText()
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(copied ? Color.green : Color.secondary)
+                    .frame(width: 38, height: 38)
+            }
+            .buttonStyle(.plain)
+            .disabled(currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel(copied ? "복사됨" : "입력칸 글 복사")
             Button {
                 onClose()
             } label: {
@@ -234,6 +262,25 @@ struct KeyboardInputBar: View {
                 .fill(Color(.systemBackground))
                 .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
         )
+        .onAppear {
+            if currentText.isEmpty { currentText = session.typingPrefill ?? "" }
+        }
+        .onDisappear {
+            copyResetWork?.cancel()
+            copyResetWork = nil
+        }
+    }
+
+    private func copyCurrentText() {
+        let value = currentText
+        guard !value.isEmpty else { return }
+        UIPasteboard.general.string = value
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copied = true
+        copyResetWork?.cancel()
+        let work = DispatchWorkItem { [self] in copied = false }
+        copyResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 }
 
@@ -288,6 +335,11 @@ final class DuckTextField: UITextField {
         case .keyboardX: return "X"
         case .keyboardY: return "Y"
         case .keyboardZ: return "Z"
+        // v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 탭·주소창·새로고침.
+        case .keyboardW: return "W"
+        case .keyboardT: return "T"
+        case .keyboardL: return "L"
+        case .keyboardR: return "R"
         default: return nil
         }
     }
@@ -302,6 +354,8 @@ final class DuckTextField: UITextField {
         let plain = plainKeyName(for: usage)
 
         if alt && usage == .keyboardTab { return "Alt+Tab" }
+        // v0.3.12 · PC v0.10.10 (규격 가) — Ctrl+Tab / Ctrl+Shift+Tab 탭 이동.
+        if control && usage == .keyboardTab { return shift ? "Ctrl+Shift+Tab" : "Ctrl+Tab" }
 
         let arrows: Set<String> = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]
         if control {
@@ -311,8 +365,9 @@ final class DuckTextField: UITextField {
             }
             if let letter = letter(for: usage) {
                 if letter == "Z" && shift { return "Ctrl+Shift+Z" }
+                if letter == "T" && shift { return "Ctrl+Shift+T" }
                 if shift { return nil }
-                if ["C", "X", "V", "A", "S", "F", "Z", "Y"].contains(letter) {
+                if ["C", "X", "V", "A", "S", "F", "Z", "Y", "W", "T", "L", "R"].contains(letter) {
                     return "Ctrl+\(letter)"
                 }
             }

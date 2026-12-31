@@ -7,12 +7,23 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.11 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.12 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.11)
+## DuckCast iOS/iPadOS 수신기 (v0.3.12)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.12 빌드 19 (실기 피드백 2026-12-31 · 클로드 `#864`/#867)**:
+  - **AirPlay 미러링 시 외부 TV 16:9 전체화면(규격 — `IMG_2553`)**: `Info.plist` 의 `UIApplicationSceneManifest → UISceneConfigurations` 에 `UIWindowSceneSessionRoleExternalDisplay`·`UIWindowSceneSessionRoleExternalDisplayNonInteractive` 를 선언하고, `AppDelegate`(`configurationForConnecting`) + `ExternalDisplaySceneDelegate` 로 **AirPlay 화면 미러링**의 외부 디스플레이 씬을 받아 TV 에 PC 영상 레이어만 16:9 로 꽉 차게 보낸다(아이패드엔 `< 도구 열기`·제어 패널 그대로). 링크 영상 AirPlay(`isExternalPlaybackActive`)·앱 안 영상 재생 중에는 외부 창을 잠시 내려 충돌하지 않는다.
+  - **하단 입력칸 미리보기 바 복사 아이콘(규격 — `IMG_2552`)**: 입력바 오른쪽 키보드 아이콘 옆에 글자 없는 복사 아이콘(`doc.on.doc`) — 탭하면 입력칸 글을 `UIPasteboard.general.string` 에 복사하고 잠깐 `checkmark`.
+  - **앱 `클립보드` 카드 — 규격 다(`/state.api.clipboard == 2`, 클로드 #867)**: `texts`(최근 5개 글, `secret` 항목은 `비밀일 수 있는 글 · N자` + [보기])·`images`(최신 2장 썸네일 `w=320`)·`items`(틀 수 있는 링크)를 표시하고 모두 글자 없는 복사 아이콘(`doc.on.doc` → 잠깐 `checkmark`) — 글은 `/api/clipboard/text?id=` 로 받아 `UIPasteboard.general.string`, 이미지는 원본(`w` 없이 `/api/clipboard/image?id=`)을 받아 `UIPasteboard.general.image` 에 복사. 밖 터널에서 `texts`/`images` 가 없어도 빈 배열로 안전 처리.
+  - **링크 재생 화질 전환 싱크 어긋남**: 새 HLS 주소가 오면 `AVPlayer` 시계 자체를 새로 만들고(`rebuildPlayerForSwitch`) 보던 자리로 `tolerance 0` 시크 뒤 재생한다. (기존엔 같은 플레이어의 아이템만 갈아 끼워 옛 시계·오디오 타임라인이 남아 입과 영상이 어긋났고, 새로고침하면 풀렸다.)
+  - **연결 끊겼다 자동 재연결 시 제어 모드 유지**: `scheduleReconnect` 에서 켜 둔 `제어 모드` 를 기억(`restoreControlWanted`)하고, 재연결 직후 PC 가 잠시 `control.allowed=false` 로 보내도 자동으로 끄지 않고 되살린다(PC 가 잠근 경우는 예외).
+  - **`pendingAwaySeconds` 리셋(클로드 #864)**: 잠깐 백그라운드 갔다 왔는데 화면 소켓이 안 끊겼으면 `pendingAwaySeconds` 를 0 으로 되돌려 한참 뒤 재연결에 `away=` 가 붙지 않게.
+  - **모니터 밝기/어둡게 — 규격 라(`/state.api.bright == 1`, 클로드 #867)**: `/state.screen.bright`(`on`·`level`·`busy`·`can`·`note`)를 읽어 `POST /bright`(`d=dim|back|set&level=`) 토글 + 밝기 슬라이더. `can == false` 면 `note` 와 기존 `resting` 상태 문구만 표시하고, 구버전 PC 는 기존 `resting`(대기/어두운 모드) 토글로 연결.
+  - **링크 재생 반복 버튼(추가 지시)**: 하단 컨트롤 바 `반복 끔` → `전체 반복` → `한 곡 반복` → `끔`(아이콘만, `UserDefaults` 기억). 한 곡 반복은 끝나면 `seek(.zero)` 후 다시 재생, 전체 반복은 재생목록 마지막 곡이 끝나면 1번 곡부터 다시 재생한다.
+  - **마우스 휠 클릭(`middle`)·새 단축키 — 규격 가(클로드 #867)**: 마우스 패드 `휠클릭` 버튼·메뉴(`{"t":"c","b":"middle"}`), `/state.control.keys` 의 `Ctrl+W`·`Ctrl+T`·`Ctrl+Shift+T`·`Ctrl+L`·`Ctrl+R`·`Ctrl+Tab`·`Ctrl+Shift+Tab` 단축키 버튼 및 아이패드 하드웨어 키보드 조합키 매핑.
+  - 버전 `0.3.12` (빌드 `19`).
 - **v0.3.11 빌드 18 (클로드 `#859` 규격 나·다·라)**:
   - **즉각 모드 무버퍼 즉시 표시(규격 나)**: 즉각 모드이고 초기화 조각에 소리 트랙이 없으면(`hasAudio == false`) `displayLayer` 를 `AVSampleBufferRenderSynchronizer` 에서 즉시 분리(`removeRenderer(at: .invalid)`)하고, 도착하는 모든 영상 샘플에 `DisplayImmediately` 를 달아 시계·버퍼 대기 없이 받는 즉시 표시한다. 이때 버퍼 목표·멈춤·건너뛰기·`isOutside` 보너스 계산은 모두 쉰다. 부드러운 모드로 바뀌거나 소리 트랙이 생기면(`hasAudio == true`) 다시 시계에 붙여 기존 시계·버퍼 재생으로 복귀한다.
   - **`/state.screen.quick` 표시(규격 다)**: `PCState` 에 `quickMakeMS`(`quick.make_ms`)·`quickBy`(`quick.by` — `gpu`/`cpu`) 옵셔널 파싱 추가 — 연결 정보 카드에 값이 있을 때만 `압축 12ms · GPU` / `압축 15ms · CPU` 로 표시.

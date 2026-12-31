@@ -483,7 +483,30 @@ struct MediaPlayerOverlay: View {
                           enabled: now?.hasNext ?? false, label: "다음 트랙") {
                 stepTrack("next")
             }
+            // v0.3.12 — 반복: 끔 → 전체 반복 → 한 곡 반복 → 끔.
+            repeatControl
         }
+    }
+
+    /// v0.3.12 — 반복 버튼(아이콘만).
+    /// 반복 끔 `repeat`(흐림) → 전체 반복 `repeat`(파란 강조) → 한 곡 반복 `repeat.1`(파란 강조) → 끔.
+    private var repeatControl: some View {
+        let mode = session.mediaRepeatMode
+        let active = mode != .off
+        return Button {
+            noteActivity()
+            session.cycleMediaRepeatMode()
+        } label: {
+            Image(systemName: mode.symbolName)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(active ? Color.white : Color.white.opacity(0.45))
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle().fill(active ? Color(red: 0.16, green: 0.56, blue: 0.99) : Color.white.opacity(0.10))
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("반복: \(mode.title) — 탭하면 바뀜")
     }
 
     private func circleControl(icon: String, size: CGFloat, prominent: Bool = false,

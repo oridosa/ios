@@ -11,6 +11,16 @@ struct TrackpadClickButtons: View {
     var body: some View {
         HStack(spacing: 10) {
             leftButton
+            // v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 마우스 휠 클릭(가운데 단추).
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                let point = session.cursorPoint
+                session.middleClick(x: Double(point.x), y: Double(point.y))
+            } label: {
+                label("휠클릭", systemImage: "cursorarrow", active: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("휠 클릭 (가운데 단추)")
             Button {
                 session.noteUserInteraction()
                 let point = session.cursorPoint
