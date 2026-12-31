@@ -451,6 +451,12 @@ struct ConnectionCard: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                // v0.3.11 빌드 18 · 클로드 #859 (규격 다) — `/state.screen.quick` 이 있을 때만 `압축 12ms · GPU` 형태로 보여 준다.
+                if let quick = session.pcState.quickSummary {
+                    Text(quick)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             Button {
                 session.disconnect(requestScan: true)
@@ -1281,7 +1287,7 @@ struct VideoModeCard: View {
 
                 Text(session.streamMode == .smooth
                      ? "부드러운 영상 모드 — 0.5초쯤 모아 두고 소리를 끊지 않아요. 조작 반응은 0.5초쯤 늦어요. (기본·추천)"
-                     : "즉각 모드 — 소리 없이 영상만 보내 가장 빠르게 보여 줘요(60fps 약 25ms · 30fps 약 41ms). 밀리면 최신 그림으로 건너뛰고, 늦게 온 그림은 바로 띄워요.")
+                     : "즉각 모드 — 소리 없이 영상만 보내 가장 빠르게 보여 줘요. 소리 트랙이 없으면 시계·버퍼 없이 받는 즉시 띄워요(무버퍼).")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 if !session.pcState.hasStreamModes {

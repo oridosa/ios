@@ -120,8 +120,10 @@ struct DuckConnection: Codable, Hashable, Identifiable {
     /// (`start`·`retry`·`restart`·`mode`·`frames`·`state`·`audio`·`media`·`back`). PC 진단 로그(`app_reopen`)에 남는다.
     /// v0.3.11 — `audio: false` 를 주면 `&audio=0` 을 붙인다(즉각 모드는 소리 없이 영상만 — PC 가 나중에
     /// 이 파라미터를 지원하면 오디오 믹싱까지 덜 수 있게 확장만 열어 둔다. 모르는 PC 는 그냥 무시한다).
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 라) — `away`: 앱이 백그라운드에 있던 시간(초, 정수, 없으면 0)을
+    /// `&away=<초>` 로 항상 싣는다(모르는 PC 는 그냥 무시한다).
     func webSocketURL(page: String, token: String? = nil, mode: String? = nil, why: String? = nil,
-                      audio: Bool? = nil) -> URL? {
+                      audio: Bool? = nil, away: Int = 0) -> URL? {
         var comps = URLComponents()
         comps.scheme = outside ? "wss" : "ws"
         comps.host = host
@@ -140,6 +142,7 @@ struct DuckConnection: Codable, Hashable, Identifiable {
         if audio == false {
             items.append(URLQueryItem(name: "audio", value: "0"))
         }
+        items.append(URLQueryItem(name: "away", value: String(max(0, away))))
         if !outside && token == nil && !pin.isEmpty {
             items.append(URLQueryItem(name: "pin", value: pin))
         }

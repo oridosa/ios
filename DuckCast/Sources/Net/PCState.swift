@@ -143,6 +143,10 @@ struct PCState: Equatable {
     var screenSoundToNote: String = ""
     /// v0.3.6 · PC v0.10.4 — `/state.screen.sleeping`: PC 화면이 절전모드로 어두워진 상태인지.
     var sleeping: Bool = false
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 다) — `/state.screen.quick.make_ms`·`by`(gpu|cpu):
+    /// 즉각 모드 영상 압축에 걸린 시간(ms)과 누가 했는지. 없으면 nil.
+    var quickMakeMS: Int? = nil
+    var quickBy: String? = nil
 
     /// v0.3.4 · PC v0.10.3 — 밖 주소(`/state.outside`): 남은 초(`left`)와 열어 둔 전체 초(`most`).
     /// 0 이면 집 안 주소다. v0.3.6 · PC v0.10.4 — 밖에서 들어온 앱에만 내려온다(집 안에서는 `null`).
@@ -165,6 +169,17 @@ struct PCState: Equatable {
     var hasLeaveAPI: Bool { apiLeave >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
+
+    /// v0.3.11 빌드 18 · 규격 다 — 연결 정보 카드에 보여 줄 즉각 모드 압축 문구(값이 없으면 nil).
+    /// 예: `"압축 12ms · GPU"` · `"압축 15ms · CPU"`.
+    var quickSummary: String? {
+        guard let ms = quickMakeMS else { return nil }
+        var text = "압축 \(ms)ms"
+        if let by = quickBy, !by.isEmpty {
+            text += " · \(by.uppercased())"
+        }
+        return text
+    }
 
     var isPlayingLink: Bool { mode == "media" }
 
@@ -215,6 +230,15 @@ struct PCState: Equatable {
         if let fps = pcIntValue(dict["fps"]) { state.screenFps = fps }
         if let quality = dict["quality"] as? String, !quality.isEmpty { state.screenQuality = quality }
         if let fpsReal = pcIntValue(dict["fps_real"]) { state.fpsReal = max(0, fpsReal) }
+        // v0.3.11 빌드 18 · 클로드 #859 (규격 다) — `/state.screen.quick`: 압축 시간(ms)과 gpu/cpu.
+        if let quick = dict["quick"] as? [String: Any] {
+            state.quickMakeMS = pcIntValue(quick["make_ms"])
+            if let by = quick["by"] as? String, !by.isEmpty {
+                state.quickBy = by.lowercased()
+            } else {
+                state.quickBy = nil
+            }
+        }
         // v0.3.6 · PC v0.10.4 — 수신 기기에서만 소리(sound_to)와 안 되는 까닭(sound_to_note).
         if let soundTo = dict["sound_to"] as? String, !soundTo.isEmpty {
             state.screenSoundTo = soundTo

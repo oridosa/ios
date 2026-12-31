@@ -166,6 +166,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var connectWhy = "start"
     /// v0.3.9 — 백그라운드로 간 시각(복귀 `back` 판단용).
     private var backgroundedAt: Date?
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 라) — 앱이 백그라운드에 있던 시간(초, 정수). 다음 소켓 오픈
+    /// (`/ws?...&away=<초>`)에 한 번 실어 보내고 0 으로 되돌린다.
+    private var pendingAwaySeconds: Int = 0
     /// 예약된 재연결을 새 연결·즉시 재접속으로 갈음할 때 오래된 예약이 깨어나지 않게 하는 번호.
     private var reconnectGeneration = 0
     /// v0.3.7 — `.connecting` 이 15초(밖 주소는 25초) 넘게 이어지면 타임아웃으로 보고 실패 화면으로 넘기는 작업.
@@ -971,11 +974,14 @@ final class DuckCastSession: NSObject, ObservableObject {
         // v0.3.11 — 즉각 모드는 소리 없이 영상만(무음 저지연). PC 가 나중에 `&audio=0` 을 지원하면 오디오 믹싱까지
         // 덜 수 있게 파라미터 확장만 열어 둔다(모르는 PC 는 그냥 무시한다).
         let audioParam: Bool? = (modeParam != nil && streamMode == .instant) ? false : nil
+        // v0.3.11 빌드 18 · 클로드 #859 (규격 라) — 백그라운드에 있던 시간(초)을 다음 소켓 오픈에 싣고 0 으로 리셋.
+        let awayParam = pendingAwaySeconds
         guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam, why: why,
-                                                 audio: audioParam) else {
+                                                 audio: audioParam, away: awayParam) else {
             fail("주소를 만들지 못했어요.")
             return
         }
+        pendingAwaySeconds = 0
         let config = URLSessionConfiguration.default
         // v0.3.8 — WebSocket 이 60초 동안 데이터가 없다는 이유로 스스로 끊기던 일(NSURLErrorTimedOut)을 막는다.
         // 끊긴 소켓은 5초 조각 감시(`checkFrameWatchdog`)와 앱 핑 없이도 다음 조각·상태 응답으로 감지한다.
@@ -1764,12 +1770,16 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// 앱이 다시 앞으로 나왔을 때 — 2초 넘게 쉬었고 그동안 영상 조각이 끊겼으면 `why=back` 으로 소켓만 새로 연다.
     func handleAppActive() {
-        guard !intentionalDisconnect, connection != nil, status.isConnected else {
-            backgroundedAt = nil
-            return
-        }
+        // v0.3.11 빌드 18 · 클로드 #859 (규격 라) — 앱이 백그라운드에 있던 시간(초, 정수)을 기억해 둔다.
+        // 다음 `/ws` 오픈 때 `&away=<초>` 로 한 번 싣고 0 으로 리셋한다.
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
+        if away >= 1 {
+            pendingAwaySeconds += Int(away)
+        }
+        guard !intentionalDisconnect, connection != nil, status.isConnected else {
+            return
+        }
         // 영상(HLS)·파일 재생 중이거나 PC 가 절전·대기·송출 중지면 실시간 조각이 안 오는 게 정상이다.
         if mediaPlayer.isActive || pcState.mode == "media" || pcState.sleeping || pcState.resting || !pcState.streaming {
             touchFrameClock()

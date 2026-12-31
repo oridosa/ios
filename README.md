@@ -13,6 +13,11 @@
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.11 빌드 18 (클로드 `#859` 규격 나·다·라)**:
+  - **즉각 모드 무버퍼 즉시 표시(규격 나)**: 즉각 모드이고 초기화 조각에 소리 트랙이 없으면(`hasAudio == false`) `displayLayer` 를 `AVSampleBufferRenderSynchronizer` 에서 즉시 분리(`removeRenderer(at: .invalid)`)하고, 도착하는 모든 영상 샘플에 `DisplayImmediately` 를 달아 시계·버퍼 대기 없이 받는 즉시 표시한다. 이때 버퍼 목표·멈춤·건너뛰기·`isOutside` 보너스 계산은 모두 쉰다. 부드러운 모드로 바뀌거나 소리 트랙이 생기면(`hasAudio == true`) 다시 시계에 붙여 기존 시계·버퍼 재생으로 복귀한다.
+  - **`/state.screen.quick` 표시(규격 다)**: `PCState` 에 `quickMakeMS`(`quick.make_ms`)·`quickBy`(`quick.by` — `gpu`/`cpu`) 옵셔널 파싱 추가 — 연결 정보 카드에 값이 있을 때만 `압축 12ms · GPU` / `압축 15ms · CPU` 로 표시.
+  - **`/ws` `&away=초`(규격 라)**: 앱이 백그라운드에 있던 시간(초, 정수)을 기억해 다음 소켓 오픈 주소에 `&away=<초>` 로 싣고 0 으로 리셋한다(없으면 `away=0`).
+  - 버전 `0.3.11` (빌드 `18`).
 - **v0.3.11 빌드 17 (실기 피드백 2026-12-31 · 클로드 #854/#856)**:
   - **AirPlay 링크 재생 '음악 재생'(00:00 / -00:00) 오인식**: `AVAudioSession` 카테고리에서 오디오 전용 옵션 `.allowAirPlay` 제거(`options: []`), 링크 영상 재생 시작 때도 같은 영화 재생 세션으로 맞춤(`MediaPlayerController`). 재생 중인 영상을 `MPNowPlayingInfoCenter`(영상 종류·제목·시간·재생 상태)와 `MPRemoteCommandCenter`(재생/일시정지/위치 이동)에 등록해 AirPlay 팝업이 `재생 중이 아님`이 아니라 실제 영상으로 인식하고 비디오 AirPlay 로 송출.
   - **링크 재생 화면 바깥 테두리 탭 → 도구 가리기**: 영상 원본 크기(`AVPlayerItem.presentationSize`)로 레터박스 검은 여백을 계산해, 바깥 여백을 누르면 PC 화면 모드처럼 도구(사이드바)를 접는다. 재생 컨트롤 바 버튼은 그대로 동작.

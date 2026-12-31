@@ -14,6 +14,9 @@ import UIKit
 ///   최대 앞섬은 80ms 로 낮춰 밀리면 바로 최신 프레임으로 건너뛴다. 부드러운 모드 값은 그대로 둔다.
 ///   v0.3.11 — **소리 없이 영상만**(무음 저지연): 오디오 렌더러를 시계에서 떼고 오디오 조각을 아예 만들지 않는다.
 ///   목표·한도·건너뛰기 기준을 더 조여 60fps 약 25ms · 30fps 약 41ms 로 당겼다(집 안 LAN).
+///   v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 즉각 모드이고 초기화 조각에 소리 트랙이 없으면(`hasAudio == false`)
+///   `displayLayer` 를 시계에서 떼어(무버퍼 직행) 도착한 모든 그림에 `DisplayImmediately` 를 달아 받는 즉시 띄운다.
+///   이때 버퍼 목표·멈춤·건너뛰기·밖 여유 계산은 쉬고, 부드러운 모드로 바뀌거나 소리 트랙이 생기면 시계에 다시 붙인다.
 enum StreamMode: String, CaseIterable, Identifiable {
     case smooth
     case instant
@@ -99,6 +102,8 @@ final class StreamPlayer {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     /// v0.3.11 — 지금 소리 렌더러가 시계에 붙어 있는지(즉각 모드에서는 떼어 낸다).
     private var audioAttached = true
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 지금 `displayLayer` 를 시계에서 떼어 무버퍼 직행 표시 중인지.
+    private var displayDetached = false
     private let renderQueue = DispatchQueue(label: "duckcast.render", qos: .userInteractive)
     private let parser = FragmentedMP4Parser()
 
@@ -228,6 +233,10 @@ final class StreamPlayer {
 
     private(set) var hasAudioTrack = false
 
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 즉각 모드이고 초기화 조각에 소리 트랙이 없으면(hasAudio == false)
+    /// 시계·버퍼 없이 받는 즉시 띄우는 무버퍼 직행 표시를 한다.
+    private var isDirectDisplay: Bool { mode == .instant && !hasAudioTrack }
+
     /// v0.3.7 — 옛 정지 그림을 지우려고 레이어를 숨긴 상태인지(다음 새 그림이 들어오면 다시 보인다).
     private var frameHidden = false
 
@@ -274,6 +283,8 @@ final class StreamPlayer {
         renderQueue.async { [weak self] in
             guard let self = self, self.mode != newMode else { return }
             self.mode = newMode
+            // v0.3.11 빌드 18 · 규격 나 — 모드에 맞춰 displayLayer 를 시계에서 떼거나(즉각+무소리) 다시 붙인다.
+            self.syncDisplayAttachmentLocked()
             if newMode == .instant {
                 // 즉각 모드로 바꾸면 부드러운 모드에서 오른 목표를 버리고 바로 최저 목표에서 시작한다.
                 // 소리는 아예 렌더링하지 않는다(오디오 디코딩·버퍼·시계 동기화 전부 스킵).
@@ -304,6 +315,39 @@ final class StreamPlayer {
             synchronizer.removeRenderer(audioRenderer, at: .invalid, completionHandler: nil)
             audioAttached = false
         }
+    }
+
+    /// v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 모드와 소리 트랙 유무에 맞춰 `displayLayer` 를 시계에 붙이거나 뗀다.
+    /// - 즉각 모드 + 소리 트랙 없음: 시계에서 즉시 분리(`removeRenderer(at: .invalid)`). 받은 그림은 `DisplayImmediately` 로 바로 표시.
+    /// - 부드러운 모드이거나 소리 트랙이 생김: 다시 `synchronizer` 에 붙여 기존 시계·버퍼 재생으로 복귀(다음 키프레임부터).
+    private func syncDisplayAttachmentLocked() {
+        let wantDetached = isDirectDisplay
+        guard wantDetached != displayDetached else { return }
+        if videoPolling {
+            videoPolling = false
+            displayLayer.stopRequestingMediaData()
+        }
+        videoQueue.removeAll()
+        displayLayer.flush()
+        if wantDetached {
+            synchronizer.removeRenderer(displayLayer, at: .invalid, completionHandler: nil)
+            displayDetached = true
+        } else {
+            synchronizer.addRenderer(displayLayer)
+            displayDetached = false
+        }
+        playbackState = .idle
+        waitingForKeyframe = true
+        firstPTSUS = nil
+        maxEndUS = 0
+        aheadUS = 0
+        currentRate = 0.0
+        underrunTimes.removeAll()
+        smoothOverSince = nil
+        if !displayDetached {
+            changeRate(0.0, time: .zero)
+        }
+        scheduleCheckTimer()
     }
 
     /// 부드러운 모드: 소리 렌더러를 다시 시계에 붙인다(소리·품질은 예전 그대로).
@@ -444,17 +488,17 @@ final class StreamPlayer {
 
     private func handleInit(_ data: Data) {
         let ok = parser.parseInit(data)
+        let size = parser.videoSize
+        let hasAudio = parser.hasAudio
+        let audioChanged = hasAudio != hasAudioTrack
+        // v0.3.11 빌드 18 · 규격 나 — 소리 트랙 유무를 먼저 반영해야 즉각 모드 무버퍼 직행 표시를 맞게 붙이고 뗀다.
+        if audioChanged {
+            hasAudioTrack = hasAudio
+        }
         // 소켓 재연결·화질 변경에서도 그동안 다듬은 목표 버퍼(steadyTargetUS)를 유지한다.
         resetStreamState(keepTarget: true)
         recoverCount = 0
         reopenRequested = false
-
-        let size = parser.videoSize
-        let hasAudio = parser.hasAudio
-        let audioChanged = hasAudio != hasAudioTrack
-        if audioChanged {
-            hasAudioTrack = hasAudio
-        }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if size.width > 0 && size.height > 0 {
@@ -471,9 +515,11 @@ final class StreamPlayer {
 
     private func handleRestart() {
         parser.reset()
+        // v0.3.11 빌드 18 — 소리 트랙 없음(hasAudio == false)을 먼저 반영해야 즉각 모드에서 무버퍼 직행으로 바뀐다.
+        let audioWas = hasAudioTrack
+        hasAudioTrack = false
         resetStreamState(keepTarget: true)
-        if hasAudioTrack {
-            hasAudioTrack = false
+        if audioWas {
             DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
         }
     }
@@ -482,6 +528,8 @@ final class StreamPlayer {
     /// `keepTarget` — 소켓이 새로 붙을 때(0x03·init)는 장시간 다듬은 목표 버퍼를 그대로 둔다.
     private func resetStreamState(keepTarget: Bool = false) {
         stopPollingLocked()
+        // v0.3.11 빌드 18 · 규격 나 — 즉각+무소리면 시계에서 분리, 아니면 시계에 다시 붙인다.
+        syncDisplayAttachmentLocked()
         playbackState = .idle
         waitingForKeyframe = true
         originUS = nil
@@ -512,6 +560,9 @@ final class StreamPlayer {
         underrunCount = 0
         flushCount = 0
         rateChangeCount = 0
+        // v0.3.11 빌드 18 — 새 연결은 소리 트랙 없는 상태에서 시작한다(resetStreamState 전에 반영해야 표시 방식이 맞다).
+        let audioWas = hasAudioTrack
+        hasAudioTrack = false
         resetStreamState()
         // v0.3.8 — 통계 스냅샷도 0으로 돌린다.
         statsLock.lock()
@@ -521,8 +572,7 @@ final class StreamPlayer {
         statsLock.unlock()
         // v0.3.7 — 새 연결을 시작할 때 옛 정지 그림을 지운다.
         hideDisplayLocked()
-        if hasAudioTrack {
-            hasAudioTrack = false
+        if audioWas {
             DispatchQueue.main.async { [weak self] in self?.onAudioChange?(false) }
         }
     }
@@ -652,10 +702,12 @@ final class StreamPlayer {
     }
 
     /// v0.3.11 — 즉각 모드는 8ms 마다(복귀 반응 25ms→8ms), 부드러운 모드는 예전처럼 25ms 마다 확인한다.
+    /// v0.3.11 빌드 18 — 무버퍼 직행 표시(시계를 안 씀) 중에는 25ms 로 느슨하게 돈다.
     private func scheduleCheckTimer() {
         guard let timer = checkTimer else { return }
-        let ms = mode == .instant ? 8 : 25
-        let leeway = mode == .instant ? 1 : 5
+        let fast = mode == .instant && !isDirectDisplay
+        let ms = fast ? 8 : 25
+        let leeway = fast ? 1 : 5
         timer.schedule(deadline: .now() + .milliseconds(ms),
                        repeating: .milliseconds(ms),
                        leeway: .milliseconds(leeway))
@@ -663,6 +715,8 @@ final class StreamPlayer {
 
     /// v0.3.4 — 시계 배율은 처음 출발·멈춤·건너뛰기 때만 바꾼다(평소에는 1.0 그대로).
     private func changeRate(_ rate: Float, time: CMTime) {
+        // v0.3.11 빌드 18 · 규격 나 — displayLayer 를 시계에서 떼어 둔(무버퍼 직행) 동안은 시계를 건드리지 않는다.
+        guard !displayDetached else { return }
         lastRateChangeAt = CACurrentMediaTime()
         rateChangeCount += 1
         synchronizer.setRate(rate, time: time)
@@ -676,6 +730,15 @@ final class StreamPlayer {
     }
 
     private func checkPlayback() {
+        // v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 즉각 모드 무버퍼 직행 표시: 시계를 안 쓰므로
+        // 버퍼 목표·멈춤·건너뛰기·isOutside 보너스 계산을 모두 쉰다(통계만 0 으로 내보낸다).
+        if isDirectDisplay {
+            if playbackState != .idle { playbackState = .idle }
+            currentRate = 0.0
+            aheadUS = 0
+            publishBufferStats(targetUS: 0)
+            return
+        }
         guard let firstPTS = firstPTSUS else { return }
         let now = CACurrentMediaTime()
 
@@ -826,6 +889,21 @@ final class StreamPlayer {
     private func drainVideo() {
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             recoverVideo()
+        }
+        // v0.3.11 빌드 18 · 클로드 #859 (규격 나) — 즉각 모드 무버퍼 즉시 표시:
+        // displayLayer 가 시계에서 떨어져 있으니 도착한 모든 그림에 DisplayImmediately 를 달아 곧바로 넣는다.
+        if isDirectDisplay {
+            while displayLayer.isReadyForMoreMediaData, !videoQueue.isEmpty {
+                let buffer = videoQueue.removeFirst()
+                markDisplayImmediately(buffer)
+                showDisplayIfNeededLocked()
+                displayLayer.enqueue(buffer)
+                if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+                    recoverVideo()
+                    break
+                }
+            }
+            return
         }
         let clockNow = clockUS()
         let instant = mode == .instant
