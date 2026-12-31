@@ -42,14 +42,49 @@ final class ExternalDisplayManager {
                 } else {
                     self.handleExternalScene(scene)
                 }
+                self.publishDiagnostic()
             }
             observers.append(token)
         }
+        // v0.3.12 빌드 21 — 앱이 앞으로 나올 때마다 외부 씬 진단을 다시 읽는다.
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        })
+        publishDiagnostic()
     }
 
     private func isExternalDisplay(_ scene: UIWindowScene) -> Bool {
         let role = scene.session.role.rawValue.lowercased()
         return role.contains("externaldisplay")
+    }
+
+    /// v0.3.12 빌드 21 — 지금 시스템이 넘겨준 외부 디스플레이 씬이 있는지, 창까지 붙었는지 1줄 진단.
+    /// AirPlay 화면 미러링이 외부 씬을 안 주면 `외부 씬: 없음` 으로 나온다(그 경우 iPadOS 가 화면을 그대로 복제 중).
+    private func diagnosticText() -> String {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let windowScene = scenes.first(where: { isExternalDisplay($0) }) else { return "외부 씬: 없음" }
+        let screen = windowScene.screen
+        let px = CGSize(width: screen.bounds.width * screen.scale, height: screen.bounds.height * screen.scale)
+        let role = windowScene.session.role == .windowExternalDisplayNonInteractive ? "AirPlay·무선" : "유선"
+        var text = "외부 씬: connected \(Int(px.width))×\(Int(px.height))"
+        if window?.windowScene === windowScene {
+            text += " · 창 생성됨"
+        } else if holdsForMedia {
+            text += " · 영상 재생 중이라 잠시 내림"
+        } else {
+            text += " · 창 없음"
+        }
+        return text + " · \(role)"
+    }
+
+    /// 진단 1줄을 세션(UI)에 반영한다.
+    private func publishDiagnostic() {
+        let text = diagnosticText()
+        if Thread.isMainThread {
+            session?.updateExternalSceneDiagnostic(text)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.session?.updateExternalSceneDiagnostic(text) }
+        }
     }
 
     /// 링크 영상 AirPlay·앱 안 영상 재생 동안에는 외부 TV 창을 내려 둔다.
@@ -75,6 +110,7 @@ final class ExternalDisplayManager {
         } else if window != nil || scene != nil {
             disconnect()
         }
+        publishDiagnostic()
     }
 
     /// 외부 디스플레이 씬이 붙었을 때(알림 또는 `ExternalDisplaySceneDelegate`) 부른다. 여러 번 불려도 안전하다.
@@ -84,10 +120,11 @@ final class ExternalDisplayManager {
             disconnect()
         }
         scene = windowScene
-        if window?.windowScene === windowScene { return }
+        if window?.windowScene === windowScene { publishDiagnostic(); return }
         if window != nil { tearDownWindow(notify: false) }
-        if holdsForMedia { return }
+        if holdsForMedia { publishDiagnostic(); return }
         connect(windowScene)
+        publishDiagnostic()
     }
 
     /// 외부 디스플레이 씬이 끊겼을 때.
@@ -95,18 +132,21 @@ final class ExternalDisplayManager {
         if window?.windowScene === windowScene || scene === windowScene {
             disconnect()
         }
+        publishDiagnostic()
     }
 
     /// 링크 영상 재생/AirPlay 상태가 바뀔 때 — 필요하면 외부 창을 내리거나 다시 붙인다.
     func mediaStateChanged() {
         if holdsForMedia {
             if window != nil { tearDownWindow(notify: true) }
+            publishDiagnostic()
             return
         }
-        guard window == nil, let scene = scene else { return }
-        if UIApplication.shared.connectedScenes.contains(where: { $0 === scene }) {
+        if window == nil, let scene = scene,
+           UIApplication.shared.connectedScenes.contains(where: { $0 === scene }) {
             connect(scene)
         }
+        publishDiagnostic()
     }
 
     private func connect(_ scene: UIWindowScene) {
@@ -120,6 +160,7 @@ final class ExternalDisplayManager {
         controller = viewController
         viewController.attach(layer: session.player.displayLayer)
         session.externalDisplayChanged(true)
+        publishDiagnostic()
     }
 
     private func tearDownWindow(notify: Bool) {

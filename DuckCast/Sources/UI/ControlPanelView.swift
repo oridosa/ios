@@ -412,6 +412,7 @@ struct ConnectionCard: View {
             RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground))
         )
         .clipped()
+        .onAppear { session.refreshExternalDisplay() }
     }
 
     @ViewBuilder
@@ -437,6 +438,10 @@ struct ConnectionCard: View {
             }
             Text(modeText)
                 .font(.footnote)
+                .foregroundStyle(.secondary)
+            // v0.3.12 빌드 21 — AirPlay 화면 미러링 진단: 외부 디스플레이 씬을 받았는지·TV 창을 띄웠는지 1줄.
+            Text(session.externalSceneDiagnostic)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
             if session.status.isConnected {
                 Text("영상 \(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · 실제 \(session.receivedFPS) fps · 누적 \(session.totalFragments)조각")
@@ -1239,6 +1244,12 @@ struct WindowsCard: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+
+                // v0.3.12 빌드 21 — AirPlay 화면 미러링이 외부 디스플레이 씬(16:9 TV 창)을 받았는지 1줄 진단.
+                Text(session.externalSceneDiagnostic)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onChange(of: expanded) { open in
@@ -1249,6 +1260,7 @@ struct WindowsCard: View {
         }
         .onAppear {
             if let level = session.pcState.brightLevel { brightDraft = Double(level) }
+            session.refreshExternalDisplay()
         }
     }
 

@@ -62,6 +62,9 @@ final class KeyboardDismisser: NSObject, UIGestureRecognizerDelegate {
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended, let window = gesture.view as? UIWindow else { return }
         guard let input = activeTextInput(in: window) else { return }
+        // v0.3.12 빌드 21 — PC 화면의 숨은 하드웨어 키 수신 칸은 바깥(PC 화면 등)을 눌러도 포커스를 지킨다.
+        // (제어 모드에서 블루투스 키보드로 PC를 칠 때 화면을 누를 때마다 키가 끊기지 않게)
+        if let field = input as? DuckTextField, field.keepsFocusOnOutsideTap { return }
         let point = gesture.location(in: window)
         let inputFrame = input.convert(input.bounds, to: window)
         // 입력 칸 안을 누른 것이면 키보드를 그냥 둔다(커서 옮기기·글자 고치기).

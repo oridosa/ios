@@ -13,9 +13,17 @@ struct SystemKeyboardField: UIViewRepresentable {
     /// v0.3.12 — 입력칸의 지금 글(복사 아이콘 버튼이 이 값을 클립보드로 복사한다).
     @Binding var text: String
     var placeholder: String = "PC로 보낼 글자 입력"
+    /// v0.3.12 빌드 21 — 자동으로 뜬 입력바: `GCKeyboard` 감지와 상관없이 가상키보드를 올리지 않고
+    /// 하드웨어 키 입력은 그대로 받는다(블루투스 키보드가 감지에서 빠져도 쳐지게).
+    var forceVirtualKeyboardOff: Bool = false
+    /// v0.3.12 빌드 21 — PC 화면에서 제어 모드가 켜져 있는 동안 늘 하드웨어 키를 받는 숨은 입력칸.
+    /// 화면에 보이지 않고, 가상키보드도 올리지 않으며, 바깥을 탭해도 포커스를 잃지 않는다.
+    var backgroundKeyCatcher: Bool = false
+    /// v0.3.12 빌드 21 — 앱이 다시 앞으로 나오면 +1 → 첫 응답자를 다시 잡게 한다.
+    var regrabTick: Int = 0
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, focused: $focused, text: $text)
+        Coordinator(session: session, focused: $focused, text: $text, background: backgroundKeyCatcher)
     }
 
     func makeUIView(context: Context) -> DuckTextField {
@@ -36,33 +44,54 @@ struct SystemKeyboardField: UIViewRepresentable {
         field.addTarget(coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         coordinator.field = field
         coordinator.lastPrefillTick = -1
-        coordinator.virtualKeyboardOff = session.suppressVirtualKeyboard
-        if session.suppressVirtualKeyboard {
+        coordinator.lastRegrabTick = regrabTick
+        let virtualOff = session.suppressVirtualKeyboard || forceVirtualKeyboardOff || backgroundKeyCatcher
+        coordinator.virtualKeyboardOff = virtualOff
+        if virtualOff {
             field.inputView = UIView(frame: .zero)
         }
-        field.onHardwareKey = { [weak coordinator] name in coordinator?.session.sendKey(name) }
+        if backgroundKeyCatcher {
+            // v0.3.12 빌드 21 — 숨은 키 수신 칸: 보이지도 않고, 바깥 탭에도 포커스를 지킨다.
+            field.keepsFocusOnOutsideTap = true
+            field.tintColor = .clear
+            field.textColor = .clear
+        }
+        field.onHardwareKey = { [weak coordinator] name in
+            coordinator?.session.noteHardwareKeySeen()
+            coordinator?.session.sendKey(name)
+        }
+        field.onHardwareActivity = { [weak coordinator] in coordinator?.session.noteHardwareKeySeen() }
 
         return field
     }
 
     func updateUIView(_ uiView: DuckTextField, context: Context) {
-        context.coordinator.focused = $focused
-        uiView.placeholder = session.suppressVirtualKeyboard ? "PC로 보낼 글자 (블루투스 키보드)" : placeholder
+        let coordinator = context.coordinator
+        coordinator.focused = $focused
+        coordinator.text = $text
+        if !backgroundKeyCatcher {
+            uiView.placeholder = session.suppressVirtualKeyboard ? "PC로 보낼 글자 (블루투스 키보드)" : placeholder
+        }
 
-        // v0.3.4 — PC 입력칸의 기존 글을 채운다.
-        if context.coordinator.lastPrefillTick != session.typingPromptTick {
-            context.coordinator.lastPrefillTick = session.typingPromptTick
-            context.coordinator.applyPrefill(session.typingPrefill)
+        // v0.3.4 — PC 입력칸의 기존 글을 채운다. (숨은 키 수신 칸은 PC 입력칸 글이 아니라 직접 친 글만 PC로 보낸다)
+        if !backgroundKeyCatcher, coordinator.lastPrefillTick != session.typingPromptTick {
+            coordinator.lastPrefillTick = session.typingPromptTick
+            coordinator.applyPrefill(session.typingPrefill)
         }
 
         // v0.3.4 — 가상키보드 끄기: inputView 를 빈 화면으로 바꿔 화면 키보드를 막는다(하드웨어 키 입력은 그대로).
-        let wantOff = session.suppressVirtualKeyboard
-        if context.coordinator.virtualKeyboardOff != wantOff {
-            context.coordinator.virtualKeyboardOff = wantOff
+        let wantOff = session.suppressVirtualKeyboard || forceVirtualKeyboardOff || backgroundKeyCatcher
+        if coordinator.virtualKeyboardOff != wantOff {
+            coordinator.virtualKeyboardOff = wantOff
             uiView.inputView = wantOff ? UIView(frame: .zero) : nil
             if uiView.isFirstResponder {
                 uiView.reloadInputViews()
             }
+        }
+
+        // v0.3.12 빌드 21 — 앱 복귀 신호가 바뀌면 첫 응답자를 다시 잡아 본다.
+        if coordinator.lastRegrabTick != regrabTick {
+            coordinator.lastRegrabTick = regrabTick
         }
 
         if focused && !uiView.isFirstResponder {
@@ -82,6 +111,8 @@ struct SystemKeyboardField: UIViewRepresentable {
         var focused: Binding<Bool>
         /// v0.3.12 — 입력칸 글을 SwiftUI 쪽(복사 버튼)과 맞춘다.
         var text: Binding<String>
+        /// v0.3.12 빌드 21 — 숨은 하드웨어 키 수신 칸인지(입력바 입력칸이면 false).
+        let background: Bool
         weak var field: DuckTextField?
         private var lastCommitted = ""
         /// v0.3.4 — 마지막으로 입력바에 비춘 PC 입력칸 글 번호.
@@ -90,25 +121,33 @@ struct SystemKeyboardField: UIViewRepresentable {
         var needsEndBeforeEdit = false
         /// v0.3.4 — 지금 inputView 를 빈 화면으로 꺼 두었는지.
         var virtualKeyboardOff = false
+        /// v0.3.12 빌드 21 — 마지막으로 본 앱 복귀 신호.
+        var lastRegrabTick = -1
 
-        init(session: DuckCastSession, focused: Binding<Bool>, text: Binding<String>) {
+        init(session: DuckCastSession, focused: Binding<Bool>, text: Binding<String>, background: Bool) {
             self.session = session
             self.focused = focused
             self.text = text
+            self.background = background
         }
 
         /// 키보드 열기 — 아직 창에 안 붙었으면 잠깐 뒤에 다시 시도한다.
+        /// v0.3.12 빌드 21 — 숨은 키 수신 칸은 다른 글자 입력칸(사이드바 입력칸 등)의 포커스를 뺏지 않는다.
         func focusIfNeeded(_ field: DuckTextField, attempt: Int = 0) {
             guard focused.wrappedValue, !field.isFirstResponder else { return }
-            if field.window != nil {
-                _ = field.becomeFirstResponder()
+            guard let window = field.window else {
+                guard attempt < 12 else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak field] in
+                    guard let self = self, let field = field else { return }
+                    self.focusIfNeeded(field, attempt: attempt + 1)
+                }
                 return
             }
-            guard attempt < 8 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak field] in
-                guard let self = self, let field = field else { return }
-                self.focusIfNeeded(field, attempt: attempt + 1)
+            if background, let responder = UIView.currentFirstResponder(in: window), responder !== field,
+               responder is UITextInput, !(responder is DuckTextField) {
+                return
             }
+            _ = field.becomeFirstResponder()
         }
 
         /// v0.3.4 — PC 가 보낸 입력칸 글(`field.text`)로 필드를 채운다.
@@ -128,7 +167,7 @@ struct SystemKeyboardField: UIViewRepresentable {
         }
 
         @objc func editingChanged(_ textField: UITextField) {
-            if text.wrappedValue != (textField.text ?? "") { text.wrappedValue = textField.text ?? "" }
+            if !background, text.wrappedValue != (textField.text ?? "") { text.wrappedValue = textField.text ?? "" }
             flush(textField)
         }
 
@@ -192,6 +231,13 @@ struct SystemKeyboardField: UIViewRepresentable {
 
         func textFieldDidEndEditing(_ textField: UITextField) {
             flush(textField)
+            if background {
+                // v0.3.12 빌드 21 — 숨은 수신 칸은 다음에 다시 잡았을 때 빈 칸에서 새로 시작한다.
+                textField.text = ""
+                lastCommitted = ""
+                needsEndBeforeEdit = false
+                return
+            }
             setFocused(false)
         }
 
@@ -221,6 +267,10 @@ struct SystemKeyboardField: UIViewRepresentable {
 struct KeyboardInputBar: View {
     @ObservedObject var session: DuckCastSession
     @Binding var fieldFocused: Bool
+    /// v0.3.12 빌드 21 — 자동으로 연 입력바: 하드웨어 키보드 감지와 상관없이 가상키보드 없이 하드웨어 키만 받는다.
+    var forceVirtualKeyboardOff: Bool = false
+    /// v0.3.12 빌드 21 — 앱 복귀 때 첫 응답자를 다시 잡는 신호.
+    var regrabTick: Int = 0
     var onClose: () -> Void
     /// v0.3.12 — 입력칸의 지금 글(복사 아이콘 버튼용).
     @State private var currentText: String = ""
@@ -230,7 +280,9 @@ struct KeyboardInputBar: View {
     var body: some View {
         HStack(spacing: 8) {
             SystemKeyboardField(session: session, focused: $fieldFocused, text: $currentText,
-                                placeholder: "PC로 보낼 글자 입력 (한글·Enter 가능)")
+                                placeholder: "PC로 보낼 글자 입력 (한글·Enter 가능)",
+                                forceVirtualKeyboardOff: forceVirtualKeyboardOff,
+                                regrabTick: regrabTick)
                 .frame(height: 38)
             // v0.3.12 — 입력칸 글을 아이패드 클립보드로 복사(글자 없이 아이콘만, 복사하면 잠깐 체크).
             Button {
@@ -289,16 +341,23 @@ struct KeyboardInputBar: View {
 /// `UIKey.modifierFlags` 로 읽어 PC 규격(`{"t":"k","k":"Ctrl+C"}`)으로 보낸다. Cmd 는 Ctrl 로 바꾼다.
 final class DuckTextField: UITextField {
     var onHardwareKey: ((String) -> Void)?
+    /// v0.3.12 빌드 21 — PC 화면의 숨은 하드웨어 키 수신 칸. 바깥을 탭해도 포커스를 잃지 않는다.
+    var keepsFocusOnOutsideTap = false
+    /// v0.3.12 빌드 21 — 하드웨어 키가 실제로 들어왔다는 신호(`GCKeyboard` 감지가 빠졌을 때 대비).
+    var onHardwareActivity: (() -> Void)?
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var handled = false
+        var sawKey = false
         for press in presses {
             guard let key = press.key else { continue }
+            sawKey = true
             if let name = DuckTextField.serverKeyName(for: key) {
                 onHardwareKey?(name)
                 handled = true
             }
         }
+        if sawKey { onHardwareActivity?() }
         if !handled {
             super.pressesBegan(presses, with: event)
         }
@@ -377,5 +436,22 @@ final class DuckTextField: UITextField {
             return "Shift+\(plain)"
         }
         return plain
+    }
+}
+
+// MARK: - v0.3.12 빌드 21 — 창 안의 지금 첫 응답자 찾기
+
+extension UIView {
+    /// 이 창에서 지금 첫 응답자인 뷰(글자 입력칸·버튼 등). 없으면 nil.
+    static func currentFirstResponder(in window: UIWindow?) -> UIView? {
+        guard let window = window else { return nil }
+        func search(_ view: UIView) -> UIView? {
+            if view.isFirstResponder { return view }
+            for child in view.subviews {
+                if let found = search(child) { return found }
+            }
+            return nil
+        }
+        return search(window)
     }
 }

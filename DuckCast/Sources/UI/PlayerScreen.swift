@@ -21,6 +21,10 @@ struct PlayerScreen: View {
     @State private var keyboardFocused = false
     /// 자동으로 띄운 입력바인지(PC 가 글 쓰는 곳을 눌렀다고 알려 줄 때).
     @State private var keyboardAuto = false
+    /// v0.3.12 빌드 21 — PC 화면에서 제어 모드가 켜져 있는 동안 블루투스 키보드 입력을 늘 받는 숨은 입력칸.
+    @State private var backgroundKeyText = ""
+    /// v0.3.12 빌드 21 — 앱이 다시 앞으로 나올 때 +1 → 숨은 입력칸이 첫 응답자를 다시 잡는다.
+    @State private var keyRegrabTick = 0
     /// v0.3.5 (#801-5) — 밖 주소일 때 [연결 끊기] 확인 알림.
     @State private var showOutsideDisconnectConfirm = false
     /// v0.3.9 — 영상 플레이어 하단 컨트롤 바 보임/숨김. 하단바가 숨으면 접힌 사이드바의 [도구 열기] 도 같이 숨는다.
@@ -38,6 +42,22 @@ struct PlayerScreen: View {
     /// v0.3.9 — 영상 플레이어 제목 캡슐이 `≡ 메뉴` 와 겹치지 않도록 비워 둘 왼쪽 여백(메뉴 폭 + 14pt 간격).
     private var mediaHeaderLeading: CGFloat {
         12 + topMenuWidth + 14
+    }
+
+    /// v0.3.12 빌드 21 — 숨은 하드웨어 키 수신 칸이 지금 첫 응답자여야 하는지.
+    /// - 제어 모드가 켜져 있으면 입력바가 닫혀 있어도, 입력바가 떠 있어도(그 입력칸이 포커스를 못 잡았을 때)
+    ///   블루투스 키보드로 친 키가 PC로 가게 한다.
+    /// - 입력바 입력칸이 포커스를 잡았을 때·잠금모드·링크 영상 재생 중에는 물러난다.
+    private var wantsBackgroundKeyFocus: Bool {
+        guard session.controlEnabled, !session.uiLocked, !session.mediaActive else { return false }
+        if session.pcState.mode == "media" { return false }
+        if inputBarVisible && keyboardFocused { return false }
+        return true
+    }
+
+    /// 숨은 키 수신 칸에 넘기는 포커스 바인딩(값은 위 계산식을 그대로 읽고, 쓰기는 하지 않는다).
+    private var backgroundKeyFocusBinding: Binding<Bool> {
+        Binding(get: { self.wantsBackgroundKeyFocus }, set: { _ in })
     }
 
     /// v0.3.9 — 아이폰 위쪽 안전 영역(노치·다이나믹 아일랜드).
@@ -58,12 +78,25 @@ struct PlayerScreen: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
+            // v0.3.12 빌드 21 — PC 화면에서 제어 모드가 켜져 있는 동안 하드웨어(블루투스) 키보드 입력을
+            // 늘 받아 PC로 보내는 숨은 입력칸. 화면에는 보이지 않고 가상키보드도 올리지 않는다.
+            .background(
+                SystemKeyboardField(session: session, focused: backgroundKeyFocusBinding,
+                                    text: $backgroundKeyText, placeholder: "",
+                                    backgroundKeyCatcher: true, regrabTick: keyRegrabTick)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.02)
+                    .allowsHitTesting(false)
+            )
             // v0.3.3 — 잠금모드 동안에는 아래 UI·영상 표면이 어떤 터치도 받지 않는다.
             .allowsHitTesting(!session.uiLocked)
             // v0.3.4 — 글자 입력 바는 화면 아래 가운데.
             .overlay(alignment: .bottom) {
                 if inputBarVisible {
-                    KeyboardInputBar(session: session, fieldFocused: $keyboardFocused, onClose: { closeInputBar() })
+                    KeyboardInputBar(session: session, fieldFocused: $keyboardFocused,
+                                     forceVirtualKeyboardOff: keyboardAuto && !keyboardFocused,
+                                     regrabTick: keyRegrabTick,
+                                     onClose: { closeInputBar() })
                         .frame(maxWidth: usesPadSidebar ? 520 : .infinity)
                         .padding(.horizontal, 12)
                         .padding(.bottom, usesPadSidebar ? 14 : 84)
@@ -85,8 +118,12 @@ struct PlayerScreen: View {
         }
         .onChange(of: scenePhase) { phase in
             // v0.3.8 · 클로드 #837-4 — 다시 연결 중에 앱으로 돌아와도 화면이 안 꺼지게(이어지면 didOpen 이 다시 막는다).
-            if phase == .active && session.connection != nil {
-                UIApplication.shared.isIdleTimerDisabled = true
+            if phase == .active {
+                if session.connection != nil {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                }
+                // v0.3.12 빌드 21 — 다른 앱·잠금화면·주소창에 다녀와도 하드웨어 키보드 포커스를 다시 잡는다.
+                keyRegrabTick += 1
             }
         }
         .onReceive(session.$autoKeyboardShowTick) { _ in

@@ -7,12 +7,17 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 20) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 21) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.12)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.12 빌드 21 (블루투스 키보드 복구 · 미러링 진단 · 비밀 글 복사 보호 — 2027-01-01)**:
+  - **블루투스(하드웨어) 키보드가 PC 화면에서 안 쳐지던 문제 복구**: 원인은 PC 화면(원격 제어)에서 하드웨어 키를 받는 상시 첫 응답자가 없었던 것 — 입력바의 `DuckTextField`는 하단 입력바가 떠 있고 그 칸이 실제로 포커스를 잡았을 때만 키를 받았고(자동 입력바는 `GCKeyboard.coalesced` 감지가 될 때만 포커스, 바깥 탭·화면 탭에 바로 포커스 해제), 주소창은 네이티브 `TextField`라 늘 받았다. 이제 **제어 모드가 켜져 있는 동안 PC 화면에 숨은 하드웨어 키 수신 칸(`backgroundKeyCatcher`)을 항상 두어** 입력바가 닫혀 있어도(또는 입력바가 포커스를 못 잡았을 때도) 블루투스 키보드로 친 글자·조합키가 PC로 전달된다. 화면(PC 영상)을 눌러도 포커스를 잃지 않고(`keepsFocusOnOutsideTap`), 다른 글자 입력칸(사이드바 입력칸)의 포커스는 뺏지 않으며, 다른 앱·잠금화면·주소창에 다녀오면(`scenePhase == .active`) 첫 응답자를 다시 잡는다. 자동으로 뜬 입력바는 하드웨어 키보드 감지와 상관없이 가상키보드를 올리지 않고 하드웨어 키를 받으며(`forceVirtualKeyboardOff`), 실제 하드웨어 키가 한 번이라도 들어오면 `hardwareKeyboardConnected` 로 기억한다.
+  - **AirPlay 화면 미러링 4:3 원인 진단 1줄**: `연결 정보` 카드와 `화면 전환` 카드 맨 아래에 `외부 씬: 없음` / `외부 씬: connected 1920×1080 · 창 생성됨 · AirPlay·무선` 같은 실제 외부 디스플레이 씬 진단 상태를 표시한다(`UIApplication.shared.connectedScenes` 를 직접 확인 — `ExternalDisplayManager`·`ExternalDisplaySceneDelegate`·Info.plist `UIApplicationSceneManifest` 배선 점검).
+  - **비밀 글 클립보드 보호(클로드 `#871`)**: `secret == true` 인 클립보드 글을 복사할 때는 `UIPasteboard.general.setItems(..., options: [.localOnly: true, .expirationDate: +120초])` 로 이 기기에서만·2분 뒤 사라지게 복사해 같은 Apple 계정의 다른 기기(Universal Clipboard)로 퍼지지 않게 했다.
+  - 버전 `0.3.12` (빌드 `21`).
 - **v0.3.12 빌드 20 (백그라운드 AirPlay 유지 — 2026-12-31)**:
   - **잠금화면·다른 앱 전환에도 링크 영상 AirPlay 유지**: `Info.plist` 에 `UIBackgroundModes: [audio]` 를 넣고, 앱이 백그라운드로 갈 때 링크 영상(`AVPlayer`)이 재생 중이거나 AirPlay 외부 재생(`isExternalPlaybackActive`) 중이면 `AVPlayer` 를 일시정지하지 않고 `AVAudioSession`(`.playback` / `.moviePlayback`)을 잡아 둔다(임시 백그라운드 여유 시간 포함). 화면을 꺼도 TV 송출이 이어진다.
   - **다른 앱 소리·PC 화면 스트림과 분리**: 링크 영상이 없거나 일시정지 상태로 백그라운드에 가면 오디오 세션을 내려(`setActive(false, .notifyOthersOnDeactivation)`) 평소처럼 앱이 재워지고, PC 화면 실시간 소켓(WS)·소리는 백그라운드에서 계속 돌지 않는다. 링크 영상 AirPlay 유지 중에는 WS·폴링을 건드리지 않는다.

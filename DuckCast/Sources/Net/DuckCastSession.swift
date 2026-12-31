@@ -177,6 +177,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // 외부 TV 출력 / AVPlayer(HLS·파일 바로 재생)
     @Published var externalDisplayConnected = false
+    /// v0.3.12 빌드 21 — 지금 연결된 외부 디스플레이 씬 진단 1줄(연결 정보·화면 전환 카드에 표시).
+    @Published var externalSceneDiagnostic: String = "외부 씬: 없음"
     @Published var mediaActive = false
     /// v0.3.9 — 영상 표면이 “도구 사이드바를 접어 줘”라고 두드리면 오른다(레터박스 여백 탭 · 제어 꺼짐 탭).
     @Published var sidebarCollapseTick = 0
@@ -416,13 +418,31 @@ final class DuckCastSession: NSObject, ObservableObject {
             self?.refreshHardwareKeyboard()
         })
         hardwareObservers.append(center.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshHardwareKeyboard(forceDisconnected: true)
+        })
+        // v0.3.12 빌드 21 — 백그라운드에 다녀와도 블루투스 키보드 연결을 다시 본다.
+        hardwareObservers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refreshHardwareKeyboard()
         })
     }
 
-    private func refreshHardwareKeyboard() {
-        let connected = GCKeyboard.coalesced != nil
+    /// v0.3.12 빌드 21 — 하드웨어 키가 한 번이라도 실제로 들어오면 `hardwareKeySeen` 으로 기억한다.
+    /// (`GCKeyboard.coalesced` 가 블루투스 키보드를 늦게 보거나 못 잡아도 키가 쳐지게)
+    private var hardwareKeySeen = false
+
+    private func refreshHardwareKeyboard(forceDisconnected: Bool = false) {
+        if forceDisconnected { hardwareKeySeen = false }
+        let connected = GCKeyboard.coalesced != nil || hardwareKeySeen
         if hardwareKeyboardConnected != connected { hardwareKeyboardConnected = connected }
+    }
+
+    /// v0.3.12 빌드 21 — 하드웨어 키 수신 칸에서 키가 들어왔을 때 부른다.
+    func noteHardwareKeySeen() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !self.hardwareKeySeen { self.hardwareKeySeen = true }
+            if !self.hardwareKeyboardConnected { self.hardwareKeyboardConnected = true }
+        }
     }
 
     /// PC 입력칸을 눌러 받은 기존 글을 지우고 빈 입력바로 연다(수동으로 [키보드 열기] 를 눌렀을 때).
@@ -1847,11 +1867,19 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
-    /// `doc.on.doc` 복사 버튼 — 글을 받아(필요하면) `UIPasteboard.general.string` 에 넣는다.
+    /// `doc.on.doc` 복사 버튼 — 글을 받아(필요하면) 클립보드에 넣는다.
+    /// v0.3.12 빌드 21 · 클로드 #871 — `secret == true` 인 비밀 글은 이 기기 안에서만(같은 Apple 계정의 다른 기기·
+    /// Universal Clipboard 로 퍼지지 않게 `localOnly`) 복사하고 2분 뒤 저절로 사라지게 한다.
     @MainActor
     func copyClipText(_ item: PCClipTextItem) async -> Bool {
         guard let text = await clipFullText(for: item) else { return false }
-        UIPasteboard.general.string = text
+        if item.secret {
+            UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]],
+                                          options: [.localOnly: true,
+                                                    .expirationDate: Date().addingTimeInterval(120)])
+        } else {
+            UIPasteboard.general.string = text
+        }
         return true
     }
 
@@ -2463,6 +2491,11 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     func refreshExternalDisplay() {
         externalDisplay.refresh()
+    }
+
+    /// v0.3.12 빌드 21 — 외부 디스플레이 씬 진단 1줄을 받는다(`ExternalDisplayManager`).
+    func updateExternalSceneDiagnostic(_ text: String) {
+        if externalSceneDiagnostic != text { externalSceneDiagnostic = text }
     }
 
     // MARK: - 조작 감지(저지연)
