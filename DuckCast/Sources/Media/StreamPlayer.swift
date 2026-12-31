@@ -300,7 +300,8 @@ final class StreamPlayer {
         recentAudio.removeAll()
         audioRenderer.flush()
         if audioAttached {
-            synchronizer.removeRenderer(audioRenderer)
+            // v0.3.11 — `.invalid` = 바로 뗀다(다음 소리까지 기다리지 않는다).
+            synchronizer.removeRenderer(audioRenderer, at: .invalid, completionHandler: nil)
             audioAttached = false
         }
     }
