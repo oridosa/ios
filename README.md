@@ -7,12 +7,20 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.10 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.11 |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.10)
+## DuckCast iOS/iPadOS 수신기 (v0.3.11)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.11 빌드 17 (실기 피드백 2026-12-31 · 클로드 #854/#856)**:
+  - **AirPlay 링크 재생 '음악 재생'(00:00 / -00:00) 오인식**: `AVAudioSession` 카테고리에서 오디오 전용 옵션 `.allowAirPlay` 제거(`options: []`), 링크 영상 재생 시작 때도 같은 영화 재생 세션으로 맞춤(`MediaPlayerController`). 재생 중인 영상을 `MPNowPlayingInfoCenter`(영상 종류·제목·시간·재생 상태)와 `MPRemoteCommandCenter`(재생/일시정지/위치 이동)에 등록해 AirPlay 팝업이 `재생 중이 아님`이 아니라 실제 영상으로 인식하고 비디오 AirPlay 로 송출.
+  - **링크 재생 화면 바깥 테두리 탭 → 도구 가리기**: 영상 원본 크기(`AVPlayerItem.presentationSize`)로 레터박스 검은 여백을 계산해, 바깥 여백을 누르면 PC 화면 모드처럼 도구(사이드바)를 접는다. 재생 컨트롤 바 버튼은 그대로 동작.
+  - **즉각 모드 소리 빼기(무음 저지연)**: 즉각 모드(`mode == .instant`)에서는 오디오 렌더러를 시계에서 떼고 오디오 조각을 아예 만들지 않는다(디코딩·버퍼·시계 동기화 스킵). 목표 버퍼를 그림 간격+8ms(60fps 약 25ms)로, 최대 앞섬 40ms · 건너뛰기 데드밴드 15ms · 재출발 여유 25ms(2초 안 두 번째 멈춤) · 최소 재생 0.4초 · 확인 주기 8ms 로 조였다. 늦게 온 그림은 `DisplayImmediately` 로 바로 표시하고, `/ws` 에 `&audio=0` 확장 파라미터를 열어 둠. 부드러운 모드는 소리·품질 그대로.
+  - **소켓 이중 열림(#856)**: 받기 성공 때마다 `self.wsTask` 로 다시 받기를 걸어, 소켓을 갈아탄 뒤 늦게 온 옛 소켓 메시지가 새 소켓 위에 받기를 하나 더 거는 이중 수신을 막았다(받은 `task` 를 명시적으로 넘기고 옛 소켓 메시지는 버림). `startConnection` 안에서 상태 반영이 소켓을 한 번 열고 바로 뒤 `openSocket` 이 또 여는 이중 열림도 제거.
+  - **클로드 `#854`**: ① 전체 화면 복귀 후 `vod` 가 없는 생방송 링크를 틀면 `vodGeneration < 0` 으로 계속 버리던 문제 — `vod` 가 없을 때는 `/state` 맨 바깥 `generation` 으로 비교 ② PC 앱 재시작으로 `generation` 이 0 부터 다시 시작할 때를 감지하고 `hardReconnect`·자동 재연결(`reconnectAttempt > 0`)에서도 `screenSwitchGeneration` 가드를 확실히 초기화.
+  - **링크 재생 → PC 화면 복귀 시 제어 모드 꺼짐**: 링크 재생에 들어갈 때 켜져 있던 제어 모드를 기억(`mediaControlWanted`)했다가 `media → screen` 복귀 때 PC 가 잠그지 않은 한(`!controlLocked`) 자동으로 유지·복원.
+  - 버전 `0.3.11` (빌드 `17`).
 - **v0.3.10 빌드 16 (실기 피드백 2026-12-31 · 클로드 #846)**:
   - **AirPlay TV '음악 재생' 오인식 · 무한 버퍼링**: `AirPlayButton` 의 `prioritizesVideoDevices` 를 영상(TV 화면) 우선 `true` 로(소리 전용은 인자로 `false`), `AVPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true` · `AVAudioSession` `.playback` / `.moviePlayback` / `.allowAirPlay` 유지.
   - **입력칸을 누르면 접어 둔 도구상자가 튀어나오던 문제**: PC 의 `{"typing":true}` 신호로 사이드바를 자동으로 다시 펴던 코드를 제거(아래 입력바만 띄운다). 테두리 탭으로 접기는 그대로.

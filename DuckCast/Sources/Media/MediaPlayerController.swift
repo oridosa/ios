@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Combine
 import UIKit
+import MediaPlayer
 
 /// AVPlayer 로 바로 트는 영상 두 가지를 다룬다.
 /// - PC 가 영상 링크를 재생 중일 때의 HLS(`/state.vod.hls`) — AVPlayer 가 원본 비율로, AirPlay 로 TV 출력.
@@ -29,6 +30,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
     @Published var isExternalPlaybackActive = false
     /// v0.3.10 — 재생바(시크바)에 표시할 미리 받아 둔(버퍼) 구간. 표시 시간(전체 기준, 초).
     @Published var bufferedRanges: [ClosedRange<Double>] = []
+    /// v0.3.11 — 지금 트는 영상의 원본 크기(`AVPlayerItem.presentationSize`). 링크 재생 화면에서
+    /// 영상 바깥 검은 여백(레터박스)을 누르면 도구(사이드바)를 접는 데 쓴다.
+    @Published var videoSize: CGSize = .zero
     /// v0.3.3 · PC v0.10.2 — 조각 0초가 원본의 몇 초인지(`/state.vod.start`).
     @Published var startOffset: Double = 0
     /// 만들어 둔 조각 길이(`/state.vod.media`). 이 너머로 시크할 때는 PC 에 다시 요청한다.
@@ -68,6 +72,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
     // MARK: - v0.3.10 — 버퍼 구간 · 재생 정체(스톨) 자동 복구
     /// 재생바에 미리 받아 둔 구간을 그리려고 `AVPlayerItem.loadedTimeRanges` 를 지켜본다.
     private var loadedRangesObservation: NSKeyValueObservation?
+    private var presentationSizeObservation: NSKeyValueObservation?
     private var stalledObserver: NSObjectProtocol?
     /// 사용자가 재생을 원하는 상태인지(일시정지·끝남·실패와 구분).
     private var wantsPlayback = false
@@ -88,9 +93,107 @@ final class MediaPlayerController: NSObject, ObservableObject {
     /// 그동안은 스톨 자동 복구(포기·다시 열기)를 멈추고 새 hls 주소가 오길 기다린다.
     private(set) var mending = false
 
+    // MARK: - v0.3.11 — 시스템 '지금 재생 중'(MPNowPlayingInfoCenter) · 리모컨 명령
+    /// v0.3.11 — AirPlay 팝업 맨 위에 '재생 중이 아님'으로 뜨던 문제.
+    /// AVPlayerLayer 로 직접 그리면 iOS 가 '지금 재생 중' 정보를 모른 채 남아, AirPlay 를 고르면
+    /// 영상이 아니라 시스템 소리 출력만 TV 로 보내졌다(TV 가 거대한 🎵 로 대기).
+    /// 재생 중인 영상의 제목·시간·상태를 '지금 재생 중'에 등록해 AirPlay 팝업이 실제 영상으로 인식하게 한다.
+    private var lastNowPlayingAt = Date.distantPast
+    private var lastNowPlayingKey = ""
+
     override init() {
         super.init()
+        installRemoteCommands()
         installPlayer()
+    }
+
+    private func installRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { self?.remotePlay() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { self?.remotePause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.togglePlay()
+                self?.publishNowPlaying(force: true)
+            }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self = self, let change = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            DispatchQueue.main.async { self.seek(to: change.positionTime) }
+            return .success
+        }
+    }
+
+    private func remotePlay() {
+        guard player.currentItem != nil else { return }
+        wantsPlayback = true
+        lastProgressAt = Date()
+        stalledNoticeAt = nil
+        player.play()
+        publishNowPlaying(force: true)
+    }
+
+    private func remotePause() {
+        wantsPlayback = false
+        player.pause()
+        publishNowPlaying(force: true)
+    }
+
+    /// `MPNowPlayingInfoCenter` 에 지금 재생 중인 영상(영상 종류·제목·시간·재생 상태)을 알린다.
+    /// `force` 가 아니면 0.9초에 한 번, 값이 바뀔 때만 쓴다.
+    private func publishNowPlaying(force: Bool = false) {
+        if !isActive {
+            if force || lastNowPlayingKey != "clear" {
+                lastNowPlayingKey = "clear"
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                MPNowPlayingInfoCenter.default().playbackState = .stopped
+            }
+            return
+        }
+        let now = Date()
+        if !force, now.timeIntervalSince(lastNowPlayingAt) < 0.9 { return }
+        lastNowPlayingAt = now
+        let playing = player.timeControlStatus == .playing
+            || (wantsPlayback && player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        let key = "\(title)|\(Int(displayTime))|\(playing)"
+        if !force, key == lastNowPlayingKey { return }
+        lastNowPlayingKey = key
+        var info: [String: Any] = [:]
+        info[MPMediaItemPropertyTitle] = title.isEmpty ? "DuckCast 영상" : title
+        info[MPMediaItemPropertyArtist] = "DuckCast"
+        // 영상 종류로 등록해야 AirPlay 팝업·제어센터가 '영상 재생 중'으로 보여 준다.
+        info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.video.rawValue
+        info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = displayTime
+        if displayDuration > 0.1 { info[MPMediaItemPropertyPlaybackDuration] = displayDuration }
+        if !isHLS { info[MPNowPlayingInfoPropertyIsLiveStream] = true }
+        if let url = hlsURL { info[MPNowPlayingInfoPropertyAssetURL] = url.absoluteString }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+    }
+
+    /// v0.3.11 — 링크 영상 재생에 맞는 오디오 세션(영화 재생 · AirPlay 옵션 없음).
+    /// `DuckCastSession.configureAudioSession()` 과 같은 값으로 맞춰 서로 덮어쓰지 않게 한다.
+    /// 특히 `.allowAirPlay` 를 빼서 시스템 소리 출력이 AirPlay 로 새어 TV 가 '음악 재생'으로 보는 일을 막는다.
+    private func activatePlaybackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || session.mode != .moviePlayback {
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+        }
+        try? session.setActive(true)
     }
 
     deinit {
@@ -139,10 +242,16 @@ final class MediaPlayerController: NSObject, ObservableObject {
             self.refreshBufferedRanges(self.player.currentItem)
             self.playbackAhead = self.computeAhead()
             self.checkForStall()
+            if let size = self.player.currentItem?.presentationSize, size.width > 1, size.height > 1,
+               self.videoSize != size {
+                self.videoSize = size
+            }
+            self.publishNowPlaying()
         }
         timeControlObservation = next.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] player, _ in
             DispatchQueue.main.async {
                 self?.isPlaying = player.timeControlStatus == .playing
+                self?.publishNowPlaying(force: true)
             }
         }
         externalPlaybackObservation = next.observe(\.isExternalPlaybackActive, options: [.new, .initial]) { [weak self] player, _ in
@@ -192,6 +301,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
         statusObservation = nil
         loadedRangesObservation?.invalidate()
         loadedRangesObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
     }
 
     /// v0.3.10 — `loadedTimeRanges` → 표시 시간(전체 기준)의 버퍼 구간으로 바꿔 재생바에 알린다.
@@ -263,6 +374,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
         detachObservers()
         retryWork?.cancel()
         retryWork = nil
+        // v0.3.11 — 링크 영상 재생 전에 영화 재생 세션으로 맞춘다(소리 출력이 AirPlay 로 새지 않게).
+        activatePlaybackAudioSession()
         self.title = title
         self.isActive = true
         self.isHLS = hls
@@ -298,6 +411,15 @@ final class MediaPlayerController: NSObject, ObservableObject {
         loadedRangesObservation = item.observe(\.loadedTimeRanges, options: [.new, .initial]) { [weak self] item, _ in
             DispatchQueue.main.async { self?.refreshBufferedRanges(item) }
         }
+        // v0.3.11 — 영상 원본 크기(레터박스 여백 판정용).
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] item, _ in
+            let size = item.presentationSize
+            guard size.width > 1, size.height > 1 else { return }
+            DispatchQueue.main.async {
+                guard let self = self, self.videoSize != size else { return }
+                self.videoSize = size
+            }
+        }
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -323,6 +445,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
         }
         player.replaceCurrentItem(with: item)
         player.play()
+        // v0.3.11 — AirPlay 팝업이 '재생 중이 아님'이 아니라 이 영상을 재생 중으로 알게 한다.
+        publishNowPlaying(force: true)
     }
 
     // MARK: - v0.3.8 — 실패한 영상: 두 번까지 스스로 재시도 · 친근한 문구 · [다시 시도]
@@ -383,6 +507,11 @@ final class MediaPlayerController: NSObject, ObservableObject {
             let ns = error as NSError
             if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut {
                 if isExternalPlaybackActive {
+                    // v0.3.11 — TV 가 밖 주소(trycloudflare)로는 PC 영상을 받기 어렵다 — 집 안(같은 와이파이) 주소로 붙자고 안내.
+                    let host = (hlsURL?.host ?? "").lowercased()
+                    if host.hasSuffix("trycloudflare.com") {
+                        return "TV(AirPlay)가 밖 주소로 영상을 받지 못했어요(시간 초과). 집 안에서는 같은 와이파이의 집 주소로 연결하면 TV 가 PC 에서 바로 받아요."
+                    }
                     return "TV(AirPlay)가 PC의 영상 주소에서 받지 못했어요(시간 초과). 아이패드와 TV가 같은 와이파이인지, PC 방화벽에서 영상 포트를 열어 두었는지 확인해 주세요."
                 }
                 return "PC의 영상 주소에서 받지 못했어요(시간 초과). 같은 와이파이인지, PC 덕캐스트가 링크 영상을 보내고 있는지 확인해 주세요."
@@ -504,6 +633,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
         mediaSpan = 0
         totalDuration = 0
         pendingStartSeek = nil
+        videoSize = .zero
+        // v0.3.11 — 영상이 끝나면 '지금 재생 중'에서 치운다.
+        publishNowPlaying(force: true)
     }
 
     /// v0.3.8 — [새로고침]·[다시 연결] 때. 앱을 껐다 켠 것과 같게 AVPlayer 자체를 새로 만들고
@@ -529,6 +661,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
             stalledNoticeAt = nil
             player.play()
         }
+        publishNowPlaying(force: true)
     }
 
     func seek(to seconds: Double) {

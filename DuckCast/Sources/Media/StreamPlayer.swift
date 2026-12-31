@@ -12,6 +12,8 @@ import UIKit
 /// - 즉각(instant): PC 가 밀리면 옛 조각을 버리고 다음 키프레임부터 준다.
 ///   v0.3.6 (#807) — 목표를 그림 간격(fps) + 20ms(적어도 30ms)로 줄이고, 한도는 목표 + 50ms,
 ///   최대 앞섬은 80ms 로 낮춰 밀리면 바로 최신 프레임으로 건너뛴다. 부드러운 모드 값은 그대로 둔다.
+///   v0.3.11 — **소리 없이 영상만**(무음 저지연): 오디오 렌더러를 시계에서 떼고 오디오 조각을 아예 만들지 않는다.
+///   목표·한도·건너뛰기 기준을 더 조여 60fps 약 25ms · 30fps 약 41ms 로 당겼다(집 안 LAN).
 enum StreamMode: String, CaseIterable, Identifiable {
     case smooth
     case instant
@@ -35,29 +37,31 @@ enum StreamMode: String, CaseIterable, Identifiable {
     static let smoothMaxLeadUS: Int64 = 2_000_000
 
     // 즉각 모드 — PC 송출 fps(`/state.screen.fps`)로 그림 간격을 계산한다(모르면 60fps).
-    /// 즉각 모드 목표(µs): `max(30_000, frameIntervalUS + 20_000)` — 60fps 36.7ms · 30fps 53.3ms · 15fps 86.7ms.
+    /// v0.3.11 — 즉각 모드는 소리를 빼고(무음 저지연) 그림 간격 + 8ms(적어도 15ms)만 모은다.
+    /// 60fps 약 25ms · 30fps 약 41ms · 15fps 약 75ms. (v0.3.10: 그림 간격 + 20ms → 60fps 37ms)
     static func instantTargetUS(fps: Int) -> Int64 {
         let clamped = max(1, min(120, fps))
-        return max(30_000, 1_000_000 / Int64(clamped) + 20_000)
+        return max(15_000, 1_000_000 / Int64(clamped) + 8_000)
     }
 
-    /// 즉각 모드 한도(µs): 목표 + 50ms.
+    /// 즉각 모드 한도(µs): 목표 + 30ms. (v0.3.10: +50ms)
     static func instantMaxTargetUS(fps: Int) -> Int64 {
-        instantTargetUS(fps: fps) + 50_000
+        instantTargetUS(fps: fps) + 30_000
     }
 
-    /// 즉각 모드 최대 앞섬(µs): 80ms — 넘으면 바로 최신 쪽으로 건너뛴다.
-    static let instantMaxLeadUS: Int64 = 80_000
+    /// 즉각 모드 최대 앞섬(µs): 40ms — 넘으면 바로 최신 쪽으로 건너뛴다. (v0.3.10: 80ms)
+    static let instantMaxLeadUS: Int64 = 40_000
 
     // v0.3.9 — 즉각 모드 `rate_changes` 폭주 방지(실기 diag.json: 2분에 1,229회, buffer 36ms / target 37ms).
-    /// 다시 출발할 때 목표에 더해 두는 여유(µs) — 37→77ms. 멈칫 뒤 곧바로 다시 멈추는 핑퐁을 줄인다.
-    static let instantResumeMarginUS: Int64 = 40_000
-    /// 출발한 뒤 이만큼(0.9초)은 버퍼가 얇아져도 시계를 세우지 않는다(정말 바닥났을 때만 세운다).
-    static let instantMinPlayUS: Int64 = 900_000
-    /// 최신 쪽으로 건너뛰기(시계 옮기기)의 데드밴드(µs) — 목표+최대앞섬+30ms 를 넘을 때만.
-    static let instantSkipBandUS: Int64 = 30_000
-    /// 건너뛰기는 마지막 배율 변경 뒤 이만큼(0.5초) 지나야 한다.
-    static let instantSkipCooldown: TimeInterval = 0.5
+    // v0.3.11 — 소리를 뺐으니 배율 변경이 가볍다. 최소 안전선만 남기고 촘촘하게 줄였다.
+    /// 다시 출발할 때 목표에 더해 두는 여유(µs) — 2초 안에 두 번째 멈춤이 왔을 때만. (v0.3.10: 40ms)
+    static let instantResumeMarginUS: Int64 = 25_000
+    /// 출발한 뒤 이만큼(0.4초)은 버퍼가 얇아져도 시계를 세우지 않는다(정말 바닥났을 때만 세운다). (v0.3.10: 0.9초)
+    static let instantMinPlayUS: Int64 = 400_000
+    /// 최신 쪽으로 건너뛰기(시계 옮기기)의 데드밴드(µs) — 목표+최대앞섬+15ms 를 넘을 때만. (v0.3.10: 30ms)
+    static let instantSkipBandUS: Int64 = 15_000
+    /// 건너뛰기는 마지막 배율 변경 뒤 이만큼(0.25초) 지나야 한다. (v0.3.10: 0.5초)
+    static let instantSkipCooldown: TimeInterval = 0.25
 
     // v0.3.9 · 클로드 #842 — 밖(터널) 연결일 때 즉각 모드 여유(집 안 LAN 저지연 값은 그대로).
     /// 밖에서 목표 버퍼에 더하는 값(µs): 60fps 37→117ms.
@@ -93,6 +97,8 @@ final class StreamPlayer {
 
     private let audioRenderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
+    /// v0.3.11 — 지금 소리 렌더러가 시계에 붙어 있는지(즉각 모드에서는 떼어 낸다).
+    private var audioAttached = true
     private let renderQueue = DispatchQueue(label: "duckcast.render", qos: .userInteractive)
     private let parser = FragmentedMP4Parser()
 
@@ -263,21 +269,49 @@ final class StreamPlayer {
     }
 
     /// v0.3.4 — 부드러운/즉각 모드. 목표 버퍼를 바꾸고 다음 조각부터 그 목표로 모은다.
+    /// v0.3.11 — 즉각 모드는 소리 렌더러를 시계에서 떼고(무음 저지연) 확인 주기도 8ms 로 좁힌다.
     func setMode(_ newMode: StreamMode) {
         renderQueue.async { [weak self] in
             guard let self = self, self.mode != newMode else { return }
             self.mode = newMode
-            let floor = self.targetFloorUS
-            let ceil = self.targetCeilUS
             if newMode == .instant {
                 // 즉각 모드로 바꾸면 부드러운 모드에서 오른 목표를 버리고 바로 최저 목표에서 시작한다.
-                self.steadyTargetUS = floor
+                // 소리는 아예 렌더링하지 않는다(오디오 디코딩·버퍼·시계 동기화 전부 스킵).
+                self.detachAudioLocked()
+                self.steadyTargetUS = self.targetFloorUS
+                self.currentTargetUS = self.targetFloorUS
             } else {
-                self.steadyTargetUS = min(ceil, max(floor, self.steadyTargetUS))
+                self.attachAudioLocked()
+                self.steadyTargetUS = min(self.targetCeilUS, max(self.targetFloorUS, self.steadyTargetUS))
+                self.currentTargetUS = min(self.targetCeilUS, max(self.targetFloorUS, self.currentTargetUS))
             }
-            self.currentTargetUS = floor
             self.lastUnderrunAt = CACurrentMediaTime()
+            self.scheduleCheckTimer()
         }
+    }
+
+    /// v0.3.11 — 즉각 모드: 소리 렌더러를 시계에서 떼고 쌓여 있던 소리를 모두 버린다(무음 저지연).
+    private func detachAudioLocked() {
+        if audioPolling {
+            audioPolling = false
+            audioRenderer.stopRequestingMediaData()
+        }
+        audioQueue.removeAll()
+        recentAudio.removeAll()
+        audioRenderer.flush()
+        if audioAttached {
+            synchronizer.removeRenderer(audioRenderer)
+            audioAttached = false
+        }
+    }
+
+    /// 부드러운 모드: 소리 렌더러를 다시 시계에 붙인다(소리·품질은 예전 그대로).
+    private func attachAudioLocked() {
+        if !audioAttached {
+            synchronizer.addRenderer(audioRenderer)
+            audioAttached = true
+        }
+        audioRenderer.isMuted = userMuted || mediaMuted
     }
 
     /// v0.3.6 (#807) — PC 송출 fps(`/state.screen.fps`)에 맞춰 즉각 모드 목표를 다시 잡는다.
@@ -468,7 +502,7 @@ final class StreamPlayer {
         underrunTimes.removeAll()
         smoothOverSince = nil
         displayLayer.flush()
-        audioRenderer.flush()
+        if audioAttached { audioRenderer.flush() }
         changeRate(0.0, time: .zero)
     }
 
@@ -517,6 +551,8 @@ final class StreamPlayer {
                     noteBuffered(ptsUS: pts, durationUS: sample.durationUS)
                 }
             } else {
+                // v0.3.11 — 즉각 모드는 소리를 아예 만들지 않는다(무음 저지연 — 디코딩·버퍼·시계 동기화 스킵).
+                if mode == .instant { continue }
                 // 첫 키프레임보다 먼저 온 소리는 버린다(영상·소리 시작 시각을 맞추기 위해).
                 if waitingForKeyframe { continue }
                 if let buffer = makeSampleBuffer(sample: sample, ptsUS: pts, dtsUS: dts) {
@@ -606,14 +642,22 @@ final class StreamPlayer {
 
     private func startCheckTimer() {
         let timer = DispatchSource.makeTimerSource(queue: renderQueue)
-        timer.schedule(deadline: .now() + .milliseconds(25),
-                       repeating: .milliseconds(25),
-                       leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             self?.checkPlayback()
         }
         timer.resume()
         checkTimer = timer
+        scheduleCheckTimer()
+    }
+
+    /// v0.3.11 — 즉각 모드는 8ms 마다(복귀 반응 25ms→8ms), 부드러운 모드는 예전처럼 25ms 마다 확인한다.
+    private func scheduleCheckTimer() {
+        guard let timer = checkTimer else { return }
+        let ms = mode == .instant ? 8 : 25
+        let leeway = mode == .instant ? 1 : 5
+        timer.schedule(deadline: .now() + .milliseconds(ms),
+                       repeating: .milliseconds(ms),
+                       leeway: .milliseconds(leeway))
     }
 
     /// v0.3.4 — 시계 배율은 처음 출발·멈춤·건너뛰기 때만 바꾼다(평소에는 1.0 그대로).
@@ -657,7 +701,8 @@ final class StreamPlayer {
         publishBufferStats(targetUS: target)
 
         // 소리 렌더러가 망가졌으면 여기서 바로 되살린다(콜백이 언제 올지 기다리지 않는다).
-        recoverAudioIfNeeded()
+        // v0.3.11 — 즉각 모드는 소리 렌더러를 떼어 두었으니 건드리지 않는다.
+        if mode != .instant && audioAttached { recoverAudioIfNeeded() }
 
         switch playbackState {
         case .idle:
@@ -782,10 +827,17 @@ final class StreamPlayer {
             recoverVideo()
         }
         let clockNow = clockUS()
+        let instant = mode == .instant
+        // v0.3.11 — 즉각 모드는 시계보다 40ms 넘게 지난 옛 그림은 버려 최신 그림만 그린다(부드러운 모드는 120ms).
+        let staleWindow: Int64 = instant ? 40_000 : 120_000
         while displayLayer.isReadyForMoreMediaData, !videoQueue.isEmpty {
             let buffer = videoQueue.removeFirst()
             // v0.3.10 — 재생 중 시계보다 한참 지난(밀린) 프레임은 그리지 않고 버린다(쌓여 점점 버벅이는 것 방지).
-            if playbackState == .playing, bufferEndUS(buffer) < clockNow - 120_000 { continue }
+            if playbackState == .playing, bufferEndUS(buffer) < clockNow - staleWindow { continue }
+            // v0.3.11 — 즉각 모드: 표시 시각이 이미 지난 그림은 시계를 기다리지 않고 바로 띄운다(low-latency).
+            if instant, playbackState == .playing, bufferStartUS(buffer) <= clockNow {
+                markDisplayImmediately(buffer)
+            }
             // v0.3.7 — 숨겨 뒀던 화면 레이어는 다음 새 그림이 들어올 때 다시 보인다.
             showDisplayIfNeededLocked()
             displayLayer.enqueue(buffer)
@@ -822,6 +874,7 @@ final class StreamPlayer {
 
     /// 소리 렌더러가 망가졌을 때: 비우고 다음 소리부터 다시 받는다(영상 시계는 그대로).
     private func recoverAudioIfNeeded() {
+        guard mode != .instant, audioAttached else { return }
         guard audioRenderer.status == .failed else { return }
         if audioPolling {
             audioPolling = false
@@ -835,7 +888,7 @@ final class StreamPlayer {
     /// 쌓여 있던 옛 소리를 버리고 다음 소리부터 새 장치로 채운다(영상 시계는 그대로).
     func recoverAudio() {
         renderQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.mode != .instant, self.audioAttached else { return }
             if self.audioPolling {
                 self.audioPolling = false
                 self.audioRenderer.stopRequestingMediaData()
@@ -854,6 +907,7 @@ final class StreamPlayer {
     /// 그냥 비우기만 하면 담아 둔 만큼(수백 ms) 소리가 비므로, 최근 1초 남짓 들고 있던 조각 가운데
     /// 지금 시계 이후의 것을 다시 넣고 이어서 보낸다(PC v0.10.3 · 클로드 #767).
     private func handleAudioFlushed() {
+        guard mode != .instant, audioAttached else { return }
         flushCount += 1
         if audioPolling {
             audioPolling = false
@@ -887,6 +941,7 @@ final class StreamPlayer {
     }
 
     private func pumpAudio() {
+        guard mode != .instant, audioAttached else { return }
         drainAudio()
         guard !audioQueue.isEmpty, !audioPolling, !audioRenderer.isReadyForMoreMediaData else { return }
         audioPolling = true
@@ -901,6 +956,7 @@ final class StreamPlayer {
     }
 
     private func drainAudio() {
+        guard mode != .instant else { return }
         if audioRenderer.status == .failed {
             recoverAudioIfNeeded()
             return
@@ -1003,6 +1059,18 @@ final class StreamPlayer {
         let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
         CFDictionarySetValue(dictionary,
                              Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+    }
+
+    /// v0.3.11 — 표시 시각이 이미 지난 그림을 시계를 기다리지 않고 바로 띄우게 표시한다(즉각 모드 low-latency).
+    private func markDisplayImmediately(_ sampleBuffer: CMSampleBuffer) {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+              CFArrayGetCount(attachments) > 0 else {
+            return
+        }
+        let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+        CFDictionarySetValue(dictionary,
+                             Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                              Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
     }
 }

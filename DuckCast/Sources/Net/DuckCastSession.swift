@@ -209,6 +209,10 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var screenSwitchGeneration: Int?
     /// v0.3.10 · 규격 나 — `vod.mending` 이 켜진 순간에만 안내를 한 번 띄운다.
     private var lastVodMending = false
+    /// v0.3.11 · 클로드 #854 — `/state` 맨 바깥 `generation` 의 마지막 값. PC 앱이 다시 켜져 0 부터 다시 시작하는 것을 감지한다.
+    private var lastStateGeneration = -1
+    /// v0.3.11 — 링크 재생(media)에 들어갈 때 켜져 있던 제어 모드를 기억했다가 화면 모드로 돌아오면 되살린다.
+    private var mediaControlWanted = false
     private var bag = Set<AnyCancellable>()
     private var lastVodGeneration = -1
     private var hlsSuppressedURL: String?
@@ -433,6 +437,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.controlStatusText = nil
         self.rightClickMode = false
         self.uiLocked = false
+        self.mediaControlWanted = false
+        self.lastStateGeneration = -1
         self.clipItems = []
         self.clipOn = false
         self.clipLoaded = false
@@ -536,6 +542,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlStatusText = nil
         rightClickMode = false
         uiLocked = false
+        mediaControlWanted = false
+        lastStateGeneration = -1
         clipItems = []
         clipOn = false
         clipLoaded = false
@@ -635,6 +643,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         mediaPlayer.hardReset()
         player.reset()
         pageId = DuckConnection.makePageId()
+        // v0.3.11 — 새로고침(앱 재실행 수준)에서는 화면 전환 가드도 확실히 푼다(클로드 #854).
+        screenSwitchGeneration = nil
+        lastStateGeneration = -1
         touchFrameClock()
     }
 
@@ -730,7 +741,10 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
+            // v0.3.11 — `.allowAirPlay` 를 뺐다(옵션 없음). 이 옵션이 있으면 AirPlay 를 고를 때 영상이 아니라
+            // 시스템 소리 출력만 TV 로 보내져 LG TV 가 거대한 🎵(00:00 / -00:00)로 대기했다(IMG_2548·2549).
+            // 링크 영상의 AirPlay 는 AVPlayer 외부 재생(`allowsExternalPlayback`)이 맡는다.
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {
             // 소리 설정 실패는 조용히 넘어간다(영상은 계속).
@@ -773,7 +787,14 @@ final class DuckCastSession: NSObject, ObservableObject {
                 self.token = token
                 if connection.isOutside { self.connection?.token = token }
                 self.cancelDelayedClearDisplay()
-                self.applyState(state)
+                // v0.3.11 — 자동 재연결(PC 앱 재시작 포함)에서도 화면 전환 가드를 확실히 푼다(클로드 #854).
+                // PC 가 다시 켜지면 generation 이 0 부터 다시 시작해 옛 가드가 새 영상을 계속 막는다.
+                if self.reconnectAttempt > 0 {
+                    self.screenSwitchGeneration = nil
+                    self.lastStateGeneration = -1
+                }
+                // v0.3.11 — 바로 뒤에 openSocket 이 이어지므로 여기서 소켓을 두 번 열지 않는다(0초 닫음 → restart 이중 열림 방지).
+                self.applyState(state, allowSocketReopen: false)
                 let why = self.reconnectAttempt > 0 ? "retry" : self.connectWhy
                 self.openSocket(connection: self.connection ?? connection, token: token, why: why)
             }
@@ -915,6 +936,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         reconnectScheduled = false
         reconnectGeneration += 1
         restoreControlWanted = false
+        mediaControlWanted = false
         // v0.3.7 빌드 13 · 클로드 #827 — 실패 처리로 시도 번호를 올려, 늦게 끝난 startConnection 이 이어지지 않게 한다.
         connectionGeneration += 1
         cancelConnectTimeout()
@@ -946,7 +968,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         statsSendInFlight = false
         // v0.3.4 · PC v0.10.3 — `/state.api.modes == 1` 이면 보는 기기가 고른 모드를 싣는다.
         let modeParam = pcState.hasStreamModes ? streamMode.rawValue : nil
-        guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam, why: why) else {
+        // v0.3.11 — 즉각 모드는 소리 없이 영상만(무음 저지연). PC 가 나중에 `&audio=0` 을 지원하면 오디오 믹싱까지
+        // 덜 수 있게 파라미터 확장만 열어 둔다(모르는 PC 는 그냥 무시한다).
+        let audioParam: Bool? = (modeParam != nil && streamMode == .instant) ? false : nil
+        guard let url = connection.webSocketURL(page: pageId, token: token, mode: modeParam, why: why,
+                                                 audio: audioParam) else {
             fail("주소를 만들지 못했어요.")
             return
         }
@@ -974,13 +1000,18 @@ final class DuckCastSession: NSObject, ObservableObject {
         task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task
         task.resume()
-        receiveNext()
+        receiveNext(task)
     }
 
-    private func receiveNext() {
-        guard let task = wsTask else { return }
+    /// v0.3.11 — `task` 를 명시적으로 받는다. 예전에는 받기 성공 때마다 `self.wsTask`(지금 소켓)로 다시 받기를 걸어,
+    /// 소켓을 갈아탄 뒤 늦게 도착한 옛 소켓의 성공 메시지가 새 소켓 위에 받기를 하나 더 걸었다(두 겹으로 읽힘).
+    /// 그 이중 수신이 `start`·`frames` 직후 0초 닫힘 → `restart` 재오픈(#856)의 원인이었다.
+    private func receiveNext(_ task: URLSessionWebSocketTask? = nil) {
+        guard let task = task ?? wsTask else { return }
         task.receive { [weak self] result in
             guard let self = self else { return }
+            // 이미 새 소켓으로 갈아탄 뒤 늦게 도착한 옛 소켓 메시지는 버린다.
+            guard self.wsTask === task else { return }
             switch result {
             case .success(let message):
                 switch message {
@@ -1001,7 +1032,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                 @unknown default:
                     break
                 }
-                self.receiveNext()
+                self.receiveNext(task)
             case .failure:
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.wsTask === task else { return }
@@ -1288,12 +1319,14 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     /// `/state` → 앱 상태로 옮기고, PC 가 제어 허락을 거둬 간 순간이면 앱 토글도 끈다(v0.3.1 · 클로드 #714).
-    private func setPCState(_ state: PCState) {
+    /// v0.3.11 — `fromMedia`: 링크 재생(media)에서 화면(screen)으로 막 돌아온 상태다.
+    /// 이때 PC 가 잠시 `allowed = false` 로 보내도 제어 모드를 끄지 않고(곧 `restoreControlAfterMedia` 가 되살린다).
+    private func setPCState(_ state: PCState, fromMedia: Bool = false) {
         let wasAllowed = pcState.controlAllowed
         pcState = state
         // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
         // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
-        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" {
+        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia {
             autoDisableControlAfterPCRevoked()
         }
     }
@@ -1307,6 +1340,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlStatusText = nil
         controlEnabled = false
         restoreControlWanted = false
+        mediaControlWanted = false
         if wasOn {
             showNotice("PC에서 제어를 꺼서 제어 모드를 껐어요")
         }
@@ -1323,6 +1357,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         guard restoreControlWanted, !intentionalDisconnect, connection != nil else { return }
         if state.controlLocked {
             restoreControlWanted = false
+            mediaControlWanted = false
             if controlEnabled { controlEnabled = false }
             showNotice("PC에서 제어를 꺼 두어 제어 모드를 되살리지 못했어요")
             return
@@ -1347,20 +1382,64 @@ final class DuckCastSession: NSObject, ObservableObject {
         startControlAuthFlow()
     }
 
-    private func applyState(_ state: PCState) {
+    /// v0.3.11 — 링크 재생(media) → PC 화면(screen) 복귀 때 제어 모드를 유지·복원한다.
+    /// - PC 가 명시적으로 잠근 경우(`controlLocked`)에는 되살리지 않는다.
+    /// - PC 가 이미 허락했으면(`controlAllowed`) 토글만 다시 켠다.
+    /// - 아직 허락이 안 내려왔으면(전환 직후) 같은 기기 증명(`startControlAuthFlow`)으로 다시 켠다.
+    ///   (PC 가 실제로 꺼 두었으면 PC 가 거절하고 안내만 뜬다.)
+    private func restoreControlAfterMedia(_ state: PCState) {
+        guard mediaControlWanted else { return }
+        mediaControlWanted = false
+        if state.controlLocked {
+            if controlEnabled { controlEnabled = false }
+            return
+        }
+        if controlEnabled || controlPending { return }
+        if state.controlAllowed {
+            controlEnabled = true
+            return
+        }
+        if !state.controlApp {
+            // 구버전 PC — 앱 안 토글만 켜면 된다.
+            controlEnabled = true
+            return
+        }
+        guard !controlPending, token != nil else { return }
+        startControlAuthFlow()
+    }
+
+    private func applyState(_ state: PCState, allowSocketReopen: Bool = true) {
+        // v0.3.11 · 클로드 #854 — PC 앱이 다시 켜지면 generation 이 0 부터 다시 시작한다.
+        // 켜 두면 `screenSwitchGeneration` 가드가 새 영상(낮은 generation)을 계속 막으므로 여기서 푼다.
+        if lastStateGeneration >= 0 && state.generation < lastStateGeneration {
+            screenSwitchGeneration = nil
+        }
+        lastStateGeneration = state.generation
         // v0.3.10 · PC v0.10.8 (클로드 #851 규격 가) — `d=screen` 전환 전에 보낸 `/state` 가 늦게 도착해
         // 아직 `media` 로 보이면, 이전 영상으로 되돌아가지 않도록 무시한다(새 영상은 generation 이 더 크다).
+        // v0.3.11 · 클로드 #854 — vod 가 없는 영상(생방송 링크)은 `vod.generation` 이 -1 이라 `/state` 맨 바깥의
+        // `generation` 으로 비교한다(예전에는 -1 이라 새 영상까지 계속 버렸다).
         if let cutoff = screenSwitchGeneration {
-            if state.mode == "media" && (state.vodGeneration < 0 || state.vodGeneration <= cutoff) {
-                return
+            if state.mode == "media" {
+                let generation = state.vodGeneration >= 0 ? state.vodGeneration : state.generation
+                if generation < 0 || generation <= cutoff { return }
+                screenSwitchGeneration = nil
             }
-            // 화면 모드에서는 그대로 두고(늦게 오는 옛 영상 상태를 계속 막는다), 새 영상(더 큰 generation)이 오면 푼다.
-            if state.mode == "media" { screenSwitchGeneration = nil }
         }
         let previousMode = pcState.mode
-        setPCState(state)
+        let enteringMedia = previousMode != "media" && state.mode == "media"
+        let leavingMedia = previousMode == "media" && state.mode != "media"
+        // v0.3.11 — 링크 재생(media) 동안 켜져 있던 제어 모드를 기억했다가 PC 화면(screen)으로 돌아오면 되살린다.
+        if enteringMedia {
+            mediaControlWanted = controlEnabled || controlPending
+        } else if state.mode == "media", controlEnabled || controlPending {
+            mediaControlWanted = true
+        }
+        setPCState(state, fromMedia: leavingMedia)
         // v0.3.10 — 새로고침으로 토큰이 바뀌었어도 켜 두었던 제어 모드를 되살린다(PC 가 막았으면 안 되살림).
         restoreControlIfNeeded(state)
+        // v0.3.11 — media → screen 복귀: 제어 모드가 꺼졌으면 PC 가 잠그지 않은 한 되살린다.
+        if leavingMedia { restoreControlAfterMedia(state) }
         // v0.3.3 — PC 영상(media)을 AVPlayer 로 보는 동안 실시간 스트림 소리는 음소거(PC 소리 겹침 방지).
         player.setMediaMuted(state.mode == "media")
         // v0.3.6 (#807-1) — 즉각 모드 목표 버퍼는 PC 송출 fps(그림 간격)로 정한다.
@@ -1427,7 +1506,10 @@ final class DuckCastSession: NSObject, ObservableObject {
                 // (AVPlayer·AirPlay 경로가 남아 PC 화면으로 돌아오지 못하던 문제)
                 configureAudioSession()
                 player.reset()
-                reopenSocketAfterRestart(why: "media")
+                // v0.3.11 — startConnection 안에서 부를 때는 바로 뒤에 openSocket 이 이어지므로 두 번 열지 않는다.
+                if allowSocketReopen {
+                    reopenSocketAfterRestart(why: "media")
+                }
             }
         }
         if state.vodGeneration >= 0 {
@@ -2135,6 +2217,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func turnOffControl() {
         controlEnabled = false
         restoreControlWanted = false
+        mediaControlWanted = false
         controlTask?.cancel()
         controlTask = nil
         controlPending = false

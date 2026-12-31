@@ -201,10 +201,12 @@ struct MediaPlayerOverlay: View {
                 AVPlayerLayerView(player: controller.player, videoGravity: .resizeAspect)
                     .ignoresSafeArea()
 
-                // 영상 영역 탭 받이 — 컨트롤 뒤에 깔린다(2단계 탭).
+                // 영상 영역 탭 받이 — 컨트롤 뒤에 깔린다(2단계 탭 · v0.3.11 레터박스 바깥 탭 → 도구 접기).
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { handleVideoTap() }
+                    .gesture(SpatialTapGesture().onEnded { value in
+                        handleVideoTap(at: value.location, in: geo.size)
+                    })
 
                 topRow
 
@@ -827,7 +829,27 @@ struct MediaPlayerOverlay: View {
 
     // MARK: - 2단계 탭 · 3초 자동 숨김 · 키보드 단축키
 
-    private func handleVideoTap() {
+    /// v0.3.11 — 지금 보이는 영상(원본 비율 · `resizeAspect`)의 사각형. 이 바깥이 검은 여백(레터박스)이다.
+    private func videoContentRect(in container: CGSize) -> CGRect {
+        let video = controller.videoSize
+        guard video.width > 1, video.height > 1, container.width > 1, container.height > 1 else {
+            // 영상 크기를 아직 모르면 전체를 영상으로 본다(예전처럼 두 단계 탭).
+            return CGRect(origin: .zero, size: container)
+        }
+        let scale = min(container.width / video.width, container.height / video.height)
+        let fitted = CGSize(width: video.width * scale, height: video.height * scale)
+        return CGRect(x: (container.width - fitted.width) / 2,
+                      y: (container.height - fitted.height) / 2,
+                      width: fitted.width, height: fitted.height)
+    }
+
+    private func handleVideoTap(at point: CGPoint, in container: CGSize) {
+        // v0.3.11 — PC 화면 모드와 같이, 영상 바깥 바깥 테두리(레터박스 빈 여백)를 탭하면 도구(사이드바)를 접는다.
+        // (재생 컨트롤 바 버튼들은 이 받이 위에 있어 그대로 동작한다.)
+        if !videoContentRect(in: container).contains(point) {
+            session.requestSidebarCollapse()
+            return
+        }
         if !barsVisible {
             // 1회 탭 — 하단바만 먼저 보여 준다(영상은 멈추지 않는다).
             withAnimation(.easeInOut(duration: 0.18)) { barsVisible = true }

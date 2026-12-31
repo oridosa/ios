@@ -63,6 +63,10 @@ private func pcDoubleValue(_ any: Any?) -> Double? {
 /// PC DuckCast `/state` 응답에서 앱이 쓰는 값만 추린 것.
 struct PCState: Equatable {
     var mode: String = "screen"
+    /// v0.3.11 · 클로드 #854 — `/state` 맨 바깥의 `generation`. 영상(vod)이 없는 생방송 링크는
+    /// `vod.generation` 이 -1 이라 이 값으로 화면 전환 뒤 새 영상인지 가른다.
+    /// PC 앱을 다시 켜면 0 부터 다시 시작한다.
+    var generation: Int = 0
     var title: String = ""
     /// `/state.play` — 새 영상을 틀 때마다 1씩 오른다(v0.3.3: 지금 재생 중인 링크 주소 추적).
     var playId: Int = 0
@@ -240,6 +244,9 @@ struct PCState: Equatable {
         var state = PCState()
         if let mode = root["mode"] as? String, !mode.isEmpty {
             state.mode = mode
+        }
+        if let generation = pcIntValue(root["generation"]) {
+            state.generation = generation
         }
         if let title = root["title"] as? String {
             state.title = title
