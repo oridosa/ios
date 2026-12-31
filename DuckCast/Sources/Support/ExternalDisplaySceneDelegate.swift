@@ -17,6 +17,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         return UISceneConfiguration(name: nil, sessionRole: role)
     }
+
+    /// v0.3.12 빌드 20 — 잠금·다른 앱 전환으로 앱이 뒤로 갈 때.
+    /// 링크 영상 AirPlay 유지·백그라운드 절전 판단을 `DuckCastSession` 에 알린다.
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        NotificationCenter.default.post(name: AppDelegate.didEnterBackgroundNotification, object: nil)
+    }
+
+    /// v0.3.12 빌드 20 — 앱이 다시 앞으로 나올 때(잠금 해제·다른 앱에서 복귀).
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        NotificationCenter.default.post(name: AppDelegate.willEnterForegroundNotification, object: nil)
+    }
 }
 
 /// 외부 디스플레이 씬이 붙을 때 UIKit 이 부르는 대리자.

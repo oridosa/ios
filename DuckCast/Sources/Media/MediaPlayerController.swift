@@ -93,6 +93,21 @@ final class MediaPlayerController: NSObject, ObservableObject {
     var onPlaybackEnded: (() -> Void)?
     /// v0.3.12 — 지금 아이템이 끝까지 재생됐는지(끝난 뒤 새 트랙 주소가 오면 자동 재생).
     private var reachedEnd = false
+
+    // MARK: - v0.3.12 빌드 20 — 백그라운드·잠금화면·다른 앱 전환에서도 링크 영상 AirPlay 유지
+    /// 백그라운드에서 영상을 살려 두는 동안의 임시 여유 시간(오디오 백그라운드 모드가 이어 가고,
+    /// 버퍼링 같은 짧은 틈에 앱이 바로 재워지지 않게 한다).
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// 앱이 지금 뒤에 있는지(복귀 처리 중복 방지).
+    private var appBackgrounded = false
+    /// 링크 영상이 재생 중(AirPlay 포함)이라 백그라운드에서도 AVPlayer·오디오 세션을 살려 둔 상태인지.
+    private(set) var backgroundKeepAlive = false
+    /// v0.3.12 빌드 20 — 앱이 앞으로 돌아올 때마다 올라간다. `AVPlayerLayerView` 가 이 값이 바뀌면
+    /// 영상 레이어를 다시 붙인다(백그라운드 뒤 빈 화면 방지 · 외부 재생 AirPlay 중엔 player 를 건드리지 않는다).
+    @Published var layerReattachTick = 0
+    /// v0.3.12 빌드 20 — 앱이 앞으로 돌아올 때마다 올라간다. `MediaPlayerOverlay` 가 진행바·재생 버튼·
+    /// 반복 버튼을 현재 재생 위치에 맞춰 다시 그리고 자동 숨김을 다시 건다.
+    @Published var foregroundSyncTick = 0
     /// v0.3.10 · PC v0.10.8 (클로드 #851 규격 나) — PC 가 끊긴 영상을 다시 잇는 중(`vod.mending`).
     /// 그동안은 스톨 자동 복구(포기·다시 열기)를 멈추고 새 hls 주소가 오길 기다린다.
     private(set) var mending = false
@@ -146,8 +161,102 @@ final class MediaPlayerController: NSObject, ObservableObject {
         wantsPlayback = true
         lastProgressAt = Date()
         stalledNoticeAt = nil
+        // v0.3.12 빌드 20 — 잠금화면·제어센터에서 재생을 다시 눌렀을 때도 영화 재생 오디오 세션을 잡는다.
+        activatePlaybackAudioSession()
         player.play()
         publishNowPlaying(force: true)
+    }
+
+    // MARK: - v0.3.12 빌드 20 — 백그라운드/복귀
+
+    /// 앱이 백그라운드(화면 잠금·다른 앱 전환)로 갈 때 `DuckCastSession.handleAppBackground` 가 부른다.
+    /// - 링크 영상이 재생 중이거나 AirPlay 외부 재생 중이면 `AVPlayer` 를 **일시정지하지 않는다**.
+    ///   오디오 세션을 `.playback`/`.moviePlayback` 으로 잡아 두어 `UIBackgroundModes: audio` 와 함께
+    ///   화면이 꺼지거나 다른 앱으로 가도 TV(AirPlay)·소리가 이어진다.
+    /// - 영상이 없거나 일시정지 상태면 `false` 를 돌려주고, 세션이 오디오 세션을 내려 평소처럼 앱을 재우게 한다
+    ///   (다른 앱 소리를 침범하거나 PC 화면 스트림이 백그라운드에서 계속 돌지 않게).
+    @discardableResult
+    func handleAppBackground() -> Bool {
+        appBackgrounded = true
+        guard isActive, player.currentItem != nil else {
+            backgroundKeepAlive = false
+            return false
+        }
+        let playing = wantsPlayback
+            || player.timeControlStatus == .playing
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || (isExternalPlaybackActive && player.timeControlStatus != .paused)
+        guard playing else {
+            backgroundKeepAlive = false
+            return false
+        }
+        backgroundKeepAlive = true
+        activatePlaybackAudioSession()
+        publishNowPlaying(force: true)
+        beginBackgroundTaskIfNeeded()
+        return true
+    }
+
+    /// 앱이 다시 앞으로 나왔을 때(잠금 해제·다른 앱에서 복귀).
+    /// 영상 레이어를 다시 붙이고, 진행바·재생 버튼·반복 버튼이 현재 재생 위치를 보이도록 상태를 맞춘다.
+    func handleAppForeground() {
+        let wasBackground = appBackgrounded || backgroundKeepAlive
+        appBackgrounded = false
+        let kept = backgroundKeepAlive
+        backgroundKeepAlive = false
+        endBackgroundTask()
+        guard wasBackground else { return }
+        guard isActive else {
+            foregroundSyncTick &+= 1
+            return
+        }
+        if kept {
+            // 백그라운드에서 이어서 재생하던 링크 영상 — 오디오 세션이 풀리지 않았는지 다시 잡는다.
+            activatePlaybackAudioSession()
+            if wantsPlayback && player.timeControlStatus == .paused && !reachedEnd {
+                player.play()
+            }
+        }
+        syncStateFromPlayer()
+        lastProgressAt = Date()
+        stalledNoticeAt = nil
+        lastObservedTime = -1
+        // 백그라운드 동안 AVPlayerLayer 연결이 풀려 빈 화면으로 남지 않게 다시 붙이라고 알린다.
+        // (백그라운드로 갈 때 `playerLayer.player` 를 nil 로 만들지 않는다 — AirPlay 송출 유지.)
+        layerReattachTick &+= 1
+        foregroundSyncTick &+= 1
+        publishNowPlaying(force: true)
+    }
+
+    private func beginBackgroundTaskIfNeeded() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "DuckCast.AirPlay") { [weak self] in
+            // 만료 — 이어 가는 재생은 오디오 백그라운드 모드가 맡고, 여기서는 임시 여유 시간만 반납한다.
+            DispatchQueue.main.async { self?.endBackgroundTask() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        let id = backgroundTask
+        backgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    /// 플레이어의 실제 상태(현재 위치·길이·재생 여부·버퍼·화면 크기)를 발행 값에 다시 맞춘다.
+    private func syncStateFromPlayer() {
+        let sec = player.currentTime().seconds
+        if sec.isFinite { currentTime = max(0, sec) }
+        if let item = player.currentItem {
+            let total = item.duration.seconds
+            if total.isFinite && total > 0 { duration = total }
+            refreshBufferedRanges(item)
+            playbackAhead = computeAhead()
+            let size = item.presentationSize
+            if size.width > 1, size.height > 1, videoSize != size { videoSize = size }
+        }
+        isPlaying = player.timeControlStatus == .playing
+        isExternalPlaybackActive = player.isExternalPlaybackActive
     }
 
     private func remotePause() {
@@ -697,6 +806,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
         retryWork = nil
         autoRetryCount = 0
         wantsPlayback = false
+        // v0.3.12 빌드 20 — 영상이 끝나면 백그라운드 유지·임시 여유 시간도 함께 내려놓는다.
+        backgroundKeepAlive = false
+        endBackgroundTask()
         reachedEnd = false
         stallRecoveryCount = 0
         lastObservedTime = -1
@@ -749,6 +861,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
             wantsPlayback = true
             lastProgressAt = Date()
             stalledNoticeAt = nil
+            // v0.3.12 빌드 20 — 재생할 때만 영화 재생 오디오 세션을 잡는다.
+            activatePlaybackAudioSession()
             player.play()
         }
         publishNowPlaying(force: true)

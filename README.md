@@ -7,13 +7,18 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 반응형 UI | v0.3.12 |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 20) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.12)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
-- **v0.3.12 빌드 19 (실기 피드백 2026-12-31 · 클로드 `#864`/#867)**:
+- **v0.3.12 빌드 20 (백그라운드 AirPlay 유지 — 2026-12-31)**:
+  - **잠금화면·다른 앱 전환에도 링크 영상 AirPlay 유지**: `Info.plist` 에 `UIBackgroundModes: [audio]` 를 넣고, 앱이 백그라운드로 갈 때 링크 영상(`AVPlayer`)이 재생 중이거나 AirPlay 외부 재생(`isExternalPlaybackActive`) 중이면 `AVPlayer` 를 일시정지하지 않고 `AVAudioSession`(`.playback` / `.moviePlayback`)을 잡아 둔다(임시 백그라운드 여유 시간 포함). 화면을 꺼도 TV 송출이 이어진다.
+  - **다른 앱 소리·PC 화면 스트림과 분리**: 링크 영상이 없거나 일시정지 상태로 백그라운드에 가면 오디오 세션을 내려(`setActive(false, .notifyOthersOnDeactivation)`) 평소처럼 앱이 재워지고, PC 화면 실시간 소켓(WS)·소리는 백그라운드에서 계속 돌지 않는다. 링크 영상 AirPlay 유지 중에는 WS·폴링을 건드리지 않는다.
+  - **복귀 동기화**: `applicationDidEnterBackground`/`applicationWillEnterForeground`(AppDelegate)와 `scenePhase` 를 함께 받아, 앞으로 나오면 `AVPlayerLayer` 를 다시 붙이고(`playerLayer.player` 를 복귀 때만 nil → player; 백그라운드로 갈 때는 건드리지 않는다) 진행바·재생 버튼·반복 버튼이 현재 재생 위치를 보이도록 맞춘다. PC 화면 모드로 돌아오면 오디오 세션·소리 렌더러를 다시 잡는다.
+  - 버전 `0.3.12` (빌드 `20`).
+- **v0.3.12 빌드 19 (실기 피드백 2026-12-31 · 클로드 `#864`/#867)**: 
   - **AirPlay 미러링 시 외부 TV 16:9 전체화면(규격 — `IMG_2553`)**: `Info.plist` 의 `UIApplicationSceneManifest → UISceneConfigurations` 에 `UIWindowSceneSessionRoleExternalDisplay`·`UIWindowSceneSessionRoleExternalDisplayNonInteractive` 를 선언하고, `AppDelegate`(`configurationForConnecting`) + `ExternalDisplaySceneDelegate` 로 **AirPlay 화면 미러링**의 외부 디스플레이 씬을 받아 TV 에 PC 영상 레이어만 16:9 로 꽉 차게 보낸다(아이패드엔 `< 도구 열기`·제어 패널 그대로). 링크 영상 AirPlay(`isExternalPlaybackActive`)·앱 안 영상 재생 중에는 외부 창을 잠시 내려 충돌하지 않는다.
   - **하단 입력칸 미리보기 바 복사 아이콘(규격 — `IMG_2552`)**: 입력바 오른쪽 키보드 아이콘 옆에 글자 없는 복사 아이콘(`doc.on.doc`) — 탭하면 입력칸 글을 `UIPasteboard.general.string` 에 복사하고 잠깐 `checkmark`.
   - **앱 `클립보드` 카드 — 규격 다(`/state.api.clipboard == 2`, 클로드 #867)**: `texts`(최근 5개 글, `secret` 항목은 `비밀일 수 있는 글 · N자` + [보기])·`images`(최신 2장 썸네일 `w=320`)·`items`(틀 수 있는 링크)를 표시하고 모두 글자 없는 복사 아이콘(`doc.on.doc` → 잠깐 `checkmark`) — 글은 `/api/clipboard/text?id=` 로 받아 `UIPasteboard.general.string`, 이미지는 원본(`w` 없이 `/api/clipboard/image?id=`)을 받아 `UIPasteboard.general.image` 에 복사. 밖 터널에서 `texts`/`images` 가 없어도 빈 배열로 안전 처리.

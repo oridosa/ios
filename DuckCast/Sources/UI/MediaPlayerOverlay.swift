@@ -7,16 +7,29 @@ import UIKit
 struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var videoGravity: AVLayerVideoGravity = .resizeAspect
+    /// v0.3.12 빌드 20 — 앱이 앞으로 돌아올 때마다 바뀐다. 값이 바뀔 때만 레이어를 다시 붙인다.
+    var reattachTick: Int = 0
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
+        view.lastReattachTick = reattachTick
         return view
     }
 
     func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+        if uiView.lastReattachTick != reattachTick {
+            uiView.lastReattachTick = reattachTick
+            // v0.3.12 빌드 20 — 백그라운드에 다녀오면 AVPlayerLayer 연결이 풀려 빈 화면이 될 수 있어,
+            // 복귀 때 **여기서만** playerLayer.player 를 nil → player 로 다시 붙인다.
+            // (백그라운드로 갈 때는 playerLayer.player 를 nil 로 만들지 않는다 — AirPlay 송출 유지.)
+            if reattachTick > 0, uiView.playerLayer.player === player {
+                uiView.playerLayer.player = nil
+                uiView.playerLayer.player = player
+            }
+        }
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
@@ -27,6 +40,8 @@ struct AVPlayerLayerView: UIViewRepresentable {
 final class PlayerLayerUIView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    /// 마지막으로 다시 붙인 `reattachTick`.
+    var lastReattachTick = 0
 }
 
 /// 영상 AirPlay 버튼 — 네이티브 `AVRoutePickerView`(영상 기기 우선).
@@ -198,7 +213,8 @@ struct MediaPlayerOverlay: View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 Color.black
-                AVPlayerLayerView(player: controller.player, videoGravity: .resizeAspect)
+                AVPlayerLayerView(player: controller.player, videoGravity: .resizeAspect,
+                                  reattachTick: controller.layerReattachTick)
                     .ignoresSafeArea()
 
                 // 영상 영역 탭 받이 — 컨트롤 뒤에 깔린다(2단계 탭 · v0.3.11 레터박스 바깥 탭 → 도구 접기).
@@ -253,6 +269,13 @@ struct MediaPlayerOverlay: View {
             } else {
                 cancelAutoHide()
             }
+        }
+        .onReceive(controller.$foregroundSyncTick) { _ in
+            // v0.3.12 빌드 20 — 잠금 해제·다른 앱에서 복귀하면 진행바·재생 버튼·반복 버튼을
+            // 현재 재생 위치에 다시 맞추고(드래그 중이던 값이 남지 않게), 하단바 자동 숨김도 다시 건다.
+            isScrubbing = false
+            scrubTime = controller.displayTime
+            if controller.isPlaying { scheduleAutoHide() }
         }
         .task(id: playlistReloadKey) {
             await reloadPlaylistIfNeeded()

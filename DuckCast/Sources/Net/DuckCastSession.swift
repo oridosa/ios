@@ -294,6 +294,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var outsidePhaseTimer: Timer?
     /// v0.3.6 (#803) — 마지막 연결이 밖 주소였는지. 이 값이 참일 때만 앱을 켜면 자동으로 밖 연결을 시도한다.
     private static let lastConnectionOutsideKey = "duckcast.lastConnectionOutside"
+    /// v0.3.12 빌드 20 — 앱 전체 백그라운드/복귀 알림(AppDelegate) 관찰자.
+    private var appLifecycleObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()
@@ -356,6 +358,7 @@ final class DuckCastSession: NSObject, ObservableObject {
         externalDisplay.start(session: self)
         installAudioObservers()
         installHardwareKeyboardObservers()
+        installAppLifecycleObservers()
     }
 
     deinit {
@@ -365,6 +368,23 @@ final class DuckCastSession: NSObject, ObservableObject {
         for observer in hardwareObservers {
             NotificationCenter.default.removeObserver(observer)
         }
+        for observer in appLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// v0.3.12 빌드 20 — 잠금·다른 앱 전환(백그라운드)과 복귀 알림을 받는다.
+    /// RootView 의 `scenePhase` 와 함께 받는다 — `handleAppBackground/handleAppActive` 는 여러 번 불려도 안전하다.
+    private func installAppLifecycleObservers() {
+        let center = NotificationCenter.default
+        appLifecycleObservers.append(center.addObserver(forName: AppDelegate.didEnterBackgroundNotification,
+                                                        object: nil, queue: .main) { [weak self] _ in
+            self?.handleAppBackground()
+        })
+        appLifecycleObservers.append(center.addObserver(forName: AppDelegate.willEnterForegroundNotification,
+                                                        object: nil, queue: .main) { [weak self] _ in
+            self?.handleAppActive()
+        })
     }
 
     // MARK: - v0.3.4 설정 · 블루투스 키보드
@@ -2038,18 +2058,40 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     /// v0.3.9 · PC v0.10.7 (클로드 #842) — 앱이 백그라운드로 갈 때 시각을 적어 둔다(복귀 때 `back` 판단).
+    /// v0.3.12 빌드 20 — 링크 영상(AVPlayer)이 재생 중이거나 AirPlay 외부 재생이면 잠금·다른 앱 전환에도
+    /// TV 송출을 이어 간다(오디오 세션·백그라운드 유지). PC 화면 소켓(WS)·폴링은 건드리지 않는다.
     func handleAppBackground() {
-        backgroundedAt = Date()
+        if backgroundedAt == nil { backgroundedAt = Date() }
+        if mediaPlayer.handleAppBackground() {
+            // 링크 영상 AirPlay 유지 경로 — 소켓·폴링·HLS 는 그대로 두고 여기서 빠진다.
+            return
+        }
+        // 링크 영상이 없거나 멈춰 있으면 기존처럼 백그라운드 절전:
+        // 오디오 세션을 놓아 iOS 가 앱을 재워 PC 화면 스트림·소리가 백그라운드에서 계속 돌지 않게 한다.
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// 앱이 다시 앞으로 나왔을 때 — 2초 넘게 쉬었고 그동안 영상 조각이 끊겼으면 `why=back` 으로 소켓만 새로 연다.
     func handleAppActive() {
         // v0.3.11 빌드 18 · 클로드 #859 (규격 라) — 앱이 백그라운드에 있던 시간(초, 정수)을 기억해 둔다.
         // 다음 `/ws` 오픈 때 `&away=<초>` 로 한 번 싣고 0 으로 리셋한다.
+        let wasBackgrounded = backgroundedAt != nil
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
         if away >= 1 {
             pendingAwaySeconds += Int(away)
+        }
+        if wasBackgrounded {
+            // v0.3.12 빌드 20 — 백그라운드에서 살려 둔 링크 영상(AirPlay) 복귀 처리:
+            // 영상 레이어를 다시 붙이고 진행바·재생 버튼·반복 버튼을 현재 재생 위치로 맞춘다.
+            mediaPlayer.handleAppForeground()
+            // PC 화면(실시간) 모드로 돌아왔으면 백그라운드에서 놓았던 오디오 세션·소리 렌더러를 다시 잡는다.
+            // (링크 영상 모드에서는 MediaPlayerController 가 자기 오디오 세션을 직접 관리한다.)
+            if !mediaPlayer.isActive, pcState.mode != "media", connection != nil,
+               !intentionalDisconnect, status.isConnected {
+                configureAudioSession()
+                player.recoverAudio()
+            }
         }
         guard !intentionalDisconnect, connection != nil, status.isConnected else {
             // 소켓이 끊겼으면 다음 재연결의 openSocket 이 pendingAwaySeconds 를 싣는다.
