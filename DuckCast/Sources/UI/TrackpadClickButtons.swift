@@ -13,6 +13,7 @@ struct TrackpadClickButtons: View {
             leftButton
             // v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 마우스 휠 클릭(가운데 단추).
             Button {
+                session.noteUserInteraction()
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 let point = session.cursorPoint
                 session.middleClick(x: Double(point.x), y: Double(point.y))

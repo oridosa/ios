@@ -2,15 +2,57 @@ import UIKit
 import AVFoundation
 import QuartzCore
 
+/// v0.3.12 빌드 22 — TV(외부 디스플레이)로 PC 화면을 보내는 방식.
+/// `화면 전환` 카드의 `TV 출력` 선택(사용자 설정 · `UserDefaults` `duckcast.externalOutputMode`).
+enum ExternalOutputMode: String, CaseIterable, Identifiable {
+    /// TV 에는 도구·테두리 없는 16:9 PC 화면만 꽉 차게, 아이패드에는 지금과 같은 화면을 함께 보낸다(기본).
+    case both
+    /// TV 에만 PC 화면을 보내고 아이패드 영상 판은 비운다(마우스 패드·리모컨용 · 발열·배터리 절약).
+    case tvOnly
+    /// 외부 TV 로 보내지 않는다(아이패드 화면만).
+    case off
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .both: return "둘 다"
+        case .tvOnly: return "TV만"
+        case .off: return "끄기"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .both:
+            return "TV에는 도구·테두리 없는 16:9 PC 화면만 꽉 차게, 아이패드에는 지금과 같은 화면을 함께 보여요. (AirPlay 화면 미러링 · USB-C HDMI)"
+        case .tvOnly:
+            return "TV에만 PC 화면을 보내고 아이패드 영상 판은 비워요. 아이패드는 마우스 패드·리모컨으로 쓰고 발열·배터리를 아껴요."
+        case .off:
+            return "외부 TV로 보내지 않고 아이패드 화면만 보여요."
+        }
+    }
+}
+
 /// 아이패드에 USB-C ↔ HDMI 같은 외부 화면이 붙거나 **AirPlay 화면 미러링**을 켜면
 /// 그 TV 에 별도 `UIWindow` 를 띄워 UI 없이 PC 영상 원본 비율 그대로 꽉 차게 보낸다.
-/// - 영상을 그리는 `AVSampleBufferDisplayLayer` 를 외부 창으로 옮긴다(레이어 하나는 한 곳에만 그려진다).
-/// - 아이패드 화면은 마우스 패드·리모컨으로 쓴다(세션에서 자동으로 마우스 패드 모드로 바꾼다).
-/// - 마우스 패드 모드면 외부 TV 위에도 가상 커서를 그린다.
 ///
 /// v0.3.12 — AirPlay 미러링은 `UIWindowSceneSessionRoleExternalDisplayNonInteractive` 씬(16:9)으로 들어온다.
-/// Info.plist 의 `UIApplicationSceneManifest → UISceneConfigurations` 와 `AppDelegate`·`ExternalDisplaySceneDelegate` 가
-/// 이 씬을 받아 준다. 링크 영상 AirPlay(`mediaPlayer.isExternalPlaybackActive`)나 앱 안 영상 재생 중에는
+/// - iOS 26 이하: Info.plist 의 `UIApplicationSceneManifest → UISceneConfigurations` 와 `AppDelegate` 가
+///   이 씬을 받아 준다.
+/// - **iOS 27 이상**: 시스템이 외부 씬을 자동으로 연결하지 않는다. 앱의 본 화면(`RootView`) 안에 숨은
+///   호스트 컨트롤러(`ExternalSceneAccessoryHostController`)가 `UIViewController.registerSceneAccessory(_:)` 로
+///   `UISceneAccessory.externalNonInteractive(sceneConfiguration:)` 를 등록해야만 씬이 연결된다.
+///   등록 결과(`UISceneAccessoryRegistration`)는 이 매니저가 붙잡고 `isEnabled` 로 켜고 끈다.
+///
+/// v0.3.12 빌드 22 — TV 출력 방식 세 가지(기본 `둘 다`):
+/// - `둘 다`: TV 창에는 **두 번째 레이어**(`StreamPlayer.externalDisplayLayer`)로 같은 프레임을 보내 TV 에는
+///   PC 화면만 꽉 차게 나오고, 아이패드 화면은 지금과 같은 화면(영상 + 도구)을 그대로 유지한다.
+/// - `TV만`: 예전처럼 `StreamPlayer.displayLayer` 하나를 TV 창으로 옮긴다. 아이패드 영상 판은 비고
+///   마우스 패드·리모컨으로 쓴다(발열·배터리 절약).
+/// - `끄기`: 외부 TV 로 보내지 않는다(iOS 27 은 등록을 `isEnabled = false` 로 내려 둔다).
+///
+/// 링크 영상 AirPlay(`mediaPlayer.isExternalPlaybackActive`)나 앱 안 영상 재생 중에는
 /// TV 를 가로채지 않도록 외부 창을 잠시 내려 둔다.
 final class ExternalDisplayManager {
     /// 외부 디스플레이 씬 대리자(`ExternalDisplaySceneDelegate`)가 이 매니저를 찾을 수 있게 둔다.
@@ -23,6 +65,13 @@ final class ExternalDisplayManager {
     private var scene: UIWindowScene?
     private var observers: [NSObjectProtocol] = []
     private var started = false
+    /// v0.3.12 빌드 22 — iOS 27 `UISceneAccessory` 등록 결과(`UISceneAccessoryRegistration`). iOS 27 미만에서는 nil.
+    /// (타입에 `@available(iOS 27.0, *)` 가 붙어 있어 저장 속성은 `AnyObject` 로 두고 필요할 때 캐스팅한다.)
+    private var sceneAccessoryRegistration: AnyObject?
+    /// 지금 TV 창에 붙인 레이어가 TV 전용 보조 레이어(`둘 다`)인지. false 면 아이패드 레이어를 옮긴 것(`TV만`).
+    private var usingSecondaryLayer = false
+
+    private var outputMode: ExternalOutputMode { session?.externalOutputMode ?? .both }
 
     func start(session: DuckCastSession) {
         self.session = session
@@ -58,23 +107,62 @@ final class ExternalDisplayManager {
         return role.contains("externaldisplay")
     }
 
+    // MARK: - v0.3.12 빌드 22 — iOS 27 `UISceneAccessory` 등록
+
+    /// 숨은 호스트 컨트롤러가 `registerSceneAccessory(_:)` 로 받아 온 등록을 붙잡아 둔다.
+    @available(iOS 27.0, *)
+    func adoptSceneAccessoryRegistration(_ registration: UISceneAccessoryRegistration) {
+        guard sceneAccessoryRegistration == nil else { return }
+        sceneAccessoryRegistration = registration
+        applySceneAccessoryEnabled()
+        publishDiagnostic()
+    }
+
+    var hasSceneAccessoryRegistration: Bool { sceneAccessoryRegistration != nil }
+
+    /// iOS 27 등록을 지금 TV 출력 모드에 맞춰 켜거나(`둘 다`·`TV만`) 끈다(`끄기`).
+    private func applySceneAccessoryEnabled() {
+        guard #available(iOS 27.0, *) else { return }
+        guard let registration = sceneAccessoryRegistration as? UISceneAccessoryRegistration else { return }
+        let enabled = outputMode != .off
+        if registration.isEnabled != enabled {
+            registration.isEnabled = enabled
+        }
+    }
+
+    // MARK: - 진단 1줄
+
     /// v0.3.12 빌드 21 — 지금 시스템이 넘겨준 외부 디스플레이 씬이 있는지, 창까지 붙었는지 1줄 진단.
+    /// v0.3.12 빌드 22 — TV 출력 모드와 iOS 27 `UISceneAccessory` 등록 상태(켬/끔·가능/대기)도 함께 보여 준다.
     /// AirPlay 화면 미러링이 외부 씬을 안 주면 `외부 씬: 없음` 으로 나온다(그 경우 iPadOS 가 화면을 그대로 복제 중).
     private func diagnosticText() -> String {
+        let modeText = "TV출력 \(outputMode.label)"
+        var registrationText = ""
+        if #available(iOS 27.0, *) {
+            if let registration = sceneAccessoryRegistration as? UISceneAccessoryRegistration {
+                registrationText = " · iOS27 등록 \(registration.isEnabled ? "켬" : "끔")/\(registration.isAvailable ? "가능" : "대기")"
+            } else {
+                registrationText = " · iOS27 등록 안 됨"
+            }
+        }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let windowScene = scenes.first(where: { isExternalDisplay($0) }) else { return "외부 씬: 없음" }
+        guard let windowScene = scenes.first(where: { isExternalDisplay($0) }) else {
+            return "외부 씬: 없음 · \(modeText)\(registrationText)"
+        }
         let screen = windowScene.screen
         let px = CGSize(width: screen.bounds.width * screen.scale, height: screen.bounds.height * screen.scale)
         let role = windowScene.session.role == .windowExternalDisplayNonInteractive ? "AirPlay·무선" : "유선"
         var text = "외부 씬: connected \(Int(px.width))×\(Int(px.height))"
         if window?.windowScene === windowScene {
-            text += " · 창 생성됨"
+            text += usingSecondaryLayer ? " · TV 창(따로 레이어)" : " · TV 창(아이패드 레이어)"
         } else if holdsForMedia {
             text += " · 영상 재생 중이라 잠시 내림"
+        } else if outputMode == .off {
+            text += " · TV출력 끄기"
         } else {
             text += " · 창 없음"
         }
-        return text + " · \(role)"
+        return text + " · \(role) · \(modeText)\(registrationText)"
     }
 
     /// 진단 1줄을 세션(UI)에 반영한다.
@@ -120,9 +208,13 @@ final class ExternalDisplayManager {
             disconnect()
         }
         scene = windowScene
+        if outputMode == .off || holdsForMedia {
+            if window != nil { tearDownWindow(notify: true) }
+            publishDiagnostic()
+            return
+        }
         if window?.windowScene === windowScene { publishDiagnostic(); return }
         if window != nil { tearDownWindow(notify: false) }
-        if holdsForMedia { publishDiagnostic(); return }
         connect(windowScene)
         publishDiagnostic()
     }
@@ -137,7 +229,7 @@ final class ExternalDisplayManager {
 
     /// 링크 영상 재생/AirPlay 상태가 바뀔 때 — 필요하면 외부 창을 내리거나 다시 붙인다.
     func mediaStateChanged() {
-        if holdsForMedia {
+        if holdsForMedia || outputMode == .off {
             if window != nil { tearDownWindow(notify: true) }
             publishDiagnostic()
             return
@@ -149,22 +241,64 @@ final class ExternalDisplayManager {
         publishDiagnostic()
     }
 
+    // MARK: - v0.3.12 빌드 22 — TV 출력 모드(둘 다 · TV만 · 끄기) 바뀔 때
+
+    /// 사용자가 `둘 다`/`TV만`/`끄기` 를 바꿨을 때. 등록을 켜고 끄거나 TV 창을 다른 레이어로 다시 붙인다.
+    func outputModeChanged() {
+        applySceneAccessoryEnabled()
+        guard let session = session else { return }
+        let mode = session.externalOutputMode
+        if mode == .off || holdsForMedia {
+            if window != nil { tearDownWindow(notify: true) }
+            publishDiagnostic()
+            return
+        }
+        if let currentScene = scene,
+           UIApplication.shared.connectedScenes.contains(where: { $0 === currentScene }) {
+            let useSecondary = mode == .both
+            if window == nil {
+                connect(currentScene)
+            } else if useSecondary != usingSecondaryLayer {
+                // 레이어를 바꿔야 하면 TV 창을 내렸다가(아이패드 레이어는 제자리로 돌아온다) 그 씬에 다시 붙인다.
+                tearDownWindow(notify: true)
+                if UIApplication.shared.connectedScenes.contains(where: { $0 === currentScene }) {
+                    connect(currentScene)
+                }
+            }
+        }
+        publishDiagnostic()
+    }
+
     private func connect(_ scene: UIWindowScene) {
-        guard let session = session, window == nil, !holdsForMedia else { return }
+        guard let session = session, window == nil, !holdsForMedia, outputMode != .off else { return }
         let viewController = ExternalDisplayViewController()
         let externalWindow = UIWindow(windowScene: scene)
         externalWindow.rootViewController = viewController
         externalWindow.backgroundColor = .black
         externalWindow.isHidden = false
+        // v0.3.12 빌드 22 — Apple 문서(외부 디스플레이 씬)대로 창을 붙이고 키 창으로 올린다.
+        externalWindow.makeKeyAndVisible()
         window = externalWindow
         controller = viewController
-        viewController.attach(layer: session.player.displayLayer)
+        // `둘 다`: TV 에는 두 번째 레이어(같은 그림)를 붙이고 아이패드 레이어는 그대로 둔다.
+        // `TV만`: 예전처럼 아이패드 레이어 하나를 TV 창으로 옮긴다(아이패드 영상 판은 비운다).
+        let useSecondary = outputMode == .both
+        let layer = useSecondary ? session.player.externalDisplayLayer : session.player.displayLayer
+        viewController.attach(layer: layer)
+        usingSecondaryLayer = useSecondary
+        if useSecondary {
+            session.player.setExternalSink(true)
+        }
         session.externalDisplayChanged(true)
         publishDiagnostic()
     }
 
     private func tearDownWindow(notify: Bool) {
         controller?.detach()
+        if usingSecondaryLayer {
+            session?.player.setExternalSink(false)
+        }
+        usingSecondaryLayer = false
         window?.isHidden = true
         window = nil
         controller = nil

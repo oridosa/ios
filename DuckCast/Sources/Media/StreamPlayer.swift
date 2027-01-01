@@ -98,6 +98,22 @@ struct StreamStats {
 final class StreamPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
 
+    // MARK: - v0.3.12 빌드 22 — 외부 TV 전용 두 번째 표시 레이어
+    /// TV(외부 디스플레이)로 아이패드 화면과 **같은 그림**을 함께 보내는 보조 레이어.
+    /// `둘 다` 모드일 때 `ExternalDisplayManager` 가 TV 창에 붙이고 `setExternalSink(true)` 를 부른다.
+    /// (`TV만` 모드는 예전처럼 `displayLayer` 하나를 TV 창으로 옮기므로 이 레이어를 쓰지 않는다.)
+    let externalDisplayLayer = AVSampleBufferDisplayLayer()
+    /// TV 창이 붙어 있는 동안 true — `displayLayer` 로 보낸 그림의 복사본을 TV 레이어에도 보낸다(renderQueue 위 값).
+    private var externalSinkEnabled = false
+    /// TV 레이어가 지금 `synchronizer` 시계에 올라가 있는지(즉각+무소리 무버퍼 직행이면 내려 둔다).
+    private var externalOnClock = false
+    private var externalPolling = false
+    private var externalQueue: [CMSampleBuffer] = []
+    /// TV 레이어는 스트림 중간에 붙을 수 있어 첫 키프레임부터 받는다.
+    private var externalWaitingForKeyframe = true
+    /// TV 레이어가 오래 막히면 이만큼(60fps 3초)에서 큐를 비우고 다음 키프레임부터 다시 잡는다.
+    private let maxExternalQueueCount = 180
+
     private let audioRenderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     /// v0.3.11 — 지금 소리 렌더러가 시계에 붙어 있는지(즉각 모드에서는 떼어 낸다).
@@ -247,6 +263,9 @@ final class StreamPlayer {
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        // v0.3.12 빌드 22 — TV 전용 보조 레이어. TV 창이 붙을 때(둘 다 모드)만 시계에 올라간다.
+        externalDisplayLayer.videoGravity = .resizeAspect
+        externalDisplayLayer.backgroundColor = UIColor.black.cgColor
         // 영상과 소리를 하나의 시계에 함께 등록한다. 소리가 없는 스트림에서도 displayLayer가 이 시계를 따른다.
         synchronizer.addRenderer(displayLayer)
         synchronizer.addRenderer(audioRenderer)
@@ -274,6 +293,42 @@ final class StreamPlayer {
     func setVideoGravity(mode: VideoFitMode) {
         DispatchQueue.main.async { [weak self] in
             self?.displayLayer.videoGravity = mode.gravity
+        }
+    }
+
+    // MARK: - v0.3.12 빌드 22 — TV 전용 두 번째 레이어 켜고 끄기
+
+    /// TV(외부 디스플레이) 창이 붙는 동안 이 레이어로도 같은 그림을 보낸다. 끄면 시계에서 떼고 비운다.
+    func setExternalSink(_ enabled: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self = self, self.externalSinkEnabled != enabled else { return }
+            self.externalSinkEnabled = enabled
+            self.stopExternalAndFlushLocked()
+            self.syncExternalClockLocked()
+        }
+    }
+
+    /// renderQueue 위 — 외부 TV 레이어의 받기·큐를 비우고 다음 키프레임부터 다시 받게 한다.
+    private func stopExternalAndFlushLocked() {
+        if externalPolling {
+            externalPolling = false
+            externalDisplayLayer.stopRequestingMediaData()
+        }
+        externalQueue.removeAll()
+        externalDisplayLayer.flush()
+        externalWaitingForKeyframe = true
+    }
+
+    /// renderQueue 위 — TV 레이어를 아이패드 레이어와 같은 시계(또는 무버퍼 직행)에 맞춘다.
+    private func syncExternalClockLocked() {
+        let wantOnClock = externalSinkEnabled && !displayDetached
+        guard wantOnClock != externalOnClock else { return }
+        if wantOnClock {
+            synchronizer.addRenderer(externalDisplayLayer)
+            externalOnClock = true
+        } else {
+            synchronizer.removeRenderer(externalDisplayLayer, at: .invalid, completionHandler: nil)
+            externalOnClock = false
         }
     }
 
@@ -336,6 +391,8 @@ final class StreamPlayer {
             synchronizer.addRenderer(displayLayer)
             displayDetached = false
         }
+        // v0.3.12 빌드 22 — TV 레이어도 아이패드 레이어와 같은 시계/무버퍼 상태를 따른다.
+        syncExternalClockLocked()
         playbackState = .idle
         waitingForKeyframe = true
         firstPTSUS = nil
@@ -433,12 +490,13 @@ final class StreamPlayer {
         }
     }
 
-    /// renderQueue 위 — 화면 레이어를 숨긴다(메인 스레드에서 적용).
+    /// renderQueue 위 — 화면 레이어를 숨긴다(메인 스레드에서 적용). TV 레이어도 함께 숨긴다.
     private func hideDisplayLocked() {
         guard !frameHidden else { return }
         frameHidden = true
         DispatchQueue.main.async { [weak self] in
             self?.displayLayer.isHidden = true
+            self?.externalDisplayLayer.isHidden = true
         }
     }
 
@@ -448,6 +506,7 @@ final class StreamPlayer {
         frameHidden = false
         DispatchQueue.main.async { [weak self] in
             self?.displayLayer.isHidden = false
+            self?.externalDisplayLayer.isHidden = false
         }
     }
 
@@ -552,6 +611,8 @@ final class StreamPlayer {
         smoothOverSince = nil
         displayLayer.flush()
         if audioAttached { audioRenderer.flush() }
+        // v0.3.12 빌드 22 — 연결·재연결·화면 지우기 때 TV 레이어도 비우고 다음 키프레임부터 받는다.
+        if externalSinkEnabled { stopExternalAndFlushLocked() }
         changeRate(0.0, time: .zero)
     }
 
@@ -898,6 +959,7 @@ final class StreamPlayer {
                 markDisplayImmediately(buffer)
                 showDisplayIfNeededLocked()
                 displayLayer.enqueue(buffer)
+                routeToExternalLocked(buffer)
                 if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
                     recoverVideo()
                     break
@@ -920,8 +982,71 @@ final class StreamPlayer {
             // v0.3.7 — 숨겨 뒀던 화면 레이어는 다음 새 그림이 들어올 때 다시 보인다.
             showDisplayIfNeededLocked()
             displayLayer.enqueue(buffer)
+            routeToExternalLocked(buffer)
             if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
                 recoverVideo()
+                break
+            }
+        }
+    }
+
+    // MARK: - v0.3.12 빌드 22 — TV 레이어로 같은 그림 보내기
+
+    /// renderQueue 위 — 아이패드 레이어로 보낸 그림의 복사본을 TV 레이어 큐에 넣는다.
+    /// TV 레이어는 스트림 중간에 붙을 수 있어 첫 키프레임부터 받는다(PC 가 0.5초마다 키프레임을 보낸다).
+    private func routeToExternalLocked(_ buffer: CMSampleBuffer) {
+        guard externalSinkEnabled else { return }
+        if externalWaitingForKeyframe {
+            guard isSyncSample(buffer) else { return }
+            externalWaitingForKeyframe = false
+        }
+        guard let copy = copySampleBuffer(buffer) else { return }
+        if displayDetached { markDisplayImmediately(copy) }
+        externalQueue.append(copy)
+        if externalQueue.count > maxExternalQueueCount {
+            // TV 레이어가 오래 막히면 큐를 비우고 다음 키프레임부터 다시 잡는다.
+            stopExternalAndFlushLocked()
+            return
+        }
+        pumpExternalLocked()
+    }
+
+    /// 원본 버퍼(압축 데이터)를 공유하는 복사본 — TV 레이어와 아이패드 레이어가 따로 큐를 가진다.
+    private func copySampleBuffer(_ buffer: CMSampleBuffer) -> CMSampleBuffer? {
+        var copy: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: buffer, sampleBufferOut: &copy)
+        guard status == noErr else { return nil }
+        return copy
+    }
+
+    private func pumpExternalLocked() {
+        guard externalSinkEnabled else { return }
+        drainExternalLocked()
+        guard !externalQueue.isEmpty, !externalPolling, !externalDisplayLayer.isReadyForMoreMediaData else { return }
+        externalPolling = true
+        externalDisplayLayer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
+            guard let self = self else { return }
+            self.drainExternalLocked()
+            if self.externalQueue.isEmpty {
+                self.externalPolling = false
+                self.externalDisplayLayer.stopRequestingMediaData()
+            }
+        }
+    }
+
+    private func drainExternalLocked() {
+        guard externalSinkEnabled else { return }
+        if externalDisplayLayer.status == .failed || externalDisplayLayer.requiresFlushToResumeDecoding {
+            // TV 레이어 디코더가 망가졌으면 비우고 다음 키프레임부터 다시 보낸다.
+            stopExternalAndFlushLocked()
+            return
+        }
+        while externalDisplayLayer.isReadyForMoreMediaData, !externalQueue.isEmpty {
+            let buffer = externalQueue.removeFirst()
+            showDisplayIfNeededLocked()
+            externalDisplayLayer.enqueue(buffer)
+            if externalDisplayLayer.status == .failed || externalDisplayLayer.requiresFlushToResumeDecoding {
+                stopExternalAndFlushLocked()
                 break
             }
         }

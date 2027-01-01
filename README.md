@@ -7,12 +7,18 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 21) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 22) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.12)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.12 빌드 22 (iOS 27 외부 TV 16:9 + 아이패드 동시 출력 · 제어 버튼 컴팩트 4·5·5(복사 포함) · 마우스 가운데 단추 — 2027-01-01)**:
+  - **iOS 27 외부 디스플레이 `UISceneAccessory` 등록**: iOS 27 부터 비대화형 외부 디스플레이 씬(`windowExternalDisplayNonInteractive` — AirPlay 화면 미러링·USB-C HDMI)은 자동으로 오지 않는다. `RootView` 배경에 숨은 호스트 컨트롤러(`ExternalSceneAccessoryHostController`)를 두고 `#available(iOS 27.0, *)` 에서 `UISceneAccessory.externalNonInteractive(sceneConfiguration:)` 를 `UIViewController.registerSceneAccessory(_:)` 로 등록해 `UISceneAccessoryRegistration` 을 `ExternalDisplayManager` 가 붙잡는다(Info.plist `UIApplicationSceneManifest` 와 iOS 26 이하 배선은 그대로 유지). `AppDelegate.configurationForConnecting` 은 iOS 27 부터 이 역할을 직접 설정하지 않는다. 진단 1줄에 `TV출력 둘 다 · iOS27 등록 켬/가능` 처럼 등록·가능 여부를 함께 표시한다.
+  - **TV 16:9 + 아이패드 동시 출력(`둘 다` 기본) / `TV만` / `끄기` 토글**: `화면 전환` 카드에 `TV 출력` 선택을 넣었다(`UserDefaults` `duckcast.externalOutputMode` 기억). `StreamPlayer` 에 TV 전용 두 번째 `AVSampleBufferDisplayLayer`(`externalDisplayLayer`)를 두고 아이패드 레이어로 보낸 프레임의 복사본을 같은 시계(또는 즉각+무소리면 `DisplayImmediately`)로 함께 보낸다(중간에 붙으면 다음 키프레임부터, 0.5초마다 키프레임). **`둘 다`**: TV 에는 도구·테두리 없는 16:9 PC 화면만 꽉 차게, 아이패드에는 지금과 같은 화면(영상+도구)을 그대로 유지. **`TV만`**: 예전처럼 아이패드 레이어를 TV 로 옮기고 아이패드 영상 판은 비워 마우스 패드·리모컨으로 사용(발열·배터리 절약, 가상 커서도 TV 에 표시). **`끄기`**: 외부 TV 로 보내지 않음(iOS 27 은 `registration.isEnabled = false`). 링크 영상 AirPlay(`isExternalPlaybackActive`) 중에는 기존처럼 TV 를 가로채지 않는다.
+  - **`제어` 카드 단축키 컴팩트 재배치(3줄 · 4 / 5 / 5 대칭)**: 큰 캡슐 버튼을 높이 34pt·아이콘 12pt·글자 10.5pt 의 컴팩트 버튼으로 줄이고, 1줄 `뒤로·앞으로·새로고침·주소창`, 2줄 `이전 탭·다음 탭·새 탭·탭 복원·탭 닫기`, 3줄 `Esc·복사·되돌리기·다시하기·캡쳐` 로 균형 있게 배치했다(라벨 `lineLimit(1)` + `minimumScaleFactor`, PC 가 허락한 키만 남김). `복사` 는 `Ctrl+C`(`{"t":"k","k":"Ctrl+C"}`)로, PC `control.py` `CHORDS` 의 `Ctrl+C` 를 보내고 누를 때 가벼운 촉각이 온다.
+  - **물리 마우스 가운데(휠) 단추**: `VideoSurfaceView` 에 `buttonMaskRequired = UIEvent.ButtonMask(rawValue: 1 << 2)` 인식기를 추가 — 직접 터치 모드는 누른 자리, 마우스 패드 모드는 커서 자리로 `middleClick`(`{"t":"c","b":"middle"}`)을 보낸다.
+  - 버전 `0.3.12` (빌드 `22`).
 - **v0.3.12 빌드 21 (블루투스 키보드 복구 · 미러링 진단 · 비밀 글 복사 보호 — 2027-01-01)**:
   - **블루투스(하드웨어) 키보드가 PC 화면에서 안 쳐지던 문제 복구**: 원인은 PC 화면(원격 제어)에서 하드웨어 키를 받는 상시 첫 응답자가 없었던 것 — 입력바의 `DuckTextField`는 하단 입력바가 떠 있고 그 칸이 실제로 포커스를 잡았을 때만 키를 받았고(자동 입력바는 `GCKeyboard.coalesced` 감지가 될 때만 포커스, 바깥 탭·화면 탭에 바로 포커스 해제), 주소창은 네이티브 `TextField`라 늘 받았다. 이제 **제어 모드가 켜져 있는 동안 PC 화면에 숨은 하드웨어 키 수신 칸(`backgroundKeyCatcher`)을 항상 두어** 입력바가 닫혀 있어도(또는 입력바가 포커스를 못 잡았을 때도) 블루투스 키보드로 친 글자·조합키가 PC로 전달된다. 화면(PC 영상)을 눌러도 포커스를 잃지 않고(`keepsFocusOnOutsideTap`), 다른 글자 입력칸(사이드바 입력칸)의 포커스는 뺏지 않으며, 다른 앱·잠금화면·주소창에 다녀오면(`scenePhase == .active`) 첫 응답자를 다시 잡는다. 자동으로 뜬 입력바는 하드웨어 키보드 감지와 상관없이 가상키보드를 올리지 않고 하드웨어 키를 받으며(`forceVirtualKeyboardOff`), 실제 하드웨어 키가 한 번이라도 들어오면 `hardwareKeyboardConnected` 로 기억한다.
   - **AirPlay 화면 미러링 4:3 원인 진단 1줄**: `연결 정보` 카드와 `화면 전환` 카드 맨 아래에 `외부 씬: 없음` / `외부 씬: connected 1920×1080 · 창 생성됨 · AirPlay·무선` 같은 실제 외부 디스플레이 씬 진단 상태를 표시한다(`UIApplication.shared.connectedScenes` 를 직접 확인 — `ExternalDisplayManager`·`ExternalDisplaySceneDelegate`·Info.plist `UIApplicationSceneManifest` 배선 점검).

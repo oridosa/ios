@@ -13,6 +13,13 @@ struct RootView: View {
                 HomeView()
             }
         }
+        // v0.3.12 빌드 22 — iOS 27 외부 디스플레이 씬(`UISceneAccessory`) 등록을 맡는 숨은 호스트.
+        .background(
+            ExternalSceneAccessoryHost(manager: session.externalDisplay)
+                .frame(width: 1, height: 1)
+                .opacity(0.02)
+                .allowsHitTesting(false)
+        )
         .animation(.easeInOut(duration: 0.2), value: session.connection?.id)
         .onAppear {
             session.refreshExternalDisplay()

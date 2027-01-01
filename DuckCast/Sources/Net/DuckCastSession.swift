@@ -177,6 +177,13 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // 외부 TV 출력 / AVPlayer(HLS·파일 바로 재생)
     @Published var externalDisplayConnected = false
+    /// v0.3.12 빌드 22 — TV 출력 방식(`둘 다` 기본 · `TV만` · `끄기`). `UserDefaults` `duckcast.externalOutputMode` 에 기억한다.
+    @Published var externalOutputMode: ExternalOutputMode = .both
+    /// v0.3.12 빌드 22 — `TV만` 모드에서 TV 로 보내느라 강제로 켠 마우스 패드인지(TV 가 끊기면 원래대로 돌린다).
+    private var touchpadForcedByTV = false
+    /// v0.3.12 빌드 22 — 지금 TV 가 아이패드 화면을 가져갔는지(`TV만` 모드로 연결됨).
+    /// 이때만 아이패드 영상 판을 비우고「TV로 보내는 중」안내를 띄운다. `둘 다` 모드에서는 아이패드 화면을 그대로 둔다.
+    var externalTakesOverIPad: Bool { externalDisplayConnected && externalOutputMode == .tvOnly }
     /// v0.3.12 빌드 21 — 지금 연결된 외부 디스플레이 씬 진단 1줄(연결 정보·화면 전환 카드에 표시).
     @Published var externalSceneDiagnostic: String = "외부 씬: 없음"
     @Published var mediaActive = false
@@ -356,6 +363,11 @@ final class DuckCastSession: NSObject, ObservableObject {
             mediaRepeatMode = repeatMode
         }
         virtualKeyboardOff = UserDefaults.standard.bool(forKey: "duckcast.virtualKeyboardOff")
+        // v0.3.12 빌드 22 — 저장해 둔 TV 출력 방식(기본 `둘 다`).
+        if let outputSaved = UserDefaults.standard.string(forKey: "duckcast.externalOutputMode"),
+           let outputMode = ExternalOutputMode(rawValue: outputSaved) {
+            externalOutputMode = outputMode
+        }
         player.setMode(streamMode)
         externalDisplay.start(session: self)
         installAudioObservers()
@@ -2481,12 +2493,45 @@ final class DuckCastSession: NSObject, ObservableObject {
             guard let self = self else { return }
             self.externalDisplayConnected = connected
             if connected {
-                // 외부 TV 로 보내는 동안 아이패드 화면은 마우스 패드·리모컨으로 쓴다.
-                self.touchpadMode = true
-                self.showNotice("TV로 보내는 중 — 아이패드를 마우스 패드처럼 써 주세요")
+                if self.externalOutputMode == .tvOnly {
+                    // `TV만` — 예전처럼 아이패드 화면은 마우스 패드·리모컨으로 쓴다.
+                    if !self.touchpadMode {
+                        self.touchpadMode = true
+                        self.touchpadForcedByTV = true
+                    }
+                    self.showNotice("TV로 보내는 중 — 아이패드를 마우스 패드처럼 써 주세요")
+                } else {
+                    // `둘 다` — 아이패드는 지금과 같은 화면 그대로, TV 에는 PC 화면만 함께 보낸다.
+                    self.showNotice("TV로 보내는 중 — TV에는 PC 화면만, 아이패드는 지금 화면 그대로예요")
+                }
+            } else if self.touchpadForcedByTV {
+                self.touchpadForcedByTV = false
+                if self.touchpadMode { self.touchpadMode = false }
             }
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    /// v0.3.12 빌드 22 — TV 출력 방식(`둘 다` · `TV만` · `끄기`)을 바꾸고 기억한다.
+    func setExternalOutputMode(_ newMode: ExternalOutputMode) {
+        guard externalOutputMode != newMode else { return }
+        externalOutputMode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: "duckcast.externalOutputMode")
+        externalDisplay.outputModeChanged()
+        switch newMode {
+        case .both:
+            showNotice("TV·아이패드에 함께 보내요")
+        case .tvOnly:
+            showNotice("TV에만 보내요 — 아이패드는 마우스 패드로 써요")
+        case .off:
+            showNotice("TV로 보내지 않아요")
+        }
+    }
+
+    /// v0.3.12 빌드 22 — 왼쪽 위 메뉴의 마우스 패드 켜기/끄기. 사용자가 직접 바꿨으니 TV 가 강제로 켠 표시를 지운다.
+    func toggleTouchpadMode() {
+        touchpadForcedByTV = false
+        touchpadMode.toggle()
     }
 
     func refreshExternalDisplay() {

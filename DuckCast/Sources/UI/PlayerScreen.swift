@@ -209,7 +209,7 @@ struct PlayerScreen: View {
                       systemImage: session.controlEnabled ? "hand.tap.fill" : "hand.tap")
             }
             Button {
-                session.touchpadMode.toggle()
+                session.toggleTouchpadMode()
             } label: {
                 Label(session.touchpadMode ? "마우스 패드 끄기" : "마우스 패드 켜기",
                       systemImage: "cursorarrow")
@@ -431,7 +431,7 @@ struct VideoArea: View {
             Color.black
             VideoSurfaceView(session: session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if session.externalDisplayConnected {
+            if session.externalTakesOverIPad {
                 ExternalDisplayHint()
             }
             statusOverlay

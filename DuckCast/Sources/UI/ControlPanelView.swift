@@ -552,29 +552,39 @@ struct ControlCard: View {
         let symbol: String?
     }
 
-    /// v0.3.3 · PC v0.10.2 — `/state.control.keys` 에 있는 것만 보인다(지금 누를 수 있는 단축키).
-    /// v0.3.4 (#15) — 되돌리기·다시하기 아이콘을 직관적인 화살표(`arrow.uturn.*`)와 글자로 바꿨다.
-    /// v0.3.6 (#807-9) — 뒤로 가기(`Alt+ArrowLeft`) · 앞으로 가기(`Alt+ArrowRight`)를 PC v0.10.4 부터 추가.
-    private let shortcuts: [Shortcut] = [
-        Shortcut(id: "Alt+ArrowLeft", title: "뒤로 가기", key: "Alt+ArrowLeft", accessible: "뒤로 가기 (Alt+←)", symbol: "arrow.left"),
-        Shortcut(id: "Alt+ArrowRight", title: "앞으로 가기", key: "Alt+ArrowRight", accessible: "앞으로 가기 (Alt+→)", symbol: "arrow.right"),
-        Shortcut(id: "Win+Shift+S", title: "📷 캡처", key: "Win+Shift+S", accessible: "화면 캡처 (Win+Shift+S)", symbol: nil),
-        Shortcut(id: "Escape", title: "Esc", key: "Escape", accessible: "Esc", symbol: nil),
-        Shortcut(id: "Ctrl+Z", title: "되돌리기", key: "Ctrl+Z", accessible: "되돌리기 (Ctrl+Z)", symbol: "arrow.uturn.backward"),
-        Shortcut(id: "Ctrl+Y", title: "다시하기", key: "Ctrl+Y", accessible: "다시하기 (Ctrl+Y)", symbol: "arrow.uturn.forward"),
-        // v0.3.12 · PC v0.10.10 (클로드 #867 규격 가) — 탭·주소창·새로고침 단축키.
-        Shortcut(id: "Ctrl+L", title: "주소창", key: "Ctrl+L", accessible: "주소창 (Ctrl+L)", symbol: "magnifyingglass"),
-        Shortcut(id: "Ctrl+T", title: "새 탭", key: "Ctrl+T", accessible: "새 탭 (Ctrl+T)", symbol: "plus"),
-        Shortcut(id: "Ctrl+Shift+T", title: "탭 복원", key: "Ctrl+Shift+T", accessible: "닫은 탭 복원 (Ctrl+Shift+T)", symbol: "plus.square.on.square"),
-        Shortcut(id: "Ctrl+W", title: "탭 닫기", key: "Ctrl+W", accessible: "탭 닫기 (Ctrl+W)", symbol: "xmark"),
-        Shortcut(id: "Ctrl+R", title: "새로고침", key: "Ctrl+R", accessible: "새로고침 (Ctrl+R)", symbol: "arrow.clockwise"),
-        Shortcut(id: "Ctrl+Tab", title: "다음 탭", key: "Ctrl+Tab", accessible: "다음 탭 (Ctrl+Tab)", symbol: "chevron.right"),
-        Shortcut(id: "Ctrl+Shift+Tab", title: "이전 탭", key: "Ctrl+Shift+Tab", accessible: "이전 탭 (Ctrl+Shift+Tab)", symbol: "chevron.left"),
+    /// v0.3.12 빌드 22 — 제어 단축키를 **3줄 · 4 / 5 / 5 대칭**으로 묶는다(사용자 확정 배치).
+    /// 1줄(탐색 · 4): 뒤로 · 앞으로 · 새로고침 · 주소창
+    /// 2줄(탭 · 5): 이전 탭 · 다음 탭 · 새 탭 · 탭 복원 · 탭 닫기
+    /// 3줄(조작 · 5): Esc · 복사 · 되돌리기 · 다시하기 · 캡쳐
+    /// (v0.3.3 · PC v0.10.2 — `/state.control.keys` 에 있는 것만 보인다. v0.3.12 · PC v0.10.10 — 탭·주소창·새로고침 단축키.)
+    private let shortcutRows: [[Shortcut]] = [
+        [
+            Shortcut(id: "Alt+ArrowLeft", title: "뒤로", key: "Alt+ArrowLeft", accessible: "뒤로 가기 (Alt+←)", symbol: "arrow.left"),
+            Shortcut(id: "Alt+ArrowRight", title: "앞으로", key: "Alt+ArrowRight", accessible: "앞으로 가기 (Alt+→)", symbol: "arrow.right"),
+            Shortcut(id: "Ctrl+R", title: "새로고침", key: "Ctrl+R", accessible: "새로고침 (Ctrl+R)", symbol: "arrow.clockwise"),
+            Shortcut(id: "Ctrl+L", title: "주소창", key: "Ctrl+L", accessible: "주소창 (Ctrl+L)", symbol: "magnifyingglass"),
+        ],
+        [
+            Shortcut(id: "Ctrl+Shift+Tab", title: "이전 탭", key: "Ctrl+Shift+Tab", accessible: "이전 탭 (Ctrl+Shift+Tab)", symbol: "chevron.left"),
+            Shortcut(id: "Ctrl+Tab", title: "다음 탭", key: "Ctrl+Tab", accessible: "다음 탭 (Ctrl+Tab)", symbol: "chevron.right"),
+            Shortcut(id: "Ctrl+T", title: "새 탭", key: "Ctrl+T", accessible: "새 탭 (Ctrl+T)", symbol: "plus"),
+            Shortcut(id: "Ctrl+Shift+T", title: "탭 복원", key: "Ctrl+Shift+T", accessible: "닫은 탭 복원 (Ctrl+Shift+T)", symbol: "plus.square.on.square"),
+            Shortcut(id: "Ctrl+W", title: "탭 닫기", key: "Ctrl+W", accessible: "탭 닫기 (Ctrl+W)", symbol: "xmark"),
+        ],
+        [
+            Shortcut(id: "Escape", title: "Esc", key: "Escape", accessible: "Esc", symbol: nil),
+            // v0.3.12 빌드 22 — 복사(Ctrl+C · PC `CHORDS` 의 `Ctrl+C`). PC 클립보드가 바뀌면 앱 클립보드에도 들어온다.
+            Shortcut(id: "Ctrl+C", title: "복사", key: "Ctrl+C", accessible: "복사 (Ctrl+C)", symbol: "doc.on.doc"),
+            Shortcut(id: "Ctrl+Z", title: "되돌리기", key: "Ctrl+Z", accessible: "되돌리기 (Ctrl+Z)", symbol: "arrow.uturn.backward"),
+            Shortcut(id: "Ctrl+Y", title: "다시하기", key: "Ctrl+Y", accessible: "다시하기 (Ctrl+Y)", symbol: "arrow.uturn.forward"),
+            Shortcut(id: "Win+Shift+S", title: "캡쳐", key: "Win+Shift+S", accessible: "화면 캡처 (Win+Shift+S)", symbol: "camera.viewfinder"),
+        ],
     ]
 
-    private var availableShortcuts: [Shortcut] {
+    /// PC 가 지금 누를 수 있다고 알려 준(`/state.control.keys`) 것만 남긴 줄들. 빈 줄은 뺀다.
+    private var availableShortcutRows: [[Shortcut]] {
         let keys = session.pcState.controlKeys
-        return shortcuts.filter { keys.contains($0.key) }
+        return shortcutRows.map { row in row.filter { keys.contains($0.key) } }.filter { !$0.isEmpty }
     }
 
     private var summary: String {
@@ -667,22 +677,20 @@ struct ControlCard: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if !availableShortcuts.isEmpty {
-                    if availableShortcuts.count > 4 {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                            ForEach(availableShortcuts) { item in
-                                shortcutButton(item)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 6) {
-                            ForEach(availableShortcuts) { item in
-                                shortcutButton(item)
+                let rows = availableShortcutRows
+                if !rows.isEmpty {
+                    // v0.3.12 빌드 22 — 컴팩트 버튼(높이 34pt)을 3줄 · 4 / 5 / 5 로 균형 있게 배치.
+                    VStack(spacing: 5) {
+                        ForEach(rows.indices, id: \.self) { index in
+                            HStack(spacing: 5) {
+                                ForEach(rows[index]) { item in
+                                    shortcutButton(item)
+                                }
                             }
                         }
                     }
                 } else if session.controlEnabled && session.pcState.mode != "media" && !session.pcState.resting && !session.pcState.sleeping {
-                    Text("PC에서 제어를 켜면 📷 캡처 · Esc · 되돌리기 · 다시하기 단축키가 여기 나타나요. (PC v0.10.4 는 뒤로 가기 · 앞으로 가기도)")
+                    Text("PC에서 제어를 켜면 되돌리기 · 새 탭 · 주소창 같은 단축키가 여기 나타나요.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -692,27 +700,52 @@ struct ControlCard: View {
 
     private func shortcutButton(_ item: Shortcut) -> some View {
         Button {
+            // v0.3.12 빌드 22 — 누를 때 촉각(제어가 켜져 있고 PC 가 허락한 상태일 때만).
+            if session.controlEnabled && session.pcState.controlAllowed {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
             session.sendKey(item.key)
         } label: {
-            VStack(spacing: 2) {
+            VStack(spacing: 1) {
                 if let symbol = item.symbol {
                     Image(systemName: symbol)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                     Text(item.title)
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                        .minimumScaleFactor(0.7)
                 } else {
                     Text(item.title)
-                        .font(.footnote.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                        .minimumScaleFactor(0.75)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 40)
+            .padding(.horizontal, 2)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(CompactShortcutButtonStyle())
         .accessibilityLabel(item.accessible)
+    }
+}
+
+/// v0.3.12 빌드 22 — `제어` 카드 단축키 버튼. 큰 캡슐(`.bordered`) 패딩을 걷어 내고
+/// 한 줄에 4~5개가 균형 있게 들어가는 컴팩트 버튼(높이 34pt · 아이콘 12pt · 글자 10.5pt).
+private struct CompactShortcutButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Color.accentColor)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(configuration.isPressed ? 0.24 : 0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.accentColor.opacity(0.22), lineWidth: 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -1192,6 +1225,8 @@ struct WindowsCard: View {
                     sleepButton
                 }
 
+                tvOutputSection
+
                 brightnessSection
 
                 // v0.3.6 · PC v0.10.4 (#807-5) — PC 화면이 절전모드로 어두워진 상태인지 배지로 보여 준다.
@@ -1261,6 +1296,39 @@ struct WindowsCard: View {
         .onAppear {
             if let level = session.pcState.brightLevel { brightDraft = Double(level) }
             session.refreshExternalDisplay()
+        }
+    }
+
+    // MARK: - v0.3.12 빌드 22 — TV 출력 방식(둘 다 · TV만 · 끄기)
+
+    /// TV(외부 디스플레이 · AirPlay 화면 미러링 · USB-C HDMI) 출력 방식 선택.
+    /// `둘 다`(기본): TV 에는 도구 없는 16:9 PC 화면만, 아이패드에는 지금과 같은 화면을 함께.
+    /// `TV만`: TV 에 PC 화면만 보내고 아이패드 영상 판은 비워 마우스 패드·리모컨으로 쓴다.
+    /// `끄기`: 외부 TV 로 보내지 않는다.
+    private var tvOutputSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("TV 출력", systemImage: "tv")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if session.externalDisplayConnected {
+                    Text("TV 연결됨")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.green)
+                }
+            }
+            Picker("TV 출력", selection: Binding(get: { session.externalOutputMode },
+                                               set: { session.setExternalOutputMode($0) })) {
+                ForEach(ExternalOutputMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(session.externalOutputMode.hint)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

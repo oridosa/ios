@@ -26,7 +26,7 @@ struct VideoSurfaceView: UIViewRepresentable {
         uiView.setVideoSize(session.videoSize)
         uiView.setTouchpad(session.touchpadMode)
         uiView.setZoom(scale: session.zoomScale, pan: session.zoomPan)
-        uiView.setVideoDetached(session.externalDisplayConnected)
+        uiView.setVideoDetached(session.externalTakesOverIPad)
         uiView.setLocked(session.uiLocked)
         uiView.refreshCursor()
     }
@@ -55,6 +55,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var padTwoFingerPanRecognizer: UIPanGestureRecognizer!
     /// v0.3.4 (#767) — 블루투스 마우스 오른쪽 단추(secondary click).
     private var secondaryTapRecognizer: UITapGestureRecognizer!
+    /// v0.3.12 빌드 22 — 블루투스 마우스 가운데(휠) 단추(middle click · `UIEvent.ButtonMask` 1<<2).
+    private var tertiaryTapRecognizer: UITapGestureRecognizer!
     /// 핀치가 도는 동안에는 pan 이 확대 화면을 함부로 밀지 않는다(확대 중 화면이 튀던 원인).
     private var pinching = false
     private var lastPinchEnd = Date.distantPast
@@ -223,9 +225,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
                 CATransaction.commit()
             }
         }
-        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다.
+        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다. (`TV만` 모드에서 아이패드를 마우스 패드로 쓸 때만 —
+        //  `둘 다` 모드의 TV 에는 PC 화면만 깨끗하게 보낸다.)
         session.externalDisplay.updateCursor(point: session.cursorPoint,
-                                              visible: touchpadMode && session.controlEnabled && session.pcState.controlAllowed,
+                                              visible: touchpadMode && session.externalTakesOverIPad
+                                                  && session.controlEnabled && session.pcState.controlAllowed,
                                               videoSize: videoSize)
     }
 
@@ -352,7 +356,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         let all: [UIGestureRecognizer?] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer, panRecognizer,
                                            pinchRecognizer, padPanRecognizer, padLongPressRecognizer,
                                            padTapRecognizer, padTwoFingerTapRecognizer, padTwoFingerPanRecognizer,
-                                           secondaryTapRecognizer]
+                                           secondaryTapRecognizer, tertiaryTapRecognizer]
         pinching = false
         lastPinchEnd = Date()
         for recognizer in all.compactMap({ $0 }) where recognizer.state == .began || recognizer.state == .changed {
@@ -418,6 +422,15 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         secondaryTapRecognizer.cancelsTouchesInView = false
         secondaryTapRecognizer.delegate = self
         addGestureRecognizer(secondaryTapRecognizer)
+
+        // v0.3.12 빌드 22 — 블루투스 마우스 가운데(휠) 단추. 왼쪽(.primary)·오른쪽(.secondary)과 버튼 마스크가 달라 겹치지 않는다.
+        tertiaryTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTertiaryTap(_:)))
+        tertiaryTapRecognizer.numberOfTapsRequired = 1
+        tertiaryTapRecognizer.numberOfTouchesRequired = 1
+        tertiaryTapRecognizer.buttonMaskRequired = UIEvent.ButtonMask(rawValue: 1 << 2)
+        tertiaryTapRecognizer.cancelsTouchesInView = false
+        tertiaryTapRecognizer.delegate = self
+        addGestureRecognizer(tertiaryTapRecognizer)
 
         let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer,
                                                         panRecognizer, pinchRecognizer]
@@ -666,6 +679,22 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         } else {
             let (x, y) = normalized(recognizer.location(in: self))
             session.click(x: x, y: y, right: true)
+        }
+    }
+
+    /// v0.3.12 빌드 22 — 블루투스 마우스 가운데(휠) 단추 → PC 휠 클릭.
+    @objc private func handleTertiaryTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, let session = session else { return }
+        if Date().timeIntervalSince(lastDragEnd) < 0.35 { return }
+        if session.controlEnabled {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        if touchpadMode {
+            let point = session.cursorPoint
+            session.middleClick(x: Double(point.x), y: Double(point.y))
+        } else {
+            let (x, y) = normalized(recognizer.location(in: self))
+            session.middleClick(x: x, y: y)
         }
     }
 
