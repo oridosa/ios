@@ -117,6 +117,59 @@ struct SleepingBanner: View {
     }
 }
 
+/// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운 배너(`/state.shutdown.left > 0`).
+/// 화면 위쪽에 크게 `N초 뒤 PC를 꺼요` 와 `[취소]` 버튼을 보여 준다.
+/// `[취소]` → `POST /api/shutdown cancel=1` (DuckCastSession.cancelShutdown).
+struct ShutdownCountdownBanner: View {
+    let seconds: Int
+    let busy: Bool
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "power")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.white)
+            Text("\(seconds)초 뒤 PC를 꺼요")
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
+            Button(action: onCancel) {
+                Group {
+                    if busy {
+                        ProgressView().controlSize(.small).tint(.white)
+                    } else {
+                        Text("취소")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(minWidth: 52, minHeight: 34)
+                .padding(.horizontal, 6)
+                .background(Capsule().fill(Color.white.opacity(0.22)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.55), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(busy)
+            .accessibilityLabel("PC 끄기 취소")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.72, green: 0.12, blue: 0.12).opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.28), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 14, x: 0, y: 6)
+        .frame(maxWidth: 420)
+    }
+}
+
 /// 어두운 영상 위에 얹는 동그란 버튼 배경.
 struct FloatingIconButton: View {
     let systemName: String

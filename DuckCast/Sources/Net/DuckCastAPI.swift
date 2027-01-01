@@ -930,22 +930,24 @@ enum DuckCastAPI {
         }
     }
 
-    /// v0.3.13 빌드 25 · PC v0.10.12 — `POST /api/shutdown` (`confirm=1`): 송출을 중지하고 PC를 종료한다.
-    /// 404 면 `.featureNeedsUpdate("0.10.12")`, 성공이면 `{"ok": true, …}` 를 돌려준다.
-    static func shutdown(connection: DuckConnection, token: String?) async throws -> [String: Any] {
+    /// v0.3.13 빌드 25 · PC v0.10.12 — `POST /api/shutdown`: 송출을 중지하고 PC를 종료한다.
+    /// - `cancel: false` → `confirm=1`: 10초 세기 시작(`{"ok": true, "left": 10}`).
+    /// - `cancel: true` → `cancel=1`: 세는 중 취소(`{"ok": true, "left": 0}` · 이미 끄는 중이면 `{"ok": false, "reason": "late", …}`).
+    /// 404 면 `.featureNeedsUpdate("0.10.12")`, 성공이면 PC 가 준 JSON 을 돌려준다.
+    static func shutdown(connection: DuckConnection, token: String?, cancel: Bool = false) async throws -> [String: Any] {
         guard let url = connection.httpURL(path: "/api/shutdown", includePin: token == nil) else {
             throw DuckCastAPIError.badURL
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        // PC 가 응답한 뒤 5초 뒤에 꺼진다 — 늦게라도 답을 받을 수 있게 여유를 둔다.
+        // 응답은 바로 오고 PC 가 10초를 세는 동안 연결을 유지한다.
         request.timeoutInterval = 12
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         DuckCastAPI.applyCommonHeaders(to: &request)
         if let token = token, !token.isEmpty {
             request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
         }
-        request.httpBody = "confirm=1".data(using: .utf8)
+        request.httpBody = (cancel ? "cancel=1" : "confirm=1").data(using: .utf8)
 
         let session = DuckCastAPI.sharedSession
 

@@ -96,6 +96,12 @@ final class MediaPlayerController: NSObject, ObservableObject {
     var onPlaybackEndedEarly: ((Double, Double) -> Void)?
     /// v0.3.12 — 지금 아이템이 끝까지 재생됐는지(끝난 뒤 새 트랙 주소가 오면 자동 재생).
     private var reachedEnd = false
+    /// v0.3.13 빌드 26 · 클로드 #888 — 끝 알림이 전체 길이보다 3초 넘게 모자랄 때
+    /// 같은 자리·같은 주소에서 다시 열어 본 표시(`주소|끝난 자리`). 같은 자리에서 또 오면 그때는 진짜 끝으로 본다.
+    private var lastEarlyEndRetryKey = ""
+    /// v0.3.13 빌드 26 · 클로드 #888 — 진단 로그용: 오디오 세션 끊김(interruption)을 마지막으로 받은 시각.
+    private var lastInterruptionAt: Date?
+    private var interruptionObserver: NSObjectProtocol?
 
     // MARK: - v0.3.12 빌드 20 — 백그라운드·잠금화면·다른 앱 전환에서도 링크 영상 AirPlay 유지
     /// 백그라운드에서 영상을 살려 두는 동안의 임시 여유 시간(오디오 백그라운드 모드가 이어 가고,
@@ -126,7 +132,18 @@ final class MediaPlayerController: NSObject, ObservableObject {
     override init() {
         super.init()
         installRemoteCommands()
+        installInterruptionObserver()
         installPlayer()
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #888 — 끝 알림 진단에 “그때 오디오 세션이 끊겼었는지”를 적으려고 시각만 적어 둔다.
+    /// (오디오 세션 복구 자체는 `DuckCastSession.handleAudioInterruption` 이 한다.)
+    private func installInterruptionObserver() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.lastInterruptionAt = Date()
+        }
     }
 
     private func installRemoteCommands() {
@@ -315,6 +332,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
     deinit {
         retryWork?.cancel()
         removePlayerObservers()
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let observer = endObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -522,14 +542,10 @@ final class MediaPlayerController: NSObject, ObservableObject {
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                                object: item, queue: .main) { [weak self] _ in
             guard let self = self else { return }
-            self.isPlaying = false
-            self.wantsPlayback = false
-            self.reachedEnd = true
-            self.publishNowPlaying(force: true)
-            // v0.3.13 빌드 25 — 조각 목록이 `/state.duration` 보다 먼저 끝났는지 먼저 살펴본다.
-            self.reportEarlyEndIfNeeded()
-            // v0.3.12 — 반복 재생(한 곡 반복·전체 반복) 판단은 세션이 맡는다.
-            self.onPlaybackEnded?()
+            // v0.3.13 빌드 26 · 클로드 #888 — 끝 알림이 왔는데 전체 길이보다 3초 넘게 모자라면
+            // 끝으로 보지 않고 같은 자리에서 한 번 다시 열어 본다(같은 자리·주소당 1회).
+            if self.retryEarlyEndIfNeeded() { return }
+            self.finishPlaybackAtEnd()
         }
         // v0.3.10 — 시스템이 스톨을 알려 주면 더 빨리(2.5초) 자동 복구를 시작한다.
         stalledObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled,
@@ -586,22 +602,76 @@ final class MediaPlayerController: NSObject, ObservableObject {
         publishNowPlaying(force: true)
     }
 
-    /// v0.3.13 빌드 25 — 링크 재생(HLS)이 PC 가 알려 준 전체 길이(`/state.duration`)보다 먼저 끝났는지 본다.
-    /// AVPlayer 는 PC 가 보낸 조각 목록(`index.m3u8`)에 적힌 데까지만 재생할 수 있다. 조각 목록의 끝이
-    /// `/state.duration` 보다 눈에 띄게 짧으면(1.5초 초과) 그 사실을 세션에 알려 한 번 안내한다.
-    /// (플레이어가 버퍼를 남기고 멈춘 것이 아니라 PC 가 보낸 목록 자체가 짧다는 뜻 — 원인은 PC 쪽이다.)
+    /// 끝으로 인정된 재생 종료 처리: 상태를 끝으로 맞추고 조기 종료 안내·반복 판단을 세션에 넘긴다.
+    private func finishPlaybackAtEnd() {
+        isPlaying = false
+        wantsPlayback = false
+        reachedEnd = true
+        publishNowPlaying(force: true)
+        // v0.3.13 빌드 25 — 조각 목록이 `/state.duration` 보다 먼저 끝났는지 먼저 살펴본다.
+        reportEarlyEndIfNeeded()
+        // v0.3.12 — 반복 재생(한 곡 반복·전체 반복) 판단은 세션이 맡는다.
+        onPlaybackEnded?()
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #888 — `AVPlayerItemDidPlayToEndTime` 이 왔는데 표시 시간이 전체 길이보다
+    /// 3초 넘게 모자라면 끝으로 보지 않고 같은 자리에서 `reopenCurrentItem(keepPosition: true)` 를 한 번 시도한다.
+    /// 같은 주소·같은 자리에서 또 끝 알림이 오면 그때는 진짜 끝으로 본다(무한 반복 방지).
+    /// - Returns: 다시 열었으면 true(이번 끝 알림은 종료로 처리하지 않는다).
+    private func retryEarlyEndIfNeeded() -> Bool {
+        guard isHLS else { return false }
+        let sec = player.currentTime().seconds
+        if sec.isFinite { currentTime = max(0, sec) }
+        let endedAt = displayTime
+        let stated = displayDuration
+        guard stated > 1, stated - endedAt > 3.0 else { return false }
+        let key = "\(hlsURL?.absoluteString ?? "")|\(Int(endedAt.rounded()))"
+        if lastEarlyEndRetryKey == key { return false }
+        lastEarlyEndRetryKey = key
+        logHLSEnd(event: "early-end-retry", endedAt: endedAt, stated: stated)
+        reopenCurrentItem(keepPosition: true)
+        return true
+    }
+
+    /// v0.3.13 빌드 25/26 — 링크 재생(HLS)이 PC 가 알려 준 전체 길이(`/state.duration`)보다 먼저 끝났는지 본다.
+    /// 진단 한 줄(`hls-end`)을 남기고, 1.5초 넘게 짧으면 세션에 알려 한 번 안내한다.
     private func reportEarlyEndIfNeeded() {
         guard isHLS else { return }
         let sec = player.currentTime().seconds
         if sec.isFinite { currentTime = max(0, sec) }
-        let endedAt = startOffset + currentTime
+        let endedAt = displayTime
         let stated = displayDuration
-        let itemTotal = player.currentItem?.duration.seconds ?? .nan
-        let itemText = (itemTotal.isFinite && itemTotal > 0) ? String(format: "%.1f", itemTotal) : "inf"
-        NSLog("[DuckCast] hls-end at=%.1f stated=%.1f item=%@ vodStart=%.1f vodMedia=%.1f ahead=%.1f",
-              endedAt, stated, itemText, startOffset, mediaSpan, computeAhead())
+        logHLSEnd(event: "end", endedAt: endedAt, stated: stated)
         guard stated > 1, stated - endedAt > 1.5 else { return }
         onPlaybackEndedEarly?(endedAt, stated)
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #888 — `hls-end` 진단 한 줄.
+    /// `seekableTimeRanges` 끝, `reasonForWaitingToPlay`, `item.errorLog()` 마지막 줄, 오디오 세션 끊김(interruption) 경과도 남긴다.
+    private func logHLSEnd(event: String, endedAt: Double, stated: Double) {
+        let item = player.currentItem
+        let itemTotal = item?.duration.seconds ?? .nan
+        let itemText = (itemTotal.isFinite && itemTotal > 0) ? String(format: "%.1f", itemTotal) : "inf"
+        var seekableText = "-"
+        if let last = item?.seekableTimeRanges.last?.timeRangeValue {
+            let end = (isHLS ? startOffset : 0) + last.start.seconds + last.duration.seconds
+            if end.isFinite { seekableText = String(format: "%.1f", end) }
+        }
+        let waiting = player.reasonForWaitingToPlay?.rawValue ?? "-"
+        var errorLogText = "-"
+        if let last = item?.errorLog()?.events.last {
+            let comment = (last.errorComment ?? "").replacingOccurrences(of: "\n", with: " ")
+            errorLogText = "\(last.errorDomain)(\(last.errorStatusCode)) \(comment.prefix(120))"
+        }
+        let interruptionText: String
+        if let at = lastInterruptionAt {
+            interruptionText = String(format: "%.1fs ago", Date().timeIntervalSince(at))
+        } else {
+            interruptionText = "-"
+        }
+        NSLog("[DuckCast] hls-end event=%@ at=%.1f stated=%.1f item=%@ vodStart=%.1f vodMedia=%.1f ahead=%.1f seekableEnd=%@ waiting=%@ err=%@ interruption=%@",
+              event, endedAt, stated, itemText, startOffset, mediaSpan, computeAhead(),
+              seekableText, waiting, errorLogText, interruptionText)
     }
 
     /// v0.3.12 — 정확한 자리(tolerance 0)로 옮긴 뒤 재생을 시작한다.
@@ -838,6 +908,7 @@ final class MediaPlayerController: NSObject, ObservableObject {
         stalledNoticeAt = nil
         mending = false
         bufferedRanges = []
+        lastEarlyEndRetryKey = ""
         player.pause()
         player.replaceCurrentItem(with: nil)
         detachObservers()

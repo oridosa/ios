@@ -144,7 +144,21 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var clipLoading = false
     @Published var clipError: String?
     /// 사이드바 `[유튜브·영상 링크]` 칸에 채워 넣을 글(클립보드 항목·현재 재생 링크가 채운다).
-    @Published var linkDraft: String = ""
+    @Published var linkDraft: String = "" {
+        didSet {
+            // v0.3.13 빌드 26 · 클로드 #890 — 가려 둔 비밀 주소(`host/…`)를 사용자가 고치거나 지우면
+            // 기억해 둔 원본 주소도 버린다.
+            if !secretCurrentDisplay.isEmpty && linkDraft != secretCurrentDisplay {
+                secretCurrentURL = nil
+                secretCurrentDisplay = ""
+            }
+        }
+    }
+    /// v0.3.13 빌드 26 · 클로드 #890 — `GET /api/current_url` 이 `secret == true` 로 가려 준 주소의 **원본**.
+    /// 입력 칸에는 `host/…` 만 보여 주고, `[▶ 바로 재생]` 은 이 원본 주소를 보낸다(메모리에만 둔다).
+    @Published var secretCurrentURL: String? = nil
+    /// 가려서 입력 칸에 채운 표시 문자열(`host/…`). 칸이 이 값 그대로일 때만 원본을 쓴다.
+    @Published var secretCurrentDisplay: String = ""
     /// 지금 PC 가 재생 중인 영상의 주소(앱이 시작했거나 클립보드에서 찾음 — `/state` 에는 주소가 없다).
     @Published var currentPlayURL: String = ""
 
@@ -155,6 +169,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var privacyBusy = false
     /// v0.3.13 빌드 25 · PC v0.10.12 — `POST /api/shutdown` 응답을 기다리는 중(두 번 눌러 두 번 보내지 않게).
     @Published var shutdownBusy = false
+    /// v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — PC 끄기 카운트다운 남은 초(`/state.shutdown.left`).
+    /// 받은 시각과 함께 기억해 화면에서 1초마다 줄여 보여 준다(0 이면 세는 중이 아님).
+    @Published private(set) var shutdownLeft = 0
     /// v0.3.13 — 도구창(오른쪽 오버레이)의 특정 카드를 열어 달라는 요청(상·하단 단축바의 카드 바로가기·창 선택).
     @Published var toolCardRequestTick = 0
     private(set) var toolCardRequest: ToolCardID? = nil
@@ -279,6 +296,19 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// v0.3.13 빌드 25 — HLS 조각 목록이 `/state.duration` 보다 먼저 끝났다는 안내를 마지막으로 띄운 주소.
     /// (같은 주소에서 스톨 복구·반복으로 되풀이해 뜨지 않게 한 번만 안내한다.)
     private var lastEarlyEndNoticeKey = ""
+    /// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운을 마지막으로 받은 시각과 요청 표시들.
+    private var shutdownLeftSyncedAt = Date()
+    /// PC 끄기(`confirm=1`)를 보내고 시작됐는지 — 연결이 끊기면 재연결 대신 홈으로 돌아가는 판단에 쓴다.
+    private var shutdownRequested = false
+    /// confirm 답 직후 늦게 도착한 옛 `/state`(shutdown: null)가 시작한 카운트다운을 지우지 않게 하는 유예.
+    private var shutdownGraceUntil = Date.distantPast
+    /// `/state.shutdown.error` 를 마지막으로 안내한 문구(같은 문구 반복 스팸 방지).
+    private var lastShutdownStateError = ""
+    /// v0.3.13 빌드 26 · 클로드 #890 — 이번 연결에서 `/state` 를 한 번이라도 반영했는지.
+    /// 처음 상태에 실려 온 지난 `privacy_info.off` 는 안내하지 않는다.
+    private var hasAppliedPCState = false
+    /// `/state.error` 를 마지막으로 안내한 문구(같은 문구 반복 스팸 방지).
+    private var lastStateErrorNotice = ""
     /// v0.3.11 · 클로드 #854 — `/state` 맨 바깥 `generation` 의 마지막 값. PC 앱이 다시 켜져 0 부터 다시 시작하는 것을 감지한다.
     private var lastStateGeneration = -1
     /// v0.3.11 — 링크 재생(media)에 들어갈 때 켜져 있던 제어 모드를 기억했다가 화면 모드로 돌아오면 되살린다.
@@ -555,6 +585,15 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.connection = connection
         self.status = .connecting
         self.pcState = PCState()
+        self.hasAppliedPCState = false
+        self.lastStateErrorNotice = ""
+        self.lastShutdownStateError = ""
+        self.shutdownRequested = false
+        self.shutdownGraceUntil = Date.distantPast
+        self.shutdownLeft = 0
+        self.shutdownLeftSyncedAt = Date()
+        self.secretCurrentURL = nil
+        self.secretCurrentDisplay = ""
         self.outsideClosedHandled = false
         self.windowMax = 2
         self.selectedWindowIDs = []
@@ -669,6 +708,15 @@ final class DuckCastSession: NSObject, ObservableObject {
         connection = nil
         status = .idle
         pcState = PCState()
+        hasAppliedPCState = false
+        lastStateErrorNotice = ""
+        lastShutdownStateError = ""
+        shutdownRequested = false
+        shutdownGraceUntil = Date.distantPast
+        shutdownLeft = 0
+        shutdownLeftSyncedAt = Date()
+        secretCurrentURL = nil
+        secretCurrentDisplay = ""
         outsideClosedHandled = false
         windowMax = 2
         selectedWindowIDs = []
@@ -1010,6 +1058,12 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     private func handleConnectFailure(_ error: Error) {
+        // v0.3.13 빌드 26 · 클로드 #890 — PC 끄기가 시작된 뒤(카운트다운 끝·끄는 중) 연결이 끊기면
+        // 다시 붙으려 하지 않고 홈으로 돌아간다(PC 가 실제로 꺼진 것).
+        if shutdownIsGoing {
+            finishShutdownToHome()
+            return
+        }
         let message = DuckCastSession.describe(error)
         if let apiError = error as? DuckCastAPIError {
             switch apiError {
@@ -1038,6 +1092,12 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     private func scheduleReconnect(message: String) {
         guard !intentionalDisconnect, !reconnectScheduled, let connection = connection else { return }
+        // v0.3.13 빌드 26 · 클로드 #890 — PC 끄기를 시작한 뒤 연결이 끊기면 재연결을 포기하고 홈으로 돌아간다.
+        // (카운트다운 중의 잠깐 끊김은 평소처럼 다시 붙어 본다 — PC 가 아직 안 꺼졌을 수 있다.)
+        if shutdownIsGoing {
+            finishShutdownToHome()
+            return
+        }
         // v0.3.12 — 연결이 끊겼다가 자동으로 다시 붙을 때도 켜 둔 제어 모드를 기억했다가 되살린다.
         // (실기 제보: "연결 끊겼다가 다시 연결되면 꺼지나보네")
         if controlEnabled && !controlPending { restoreControlWanted = true }
@@ -1083,6 +1143,11 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     private func fail(_ message: String) {
+        // v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 요청 뒤 끝내 연결이 돌아오지 않으면 실패 화면 대신 홈으로.
+        if shutdownRequested {
+            finishShutdownToHome()
+            return
+        }
         reconnectScheduled = false
         reconnectGeneration += 1
         restoreControlWanted = false
@@ -1477,11 +1542,26 @@ final class DuckCastSession: NSObject, ObservableObject {
     private func setPCState(_ state: PCState, fromMedia: Bool = false) {
         let wasAllowed = pcState.controlAllowed
         let previousPrivacyOff = pcState.privacyOff
+        let previousMode = pcState.mode
+        let hadPCState = hasAppliedPCState
         pcState = state
         // v0.3.13 · PC v0.10.12 — 프라이버시 가림막이 꺼진 까닭(`privacy_info.off`)이 새로 채워지면 짧게 알린다.
-        if !state.privacyOff.isEmpty && state.privacyOff != previousPrivacyOff {
+        // v0.3.13 빌드 26 · 클로드 #890 — 처음 연결 직후 들어온 `off` 는 지난 일(이미 꺼져 있던 상태)이라 무시한다.
+        if hadPCState, !state.privacyOff.isEmpty, state.privacyOff != previousPrivacyOff {
             showNotice(DuckCastSession.privacyOffMessage(state.privacyOff))
         }
+        // v0.3.13 빌드 26 · 클로드 #890 — 영상/링크 재생 중 `/state.error` 가 새로 채워지면 짧게 알린다.
+        // (같은 문구가 /state 마다 다시 와도 한 번만 — 비었다가 다시 차거나 문구가 바뀌면 또 알린다.)
+        let errorText = state.stateError.trimmingCharacters(in: .whitespacesAndNewlines)
+        if errorText.isEmpty {
+            lastStateErrorNotice = ""
+        } else if errorText != lastStateErrorNotice,
+                  state.mode == "media" || previousMode == "media" || mediaPlayer.isActive {
+            lastStateErrorNotice = errorText
+            showNotice(errorText)
+        }
+        // v0.3.13 빌드 26 · 클로드 #890 — `/state.shutdown` 카운트다운·실패 안내.
+        syncShutdownState(from: state)
         // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
         // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
         if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia && !restoreControlWanted {
@@ -1598,6 +1678,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             mediaControlWanted = true
         }
         setPCState(state, fromMedia: leavingMedia)
+        // v0.3.13 빌드 26 · 클로드 #890 — 이제 이번 연결의 `/state` 를 한 번 반영했다(다음부터 변화만 안내).
+        hasAppliedPCState = true
         // v0.3.10 — 새로고침으로 토큰이 바뀌었어도 켜 두었던 제어 모드를 되살린다(PC 가 막았으면 안 되살림).
         restoreControlIfNeeded(state)
         // v0.3.11 — media → screen 복귀: 제어 모드가 꺼졌으면 PC 가 잠그지 않은 한 되살린다.
@@ -2097,9 +2179,16 @@ final class DuckCastSession: NSObject, ObservableObject {
                     guard self.connection?.id == connection.id else { return }
                     if result.secret {
                         let host = URL(string: result.url)?.host ?? ""
-                        self.linkDraft = host.isEmpty ? "비밀 주소 …" : "\(host)/…"
-                        self.showNotice("비밀 주소라 원문 대신 가려서 채웠어요")
+                        let masked = host.isEmpty ? "비밀 주소 …" : "\(host)/…"
+                        // v0.3.13 빌드 26 · 클로드 #890 — 입력 칸에는 가려서 보여 주고, 원본 주소는 메모리에 둔다.
+                        // `[▶ 바로 재생]` 은 이 원본 주소로 요청한다(칸을 직접 고치면 기억한 원본을 버린다).
+                        self.secretCurrentURL = result.url
+                        self.secretCurrentDisplay = masked
+                        self.linkDraft = masked
+                        self.showNotice("비밀 주소라 원문 대신 가려서 채웠어요 — [바로 재생]은 원래 주소로 돼요")
                     } else {
+                        self.secretCurrentURL = nil
+                        self.secretCurrentDisplay = ""
                         self.linkDraft = result.url
                         let browser = result.browser.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.showNotice(browser.isEmpty ? "현재 주소를 링크 칸에 채웠어요" : "현재 주소를 링크 칸에 채웠어요 (\(browser))")
@@ -2128,8 +2217,12 @@ final class DuckCastSession: NSObject, ObservableObject {
             return
         }
         if !pcState.privacy, pcState.privacyCan == false {
+            // v0.3.13 빌드 26 · 클로드 #890 — raw reason(old_windows·no_key …) 대신
+            // PC 가 준 사람용 글(`privacy_info.error`)을 먼저 보여 준다.
+            let errorText = pcState.privacyError.trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = pcState.privacyReason.trimmingCharacters(in: .whitespacesAndNewlines)
-            showNotice(reason.isEmpty ? "지금은 프라이버시 가림막을 켤 수 없어요" : reason)
+            let message = !errorText.isEmpty ? errorText : reason
+            showNotice(message.isEmpty ? "지금은 프라이버시 가림막을 켤 수 없어요" : message)
             return
         }
         setPrivacy(!pcState.privacy)
@@ -2194,8 +2287,10 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// `≡` 메뉴의 [중지 후 시스템 종료] — 송출을 중지하고 PC를 종료한다.
     /// - `/state.api.shutdown == 1` 인 PC(v0.10.12+)에서만 동작한다(아니면 "PC 업데이트 후 사용 가능" 안내).
-    /// - `POST /api/shutdown` `confirm=1` (PIN 쿠키·앱 머리말 포함) → 성공하면 `"5초 후 PC가 종료돼요"`
-    ///   안내를 띄우고 세션을 정리한다(연결·플레이어·상태를 놓고 홈 화면으로).
+    /// - `POST /api/shutdown` `confirm=1` (PIN 쿠키·앱 머리말 포함) → `{"ok":true,"left":10}`.
+    ///   v0.3.13 빌드 26 · 클로드 #890: 성공해도 **연결을 끊지 않는다** — 카운트다운 배너(`[취소]`)로
+    ///   취소할 수 있고 윈도우가 거절한 까닭(`/state.shutdown.error`)도 볼 수 있어야 하기 때문이다.
+    ///   PC 가 실제로 꺼져 연결이 끊긴 뒤에만 `finishShutdownToHome()` 이 홈으로 돌려보낸다.
     /// - 확인 팝업(`송출을 중지하고 PC를 종료할까요?`)은 PlayerScreen 이 띄우고, 이 메서드는 실제 요청만 한다.
     func shutdownPC() {
         guard let connection = connection else { return }
@@ -2215,13 +2310,18 @@ final class DuckCastSession: NSObject, ObservableObject {
                     guard self.connection?.id == connection.id else { return }
                     let ok = (json["ok"] as? Bool) ?? (json["error"] == nil)
                     if ok {
-                        // PC 가 꺼지므로 보던 자리·밖 주소 세션도 정리한다.
-                        self.disconnect()
-                        // 홈으로 돌아간 뒤에도 보이도록 정리 후에 띄운다(RootView 가 홈에서도 보여 준다).
-                        self.showNotice("5초 후 PC가 종료돼요")
+                        let left = DuckCastSession.intValue(json["left"]) ?? 0
+                        self.shutdownRequested = true
+                        self.shutdownGraceUntil = Date().addingTimeInterval(2.5)
+                        self.applyShutdownLeft(left)
+                        if left <= 0 { self.showNotice("이미 PC를 끄는 중이에요") }
+                        self.pollState()
+                        self.pollStateBurst()
                     } else {
-                        let text = (json["error"] as? String) ?? (json["message"] as? String) ?? ""
-                        self.showNotice(text.isEmpty ? "PC를 종료하지 못했어요." : text)
+                        let reason = (json["reason"] as? String) ?? ""
+                        let text = ((json["error"] as? String) ?? (json["message"] as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.showNotice(text.isEmpty ? DuckCastSession.shutdownReasonMessage(reason) : text)
                     }
                 }
             } catch {
@@ -2234,6 +2334,142 @@ final class DuckCastSession: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운 배너의 [취소] → `POST /api/shutdown cancel=1`.
+    /// - 성공: 카운트다운·요청 표시를 내리고 "PC 끄기를 취소했어요".
+    /// - 이미 끄는 중(`reason: "late"`): "이미 끄는 중이라 취소하지 못했어요" 토스트(연결은 유지, 끊기면 홈으로).
+    /// - 그 밖의 reason 은 PC `error` / `shutdownReasonMessage(reason)` 로 안내.
+    func cancelShutdown() {
+        guard let connection = connection else { return }
+        guard pcState.hasShutdownAPI else {
+            showNotice("PC 업데이트 후 사용 가능")
+            return
+        }
+        guard !shutdownBusy else { return }
+        shutdownBusy = true
+        let token = self.token
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.shutdown(connection: connection, token: token, cancel: true)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.shutdownBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let ok = (json["ok"] as? Bool) ?? (json["error"] == nil)
+                    if ok {
+                        self.shutdownRequested = false
+                        self.shutdownGraceUntil = Date().addingTimeInterval(2.0)
+                        self.applyShutdownLeft(0)
+                        self.showNotice("PC 끄기를 취소했어요")
+                    } else {
+                        let reason = (json["reason"] as? String) ?? ""
+                        let text = ((json["error"] as? String) ?? (json["message"] as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if reason == "late" {
+                            // 이미 윈도우에 종료를 넘긴 뒤 — 취소할 수 없다. 배너만 내리고 끊기면 홈으로 간다.
+                            self.shutdownGraceUntil = Date().addingTimeInterval(2.0)
+                            self.applyShutdownLeft(0)
+                            self.showNotice("이미 끄는 중이라 취소하지 못했어요")
+                        } else {
+                            self.showNotice(text.isEmpty ? DuckCastSession.shutdownReasonMessage(reason) : text)
+                        }
+                    }
+                    self.pollState()
+                    self.pollStateBurst()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.shutdownBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let text = DuckCastSession.describe(error)
+                    self.showNotice(text.isEmpty ? "PC 끄기를 취소하지 못했어요." : text)
+                }
+            }
+        }
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #890 — `POST /api/shutdown` 실패 reason 코드 → 사람이 읽을 문구.
+    /// (PC 가 `error` 를 함께 주면 그 글을 먼저 쓴다.)
+    static func shutdownReasonMessage(_ code: String) -> String {
+        switch code {
+        case "bad_request": return "확인을 누른 것이 아니라서 끄지 않았어요."
+        case "locked": return "PC에서 앱 조종을 막아 두었어요. PC 앱에서 조종을 다시 허용하면 쓸 수 있어요."
+        case "failed": return "윈도우가 종료를 받아 주지 않았어요. PC에서 직접 꺼 주세요."
+        case "off": return "이 PC에서는 앱으로 끌 수 없어요."
+        case "no_pin": return "화면 PIN을 켜야 쓸 수 있어요."
+        case "outside": return "PC 끄기는 집 안에서만 돼요. 밖에서 끄면 다시 켤 길이 없어요."
+        case "late": return "이미 끄는 중이라 취소하지 못했어요"
+        default: return "PC를 종료하지 못했어요."
+        }
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #890 — `/state.shutdown` 을 앱의 PC 끄기 표시에 반영한다.
+    /// - `left > 0`: 카운트다운 배너(받은 시각과 함께 기억해 화면에서 1초마다 줄여 센다).
+    /// - `error` 가 새로 생기면 한 번 토스트(윈도우가 종료를 거절한 까닭).
+    /// - `shutdown` 이 사라지면(취소·PC 알림 취소·멈춤 키) 끄기 요청 표시를 내린다.
+    private func syncShutdownState(from state: PCState) {
+        // confirm 직후 늦게 도착한 옛 /state(shutdown: null)가 방금 시작한 카운트다운을 지우지 않게 잠깐 무시.
+        if state.shutdownLeft == nil, Date() < shutdownGraceUntil { return }
+        // cancel 직후 늦게 도착한 옛 /state(left > 0)가 방금 내린 배너를 다시 띄우지 않게 잠깐 무시.
+        if (state.shutdownLeft ?? 0) > 0, !shutdownRequested, Date() < shutdownGraceUntil { return }
+        let left = max(0, state.shutdownLeft ?? 0)
+        if left > 0 {
+            shutdownLeft = left
+            shutdownLeftSyncedAt = Date()
+            shutdownRequested = true
+        } else if shutdownLeft != 0 {
+            shutdownLeft = 0
+        }
+        let errorText = (state.shutdownError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if errorText.isEmpty {
+            lastShutdownStateError = ""
+        } else if errorText != lastShutdownStateError {
+            lastShutdownStateError = errorText
+            showNotice(errorText)
+        }
+        if state.shutdownLeft == nil {
+            // 안 세는 중(취소됐거나 끝났다).
+            shutdownRequested = false
+        } else if !errorText.isEmpty {
+            // 윈도우가 거절해 송출이 계속되는 중 — 끄기 요청은 끝났다(연결 유지).
+            shutdownRequested = false
+        } else if left > 0 {
+            shutdownRequested = true
+        }
+        // left == 0 + error 없음 → PC 가 종료 명령을 윈도우에 넘기는 중(going/done). 연결이 끊기면 홈으로.
+    }
+
+    /// v0.3.13 빌드 26 — PC 끄기 남은 초(화면에서 1초마다 계산). 0 이면 배너를 숨긴다.
+    func shutdownRemaining(now: Date = Date()) -> Int {
+        guard shutdownLeft > 0 else { return 0 }
+        let elapsed = Int(now.timeIntervalSince(shutdownLeftSyncedAt))
+        return max(0, shutdownLeft - max(0, elapsed))
+    }
+
+    /// confirm 답의 `left` 를 바로 반영한다(다음 `/state` 를 기다리지 않고 배너를 띄우기 위해).
+    private func applyShutdownLeft(_ left: Int) {
+        shutdownLeft = max(0, left)
+        shutdownLeftSyncedAt = Date()
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #890 — PC 가 실제로 종료 명령을 받아들이는 중인지
+    /// (`/state.shutdown.left == 0` 을 받았거나 화면 카운트다운이 끝났다). 이때 연결이 끊기면 홈으로 돌아간다.
+    private var shutdownIsGoing: Bool {
+        guard shutdownRequested else { return false }
+        // `left == 0`(PC 가 윈도우에 종료를 넘기는 중) 또는 마지막으로 본 남은 초가 1초 이하.
+        if let left = pcState.shutdownLeft, left <= 1 { return true }
+        return shutdownRemaining() == 0
+    }
+
+    /// PC 가 꺼져 연결이 끊겼을 때: 재연결·실패 화면 대신 세션을 정리하고 홈으로 돌아간다.
+    private func finishShutdownToHome() {
+        guard connection != nil else { return }
+        shutdownRequested = false
+        disconnect()
+        // 홈으로 돌아간 뒤에도 보이도록 정리 후에 띄운다(RootView 가 홈에서도 보여 준다).
+        showNotice("PC가 꺼져 연결이 끝났어요")
     }
 
     /// PC 가 알려 준 프라이버시 가림막이 꺼진 까닭(`privacy_info.off`) → 짧은 토스트 문구.

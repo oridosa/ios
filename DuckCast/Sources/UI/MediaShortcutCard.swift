@@ -95,6 +95,12 @@ struct PlaylistCard: View {
             guard focused else { return }
             // v0.3.6 (#807-4) — 직접 치려고 입력칸을 탭(포커스)하면 채워진 URL·placeholder 를 깨끗이 지워 바로 타이핑하게.
             autoFillDismissed = true
+            // v0.3.13 빌드 26 · 클로드 #890 — 가려서 채운 비밀 주소도 탭하면 지운다(고치면 기억한 원본은 버려진다).
+            if session.secretCurrentURL != nil, !session.secretCurrentDisplay.isEmpty,
+               session.linkDraft == session.secretCurrentDisplay {
+                clearLinkField()
+                return
+            }
             let text = session.linkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty && (text == clipboardFirstURL || text == session.currentPlayURL || text == lastAutoFilledURL) {
                 clearLinkField()
@@ -130,6 +136,9 @@ struct PlaylistCard: View {
     private func applyAutoFillIfNeeded(force: Bool = false) {
         let url = session.currentPlayURL
         guard !url.isEmpty else { return }
+        // v0.3.13 빌드 26 · 클로드 #890 — 가려 둔 비밀 주소(`host/…`)는 원문을 칸에 다시 채우지 않는다.
+        if session.secretCurrentURL == url, !session.secretCurrentDisplay.isEmpty,
+           session.linkDraft == session.secretCurrentDisplay { return }
         if !force && url == lastAutoFilledURL { return }
         lastAutoFilledURL = url
         guard !autoFillDismissed else { return }
@@ -259,9 +268,21 @@ struct PlaylistCard: View {
 
     private func playTapped() {
         // v0.3.6 (#807-4) — 칸이 비어 있으면 흐릿하게 떠있는 클립보드 1번 URL(또는 지금 링크)로 바로 재생.
-        let url = trimmedLink.isEmpty ? suggestedURL : trimmedLink
+        // v0.3.13 빌드 26 · 클로드 #890 — `현재 주소` 가 secret == true 라 가려(`host/…`) 채운 칸은
+        // 메모리에 둔 원본 주소로 재생한다(칸에는 가린 글이 그대로 남고, 칸을 고치면 원본은 버려진다).
+        let masked = session.secretCurrentDisplay
+        let secretOriginal = session.secretCurrentURL
+        let usingSecret = !masked.isEmpty && trimmedLink == masked
+            && !(secretOriginal ?? "").isEmpty
+        let url: String
+        if trimmedLink.isEmpty {
+            url = suggestedURL
+        } else if usingSecret, let original = secretOriginal {
+            url = original
+        } else {
+            url = trimmedLink
+        }
         guard !url.isEmpty else { return }
-        // v0.3.13 — `현재 주소` 가 `secret == true` 라 가려(`host/…`) 채운 링크는 그대로 재생할 수 없다.
         if !url.lowercased().hasPrefix("http://") && !url.lowercased().hasPrefix("https://") {
             session.showNotice("비밀 주소라 가려 둔 링크예요. 재생하려면 원문 주소를 직접 넣어 주세요.")
             return

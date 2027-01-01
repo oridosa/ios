@@ -7,12 +7,19 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 25) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 26) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.13)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.13 빌드 26 (PC v0.10.12 `#890` 연동 4건 · `#888` 조기 종료 1회 복구·진단 — 2027-01-01)**:
+  - **PC 끄기 카운트다운 + `[취소]` (`/state.shutdown` · `POST /api/shutdown cancel=1`)**: 확인 Alert 에 「저장 안 한 프로그램이 있으면 PC가 안 꺼지고 기다릴 수 있어요」를 더하고 10초를 세는 흐름으로 맞췄다. `confirm=1` 성공(`{"ok":true,"left":10}`)해도 연결을 끊지 않고, `/state.shutdown.left > 0` 동안 화면 위 빨간 배너 **`N초 뒤 PC를 꺼요` + `[취소]`** 를 띄운다(1초마다 줄여 셈 · `PCState.shutdownLeft`). `[취소]` → `cancel=1`(성공 「PC 끄기를 취소했어요」, `reason: late` 면 「이미 끄는 중이라 취소하지 못했어요」). `/state.shutdown.error` 가 새로 생기면 토스트로 안내. PC 가 실제로 꺼져 연결이 끊겼을 때만(카운트다운 끝·`left == 0` 뒤) 재연결·실패 화면 대신 홈으로 돌아간다(「PC가 꺼져 연결이 끝났어요」). reason 코드 `bad_request`·`locked`·`failed`·`off`·`no_pin`·`outside`·`late` 문구 대응.
+  - **`/state.error` 표시**: `/state` 맨 바꿉 `error` 를 `PCState.stateError` 로 파싱해 영상/링크 재생 중 새로 채워지면 토스트로 안내한다(같은 문구가 `/state` 마다 와도 한 번만 · 비었다가 다시 차면 또 안내).
+  - **`current_url` secret 주소 보존**: `secret == true` 면 입력 칸에는 `host/…` 로 가려 보여 주되 원본 주소를 메모리(`secretCurrentURL`)에 기억해 두고 `[▶ 바로 재생]` 이 원본 주소로 재생 요청을 보낸다. 칸을 직접 고치거나 지우면(또는 탭하면) 기억한 원본을 버린다. 자동 채움도 가려 둔 칸을 원문으로 덮지 않는다.
+  - **프라이버시 안내 개선**: `privacy_info.can == false` 면 raw `reason`(`old_windows`·`no_key` …) 대신 `privacy_info.error` 를 먼저 보여 준다. 처음 연결 직후 들어온 지난 `privacy_info.off` 는 무시하고, 변화가 새로 생겼을 때만 토스트한다.
+  - **`#888` 링크 영상 조기 종료 1회 복구 · 진단 보강**: `AVPlayerItemDidPlayToEndTime` 이 왔는데 표시 시간이 전체 길이보다 3초 넘게 모자라면 끝으로 보지 않고 같은 자리에서 `reopenCurrentItem(keepPosition: true)` 를 1회 시도한다(같은 주소·같은 자리당 1회 — 다시 같은 자리에서 끝나면 종료로 인정). `hls-end` 진단 `NSLog` 에 `seekableEnd`·`waiting`(`reasonForWaitingToPlay`)·`err`(`item.errorLog()` 마지막 줄)·`interruption`(오디오 세션 끊김 경과)을 더했다.
+  - 버전 `0.3.13` (빌드 `26`).
 - **v0.3.13 빌드 25 (링크 재생 상단 바 함께 숨김 · `≡` 메뉴 `중지 후 시스템 종료` · 끝 조기 종료 안내 — 2027-01-01)**:
   - **링크 재생 때 상단 이름·왼쪽 `≡` 메뉴도 함께 자동 숨김**: `MediaPlayerOverlay` 제목 캡슐(+파일 재생의 닫기 ✕)과 `PlayerScreen` 상단 바(`≡`·상태·단축·도구 토글, 단축모음 바를 숨겼을 땐 플로팅 `≡`·도구 토글)가 하단 재생바와 같은 `barsVisible` 값으로 함께 사라지고, 화면(또는 숨은 상단 막대 자리)을 탭하면 위·아래 재생 컨트롤이 함께 돌아온다. 2단계 탭·3초 자동 숨김·`⌄` 가리기는 그대로. 아이패드 상단 바는 투명도만 바꿔 영상 크기가 튀지 않는다. 아이폰 도구 시트가 열려 있는 동안(`controlsPinned`)은 자동 숨김을 멈추고 컨트롤을 띄워 둔다(아이패드 도구창은 기본 열림이라 자동 숨김을 막지 않는다).
   - **`≡` 메뉴 맨 아래 `중지 후 시스템 종료` (PC v0.10.12 · `POST /api/shutdown`)**: 빨간색(destructive) 메뉴 항목, 탭 → 확인 Alert(`송출을 중지하고 PC를 종료할까요?` / `취소` / `시스템 종료`) → `POST /api/shutdown` `confirm=1`(PIN 쿠키·앱 머리말) → 성공 시 `5초 후 PC가 종료돼요` 토스트 후 세션 정리(홈 화면, `RootView` 가 홈에서도 안내 토스트 표시). `/state.api.shutdown == 1` 이 아니면 비활성 + `PC 업데이트 후 사용 가능` 작은 안내. 실수 방지를 위해 단축모음 후보에는 넣지 않았다.

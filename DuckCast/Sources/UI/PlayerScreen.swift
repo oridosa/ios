@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 /// 영상 화면 + 도구.
 ///
@@ -36,6 +37,9 @@ struct PlayerScreen: View {
     @State private var mediaBarsVisible = true
     /// v0.3.13 빌드 25 — `≡` 메뉴 [중지 후 시스템 종료] 확인 팝업.
     @State private var showShutdownConfirm = false
+    /// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운 배너를 1초마다 다시 그리기 위한 현재 시각.
+    @State private var shutdownNow = Date()
+    private let shutdownTicker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     /// v0.3.13 빌드 25 — 링크 재생 중 재생 컨트롤(하단 재생바)이 자동으로 숨겨지면
     /// 상단의 영상 이름(MediaPlayerOverlay 제목 캡슐)과 왼쪽 위 `≡` 메뉴(상단 바)도 함께 숨긴다.
@@ -128,6 +132,8 @@ struct PlayerScreen: View {
         .sheet(isPresented: $showBarEditor) {
             ShortcutEditorSheet(store: barStore)
         }
+        // v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운 배너(연결을 둔 채 `/state.shutdown.left > 0` 동안).
+        .overlay(alignment: .top) { shutdownBannerOverlay }
         .overlay(alignment: .top) { noticeOverlay }
         // v0.3.3 — 잠금모드: 화면 구석에 작은 자물쇠를 띄우고, 옆으로 밀어야 풀린다.
         .overlay {
@@ -138,6 +144,10 @@ struct PlayerScreen: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             session.refreshExternalDisplay()
+        }
+        .onReceive(shutdownTicker) { date in
+            // v0.3.13 빌드 26 — PC 끄기 카운트다운 배너(“N초 뒤 PC를 꺼요”)를 1초마다 줄여 그린다.
+            shutdownNow = date
         }
         .onChange(of: scenePhase) { phase in
             // v0.3.8 · 클로드 #837-4 — 다시 연결 중에 앱으로 돌아와도 화면이 안 꺼지게(이어지면 didOpen 이 다시 막는다).
@@ -194,6 +204,8 @@ struct PlayerScreen: View {
             Text("끊으면 PC에서 새 코드를 열어야 다시 들어올 수 있어요.")
         }
         // v0.3.13 빌드 25 — `≡` 메뉴 [중지 후 시스템 종료] 확인(실수 방지).
+        // v0.3.13 빌드 26 · 클로드 #890 — 10초를 세는 동안 [취소]할 수 있고, 저장 안 한 프로그램이 있으면
+        // 윈도우가 종료를 잠깐 붙잡고 기다릴 수 있다는 한 줄을 더했다.
         .alert("송출을 중지하고 PC를 종료할까요?", isPresented: $showShutdownConfirm) {
             Button("취소", role: .cancel) {}
             Button("시스템 종료", role: .destructive) {
@@ -201,7 +213,25 @@ struct PlayerScreen: View {
                 session.shutdownPC()
             }
         } message: {
-            Text("PC 덕캐스트 송출을 멈추고 5초 뒤 PC 전원이 꺼져요.")
+            Text("PC 덕캐스트 송출을 멈추고 10초 뒤 PC 전원이 꺼져요.\n저장 안 한 프로그램이 있으면 PC가 안 꺼지고 기다릴 수 있어요.\n그동안 화면 위의 [취소]로 그만둘 수 있어요.")
+        }
+    }
+
+    /// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 남은 초(화면에서 1초마다 센다). 0 이면 배너를 숨긴다.
+    private var shutdownRemaining: Int {
+        session.shutdownRemaining(now: shutdownNow)
+    }
+
+    /// 화면 위쪽 가운데에 눈에 띄게 띄우는 PC 끄기 카운트다운 배너(“N초 뒤 PC를 꺼요” + [취소]).
+    @ViewBuilder
+    private var shutdownBannerOverlay: some View {
+        if shutdownRemaining > 0 {
+            ShutdownCountdownBanner(seconds: shutdownRemaining, busy: session.shutdownBusy) {
+                session.cancelShutdown()
+            }
+            .padding(.top, usesPadSidebar ? (barStore.visible ? 66 : 64) : (topSafeInset + 52))
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 

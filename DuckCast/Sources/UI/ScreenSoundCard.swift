@@ -459,6 +459,9 @@ struct ScreenSoundCard: View {
             return "밖에서 쓰기 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)."
         }
         if state.privacyCan == false {
+            // v0.3.13 빌드 26 · 클로드 #890 — raw reason(old_windows·no_key …) 대신 PC 가 준 사람용 글(privacy_info.error)을 먼저 보여 준다.
+            let errorText = state.privacyError.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !errorText.isEmpty { return errorText }
             return state.privacyReason.isEmpty ? "지금은 프라이버시 가림막을 켤 수 없어요." : state.privacyReason
         }
         return "프라이버시를 켜면 PC 모니터를 검은 화면으로 가려요(아이패드에는 그대로 보임). 해제: Win + Shift + Q"

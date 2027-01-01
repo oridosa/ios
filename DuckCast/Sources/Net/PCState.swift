@@ -136,6 +136,9 @@ struct PCState: Equatable {
     /// PC 앱을 다시 켜면 0 부터 다시 시작한다.
     var generation: Int = 0
     var title: String = ""
+    /// v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — `/state` 맨 바깥 `error`: PC 가 영상(링크) 재생 중 알려 주는 문제
+    /// (예: "원본이 자꾸 끊겨서 영상을 이어 가지 못했어요…"). 없으면 빈 문자열.
+    var stateError: String = ""
     /// `/state.play` — 새 영상을 틀 때마다 1씩 오른다(v0.3.3: 지금 재생 중인 링크 주소 추적).
     var playId: Int = 0
     var controlAllowed: Bool = false
@@ -206,6 +209,13 @@ struct PCState: Equatable {
     var privacyCan: Bool? = nil
     var privacyReason: String = ""
     var privacyOff: String = ""
+    /// v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — `/state.screen.privacy_info.error`: PC 가 사람에게 보여 줄 글.
+    /// `can == false` 면 raw `reason`(`old_windows`·`no_key` …) 대신 이 글을 먼저 보여 준다.
+    var privacyError: String = ""
+    /// v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — `/state.shutdown`: PC 끄기 카운트다운 중이면 `left`(남은 초),
+    /// 윈도우가 종료를 거절했으면 `left: 0` + `error`. 안 세고 있으면 `null` → nil.
+    var shutdownLeft: Int? = nil
+    var shutdownError: String? = nil
     /// v0.3.12 — `/state.screen.bright`: `{on, level, busy, can, note}` (밝기·어둡게 상태).
     var brightOn: Bool = false
     var brightLevel: Int? = nil
@@ -387,6 +397,7 @@ struct PCState: Equatable {
             state.privacyCan = info["can"] as? Bool
             state.privacyReason = info["reason"] as? String ?? ""
             state.privacyOff = info["off"] as? String ?? ""
+            state.privacyError = info["error"] as? String ?? ""
         }
         if let presets = dict["presets"] as? [String: Any] {
             if let resList = presets["res"] as? [String] {
@@ -418,6 +429,21 @@ struct PCState: Equatable {
         }
         if let title = root["title"] as? String {
             state.title = title
+        }
+        // v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — `/state.error` (영상 재생 중 PC 가 알려 주는 문제).
+        if let error = root["error"] as? String {
+            state.stateError = error
+        } else {
+            state.stateError = ""
+        }
+        // v0.3.13 빌드 26 · PC v0.10.12 (`#890`) — `/state.shutdown`: `{left: N}` · `{left: 0, error: ".."}` · null.
+        if let shutdown = root["shutdown"] as? [String: Any] {
+            state.shutdownLeft = pcIntValue(shutdown["left"])
+            let message = shutdown["error"] as? String ?? ""
+            state.shutdownError = message.isEmpty ? nil : message
+        } else {
+            state.shutdownLeft = nil
+            state.shutdownError = nil
         }
         if let play = pcIntValue(root["play"]) {
             state.playId = play
