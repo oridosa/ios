@@ -930,6 +930,68 @@ enum DuckCastAPI {
         }
     }
 
+    /// v0.3.13 빌드 25 · PC v0.10.12 — `POST /api/shutdown` (`confirm=1`): 송출을 중지하고 PC를 종료한다.
+    /// 404 면 `.featureNeedsUpdate("0.10.12")`, 성공이면 `{"ok": true, …}` 를 돌려준다.
+    static func shutdown(connection: DuckConnection, token: String?) async throws -> [String: Any] {
+        guard let url = connection.httpURL(path: "/api/shutdown", includePin: token == nil) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        // PC 가 응답한 뒤 5초 뒤에 꺼진다 — 늦게라도 답을 받을 수 있게 여유를 둔다.
+        request.timeoutInterval = 12
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = "confirm=1".data(using: .utf8)
+
+        let session = DuckCastAPI.sharedSession
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DuckCastAPIError.network("응답이 없어요.")
+            }
+            if http.statusCode == 404 {
+                throw DuckCastAPIError.featureNeedsUpdate(currentURLMinVersion)
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.http(401, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 409 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("full", "")
+            }
+            if http.statusCode == 503 {
+                throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DuckCastAPIError.http(http.statusCode, "")
+            }
+            if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return json
+            }
+            return ["ok": true]
+        } catch let error as DuckCastAPIError {
+            throw error
+        } catch {
+            throw DuckCastAPI.networkError(error)
+        }
+    }
+
     static func formBody(_ form: [String: String]) -> String {
         form.keys.sorted().map { key in
             "\(urlEncode(key))=\(urlEncode(form[key] ?? ""))"

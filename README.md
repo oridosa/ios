@@ -7,12 +7,17 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 24) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 25) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.13)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.13 빌드 25 (링크 재생 상단 바 함께 숨김 · `≡` 메뉴 `중지 후 시스템 종료` · 끝 조기 종료 안내 — 2027-01-01)**:
+  - **링크 재생 때 상단 이름·왼쪽 `≡` 메뉴도 함께 자동 숨김**: `MediaPlayerOverlay` 제목 캡슐(+파일 재생의 닫기 ✕)과 `PlayerScreen` 상단 바(`≡`·상태·단축·도구 토글, 단축모음 바를 숨겼을 땐 플로팅 `≡`·도구 토글)가 하단 재생바와 같은 `barsVisible` 값으로 함께 사라지고, 화면(또는 숨은 상단 막대 자리)을 탭하면 위·아래 재생 컨트롤이 함께 돌아온다. 2단계 탭·3초 자동 숨김·`⌄` 가리기는 그대로. 아이패드 상단 바는 투명도만 바꿔 영상 크기가 튀지 않는다. 아이폰 도구 시트가 열려 있는 동안(`controlsPinned`)은 자동 숨김을 멈추고 컨트롤을 띄워 둔다(아이패드 도구창은 기본 열림이라 자동 숨김을 막지 않는다).
+  - **`≡` 메뉴 맨 아래 `중지 후 시스템 종료` (PC v0.10.12 · `POST /api/shutdown`)**: 빨간색(destructive) 메뉴 항목, 탭 → 확인 Alert(`송출을 중지하고 PC를 종료할까요?` / `취소` / `시스템 종료`) → `POST /api/shutdown` `confirm=1`(PIN 쿠키·앱 머리말) → 성공 시 `5초 후 PC가 종료돼요` 토스트 후 세션 정리(홈 화면, `RootView` 가 홈에서도 안내 토스트 표시). `/state.api.shutdown == 1` 이 아니면 비활성 + `PC 업데이트 후 사용 가능` 작은 안내. 실수 방지를 위해 단축모음 후보에는 넣지 않았다.
+  - **링크 재생이 PC 가 알려 준 길이보다 먼저 끝나면 한 번 안내**: `AVPlayerItemDidPlayToEndTime` 에서 HLS 조각 목록이 `/state.duration` 보다 1.5초 넘게 짧게 끝났으면 `영상이 23:20에서 끝났어요 · PC가 보낸 전체 길이는 24:43예요` 토스트 + `NSLog("[DuckCast] hls-end …")` 진단 한 줄. AVPlayer 는 PC 가 보낸 `index.m3u8` 조각 합까지만 재생할 수 있다 — 원인은 PC `vod.py` 쪽(`accept_end`/시크 끝 조각·`duration` 메타데이터 차이)이며, iOS 쪽 결함은 찾지 못했다.
+  - 버전 `0.3.13` (빌드 `25`).
 - **v0.3.13 빌드 24 (물리 마우스 휠 방향 · 블루투스 마우스 클릭-드래그 즉시 PC 드래그 — 2027-01-01)**:
   - **물리 마우스 휠 방향 수정**: `scrollWheel` 에 `invert` 를 두어, 물리 마우스 휠·트랙패드 스크롤(`scrollDriven == true`, `numberOfTouches == 0`)은 부호를 뒤집지 않고(`+delta`) 보낸다. 손가락 터치 스와이프(자연 스크롤)는 기존 `-delta` 유지. 남은 이동량(`flushScrollRemainder`)도 마지막 `invert`·배율을 기억해 같은 규약으로 보낸다. PC `control.py` `wheel()` 은 받은 `dy` 양수 = 아래로 스크롤(브라우저 `deltaY` 규약 · 윈도우 휠은 `-steps`)이라 휠을 아래로 굴리면 PC 도 아래로 스크롤된다.
   - **블루투스 마우스 클릭-드래그 즉시 PC 드래그**: `pointerDragRecognizer`(`allowedTouchTypes = [.indirectPointer]`, `minimum/maximumNumberOfTouches = 1`, `allowedScrollTypesMask = []`)를 추가해 간접 포인터 왼쪽 단추 클릭-드래그를 즉시 `dragDown → pointerMove → dragUp` 으로 보낸다(0.35초 길게 누르기 기다림 없음 · 손가락 길게 누르기는 그대로). `gestureRecognizer(_:shouldReceive:)` 로 간접 포인터 터치는 `pointerDragRecognizer` 만, `panRecognizer`·`longPressRecognizer` 는 받지 않게 해 휠 스크롤(터치 없음)은 `panRecognizer` 가 계속 받는다. 제어 꺼짐·허락 안 됨이면 안내 토스트만 띄우고 명령을 보내지 않는다. 마우스 패드 모드에서는 이 인식기를 끄고 기존 패드 끌기(가상 커서)가 맡는다.

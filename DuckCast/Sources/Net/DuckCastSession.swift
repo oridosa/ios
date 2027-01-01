@@ -153,6 +153,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var currentURLBusy = false
     /// v0.3.13 · PC v0.10.12 — `POST /privacy` 를 보내는 동안 표시.
     @Published var privacyBusy = false
+    /// v0.3.13 빌드 25 · PC v0.10.12 — `POST /api/shutdown` 응답을 기다리는 중(두 번 눌러 두 번 보내지 않게).
+    @Published var shutdownBusy = false
     /// v0.3.13 — 도구창(오른쪽 오버레이)의 특정 카드를 열어 달라는 요청(상·하단 단축바의 카드 바로가기·창 선택).
     @Published var toolCardRequestTick = 0
     private(set) var toolCardRequest: ToolCardID? = nil
@@ -274,6 +276,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var screenSwitchGeneration: Int?
     /// v0.3.10 · 규격 나 — `vod.mending` 이 켜진 순간에만 안내를 한 번 띄운다.
     private var lastVodMending = false
+    /// v0.3.13 빌드 25 — HLS 조각 목록이 `/state.duration` 보다 먼저 끝났다는 안내를 마지막으로 띄운 주소.
+    /// (같은 주소에서 스톨 복구·반복으로 되풀이해 뜨지 않게 한 번만 안내한다.)
+    private var lastEarlyEndNoticeKey = ""
     /// v0.3.11 · 클로드 #854 — `/state` 맨 바깥 `generation` 의 마지막 값. PC 앱이 다시 켜져 0 부터 다시 시작하는 것을 감지한다.
     private var lastStateGeneration = -1
     /// v0.3.11 — 링크 재생(media)에 들어갈 때 켜져 있던 제어 모드를 기억했다가 화면 모드로 돌아오면 되살린다.
@@ -365,6 +370,14 @@ final class DuckCastSession: NSObject, ObservableObject {
         mediaPlayer.onPlaybackEnded = { [weak self] in
             guard let self = self else { return }
             if Thread.isMainThread { self.mediaPlaybackEnded() } else { DispatchQueue.main.async { self.mediaPlaybackEnded() } }
+        }
+        // v0.3.13 빌드 25 — 링크 영상이 PC 가 알려 준 전체 길이보다 먼저 끝났을 때(조각 목록이 짧음) 한 번만 안내한다.
+        mediaPlayer.onPlaybackEndedEarly = { [weak self] endedAt, stated in
+            guard let self = self else { return }
+            let key = self.pcState.vodHLS
+            guard key != self.lastEarlyEndNoticeKey else { return }
+            self.lastEarlyEndNoticeKey = key
+            self.showNotice("영상이 \(MediaPlayerOverlay.clock(endedAt))에서 끝났어요 · PC가 보낸 전체 길이는 \(MediaPlayerOverlay.clock(stated))예요")
         }
         // v0.3.4 — 저장해 둔 영상 모드·가상키보드 설정.
         if let saved = UserDefaults.standard.string(forKey: "duckcast.stream.mode"),
@@ -2172,6 +2185,52 @@ final class DuckCastSession: NSObject, ObservableObject {
                     guard self.connection?.id == connection.id else { return }
                     let text = DuckCastSession.describe(error)
                     if !text.isEmpty { self.showNotice(text) }
+                }
+            }
+        }
+    }
+
+    // MARK: - v0.3.13 빌드 25 · PC v0.10.12 — 중지 후 시스템 종료(POST /api/shutdown)
+
+    /// `≡` 메뉴의 [중지 후 시스템 종료] — 송출을 중지하고 PC를 종료한다.
+    /// - `/state.api.shutdown == 1` 인 PC(v0.10.12+)에서만 동작한다(아니면 "PC 업데이트 후 사용 가능" 안내).
+    /// - `POST /api/shutdown` `confirm=1` (PIN 쿠키·앱 머리말 포함) → 성공하면 `"5초 후 PC가 종료돼요"`
+    ///   안내를 띄우고 세션을 정리한다(연결·플레이어·상태를 놓고 홈 화면으로).
+    /// - 확인 팝업(`송출을 중지하고 PC를 종료할까요?`)은 PlayerScreen 이 띄우고, 이 메서드는 실제 요청만 한다.
+    func shutdownPC() {
+        guard let connection = connection else { return }
+        guard pcState.hasShutdownAPI else {
+            showNotice("PC 업데이트 후 사용 가능")
+            return
+        }
+        guard !shutdownBusy else { return }
+        shutdownBusy = true
+        let token = self.token
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.shutdown(connection: connection, token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.shutdownBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let ok = (json["ok"] as? Bool) ?? (json["error"] == nil)
+                    if ok {
+                        // PC 가 꺼지므로 보던 자리·밖 주소 세션도 정리한다.
+                        self.disconnect()
+                        // 홈으로 돌아간 뒤에도 보이도록 정리 후에 띄운다(RootView 가 홈에서도 보여 준다).
+                        self.showNotice("5초 후 PC가 종료돼요")
+                    } else {
+                        let text = (json["error"] as? String) ?? (json["message"] as? String) ?? ""
+                        self.showNotice(text.isEmpty ? "PC를 종료하지 못했어요." : text)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.shutdownBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let text = DuckCastSession.describe(error)
+                    self.showNotice(text.isEmpty ? "PC를 종료하지 못했어요." : text)
                 }
             }
         }

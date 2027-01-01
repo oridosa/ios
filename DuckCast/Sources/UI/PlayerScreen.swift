@@ -34,6 +34,21 @@ struct PlayerScreen: View {
     @State private var showOutsideDisconnectConfirm = false
     /// v0.3.9 — 영상 플레이어 하단 컨트롤 바 보임/숨김. 하단바가 숨으면 접힌 사이드바의 [도구 열기] 도 같이 숨는다.
     @State private var mediaBarsVisible = true
+    /// v0.3.13 빌드 25 — `≡` 메뉴 [중지 후 시스템 종료] 확인 팝업.
+    @State private var showShutdownConfirm = false
+
+    /// v0.3.13 빌드 25 — 링크 재생 중 재생 컨트롤(하단 재생바)이 자동으로 숨겨지면
+    /// 상단의 영상 이름(MediaPlayerOverlay 제목 캡슐)과 왼쪽 위 `≡` 메뉴(상단 바)도 함께 숨긴다.
+    /// 화면을 탭해 재생바가 다시 보이면 같은 값이 풀려 위·아래가 함께 돌아온다.
+    private var hidesPlaybackChrome: Bool {
+        session.mediaActive && !mediaBarsVisible
+    }
+
+    /// 숨은 상단 막대(또는 그 자리)를 탭했을 때 위·아래 재생 컨트롤을 다시 보여 준다.
+    /// (MediaPlayerOverlay 가 barsVisible 변화를 보고 자동 숨김을 다시 건다.)
+    private func revealMediaBars() {
+        withAnimation(.easeInOut(duration: 0.18)) { mediaBarsVisible = true }
+    }
 
     private var usesPadSidebar: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
@@ -178,6 +193,16 @@ struct PlayerScreen: View {
         } message: {
             Text("끊으면 PC에서 새 코드를 열어야 다시 들어올 수 있어요.")
         }
+        // v0.3.13 빌드 25 — `≡` 메뉴 [중지 후 시스템 종료] 확인(실수 방지).
+        .alert("송출을 중지하고 PC를 종료할까요?", isPresented: $showShutdownConfirm) {
+            Button("취소", role: .cancel) {}
+            Button("시스템 종료", role: .destructive) {
+                closeInputBar()
+                session.shutdownPC()
+            }
+        } message: {
+            Text("PC 덕캐스트 송출을 멈추고 5초 뒤 PC 전원이 꺼져요.")
+        }
     }
 
     /// 입력 바가 하단 단축모음 바(또는 아이폰 플로팅 버튼) 위에 뜨도록 비워 둘 아래 여백.
@@ -288,6 +313,9 @@ struct PlayerScreen: View {
             } label: {
                 Label("연결 끊기", systemImage: "xmark.circle")
             }
+            // v0.3.13 빌드 25 — 맨 아래: 송출을 중지하고 PC를 종료한다(실수 방지 위해 메뉴 전용 · 단축모음 후보 아님).
+            Divider()
+            shutdownMenuItems
         } label: {
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 17, weight: .semibold))
@@ -302,6 +330,27 @@ struct PlayerScreen: View {
                 )
         }
         .accessibilityLabel("메뉴")
+    }
+
+    /// v0.3.13 빌드 25 — `중지 후 시스템 종료`(destructive: role, 빨간색).
+    /// PC v0.10.12+ (`/state.api.shutdown == 1`)면 활성, 아직 구버전 PC 면 비활성 + 작은 안내.
+    private var shutdownSupported: Bool { session.pcState.hasShutdownAPI }
+
+    @ViewBuilder
+    private var shutdownMenuItems: some View {
+        Button(role: .destructive) {
+            // 메뉴가 닫히는 애니메이션 뒤에 확인 팝업을 띄운다(동시에 띄우면 메뉴에 가려 안 뜰 수 있다).
+            if shutdownSupported {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showShutdownConfirm = true }
+            }
+        } label: {
+            Label("중지 후 시스템 종료", systemImage: "power")
+        }
+        .disabled(!shutdownSupported)
+        if !shutdownSupported {
+            Text("PC 업데이트 후 사용 가능")
+                .font(.caption2)
+        }
     }
 
     /// v0.3.13 — 상단 바 왼쪽 상태(`● 56fps · 즉각`).
@@ -369,9 +418,21 @@ struct PlayerScreen: View {
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 if barStore.visible {
+                    // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 상단 바(≡·상태·단축·도구 토글)도 함께 숨는다.
+                    // (레이아웃을 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.)
                     padTopBar(showTitle: width >= 980)
+                        .opacity(hidesPlaybackChrome ? 0 : 1)
+                        .overlay {
+                            if hidesPlaybackChrome {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { revealMediaBars() }
+                            }
+                        }
                 }
                 // PC 영상은 도구창을 열어도 100% 가로 폭 그대로다(예전처럼 HStack 으로 옆에 붙여 줄이지 않는다).
+                // v0.3.13 빌드 25 — 아이패드 도구창(sidebarOpen)은 기본으로 열려 있어 자동 숨김을 멈추게 하지 않는다.
+                // (열려 있어도 재생바·상단 바가 숨고, 영상을 탭하면 함께 돌아온다.)
                 VideoArea(showsTrackpadButtons: true,
                           mediaHeaderLeading: 12,
                           mediaHeaderTop: 0,
@@ -391,6 +452,8 @@ struct PlayerScreen: View {
             }
 
             // 단축모음 바를 숨겼을 때: 왼쪽 위 `≡` 메뉴와 오른쪽 위 도구창 토글만 영상 위에 띄운다.
+            // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 이 플로팅 메뉴도 함께 숨는다
+            // (터치는 아래 영상 탭 받이로 전달돼 탭 한 번에 다시 나타난다).
             if !barStore.visible {
                 HStack(spacing: 0) {
                     topMenu
@@ -399,11 +462,14 @@ struct PlayerScreen: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+                .opacity(hidesPlaybackChrome ? 0 : 1)
+                .allowsHitTesting(!hidesPlaybackChrome)
                 .zIndex(3)
             }
         }
         .animation(.easeInOut(duration: 0.18), value: sidebarOpen)
         .animation(.easeInOut(duration: 0.18), value: barStore.visible)
+        .animation(.easeInOut(duration: 0.18), value: hidesPlaybackChrome)
     }
 
     private func padTopBar(showTitle: Bool) -> some View {
@@ -472,15 +538,26 @@ struct PlayerScreen: View {
                       mediaHeaderLeading: mediaHeaderLeading,
                       mediaHeaderTop: topSafeInset + 52,
                       mediaKeyboardEnabled: !inputBarVisible,
+                      mediaControlsPinned: showTools,
                       mediaBarsVisible: $mediaBarsVisible)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
+                // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 왼쪽 위 ≡ 메뉴·상태 표시도 함께 숨는다.
                 phoneTopBar
+                    .opacity(hidesPlaybackChrome ? 0 : 1)
+                    .overlay {
+                        if hidesPlaybackChrome {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { revealMediaBars() }
+                        }
+                    }
                 Spacer(minLength: 0)
                 phoneBottomBar
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: hidesPlaybackChrome)
         .sheet(isPresented: $showTools, onDismiss: { }) {
             NavigationStack {
                 ControlPanelView(barStore: barStore, dedupeWithBars: false,
@@ -549,6 +626,8 @@ struct VideoArea: View {
     var mediaHeaderTop: CGFloat = 0
     /// v0.3.9 — 글자 입력 바가 떠 있으면 영상 단축키를 잡지 않는다.
     var mediaKeyboardEnabled: Bool = true
+    /// v0.3.13 빌드 25 — 도구창(아이폰 도구 시트)이 열려 있는 동안은 재생 컨트롤 자동 숨김을 멈춘다.
+    var mediaControlsPinned: Bool = false
     /// v0.3.9 — 하단 컨트롤 바 보임/숨김(PlayerScreen 의 [도구 열기] 도 이 값을 본다).
     @Binding var mediaBarsVisible: Bool
 
@@ -582,7 +661,8 @@ struct VideoArea: View {
                                    headerLeading: mediaHeaderLeading,
                                    headerTop: mediaHeaderTop,
                                    keyboardEnabled: mediaKeyboardEnabled,
-                                   barsVisible: $mediaBarsVisible)
+                                   barsVisible: $mediaBarsVisible,
+                                   controlsPinned: mediaControlsPinned)
                     .transition(.opacity)
             }
         }

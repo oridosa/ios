@@ -197,6 +197,9 @@ struct PCState: Equatable {
     var apiCurrentURL: Int = 0
     /// v0.3.13 · PC v0.10.12 — `/state.api.privacy == 1` 이면 `POST /privacy`(on=1|0) 로 프라이버시 가림막을 켜고 끈다.
     var apiPrivacy: Int = 0
+    /// v0.3.13 빌드 25 · PC v0.10.12 — `/state.api.shutdown == 1` 이면 `POST /api/shutdown`(confirm=1)으로
+    /// 송출을 중지하고 PC를 종료할 수 있다.
+    var apiShutdown: Int = 0
     /// v0.3.13 · PC v0.10.12 — `/state.screen.privacy`: PC 모니터 프라이버시 검은 가림막이 켜져 있는지.
     var privacy: Bool = false
     /// v0.3.13 · PC v0.10.12 — `/state.screen.privacy_info`: `can`(켤 수 있는지 · nil 이면 모름), `reason`(안 되는 까닭), `off`(꺼진 까닭: key·left·stopped·sleep·failed).
@@ -261,6 +264,8 @@ struct PCState: Equatable {
     /// v0.3.13 · PC v0.10.12 — 원탭 `현재 주소`(`GET /current_url`)·`프라이버시`(`POST /privacy`)를 쓸 수 있는지.
     var hasCurrentURLAPI: Bool { apiCurrentURL >= 1 }
     var hasPrivacyAPI: Bool { apiPrivacy >= 1 }
+    /// v0.3.13 빌드 25 · PC v0.10.12 — `≡` 메뉴의 [중지 후 시스템 종료]를 쓸 수 있는지.
+    var hasShutdownAPI: Bool { apiShutdown >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
@@ -461,6 +466,7 @@ struct PCState: Equatable {
             state.apiBright = pcIntValue(api["bright"]) ?? 0
             state.apiCurrentURL = pcIntValue(api["current_url"]) ?? 0
             state.apiPrivacy = pcIntValue(api["privacy"]) ?? 0
+            state.apiShutdown = pcIntValue(api["shutdown"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""

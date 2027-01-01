@@ -21,6 +21,17 @@ struct RootView: View {
                 .allowsHitTesting(false)
         )
         .animation(.easeInOut(duration: 0.2), value: session.connection?.id)
+        // v0.3.13 빌드 25 — 연결이 없을 때(홈 화면)도 안내 토스트를 보여 준다.
+        // (예: [중지 후 시스템 종료] 성공 → 세션을 정리해 홈으로 돌아간 뒤 "5초 후 PC가 종료돼요")
+        // 연결 중에는 PlayerScreen 이 자기 위치(상단 바 아래)에 뜨게 하므로 여기서는 띄우지 않는다.
+        .overlay(alignment: .top) {
+            if session.connection == nil, let notice = session.notice {
+                NoticeToast(text: notice)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.15), value: session.notice)
         .onAppear {
             session.refreshExternalDisplay()
             // v0.3.2 — 키보드가 올라와 있을 때 입력 칸 바깥을 탭하면 바로 내린다.

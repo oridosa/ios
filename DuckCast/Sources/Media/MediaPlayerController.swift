@@ -91,6 +91,9 @@ final class MediaPlayerController: NSObject, ObservableObject {
     var onStallNudge: (() -> Void)?
     /// v0.3.12 — 영상이 끝까지 재생됐을 때(반복 재생 판단용 — DuckCastSession 이 받는다).
     var onPlaybackEnded: (() -> Void)?
+    /// v0.3.13 빌드 25 — 링크 영상(HLS)이 PC 가 알려 준 전체 길이(`/state.duration`)보다 먼저 끝났을 때.
+    /// (끝난 원본 시간, PC 가 알려 준 전체 길이) — 진단 안내용.
+    var onPlaybackEndedEarly: ((Double, Double) -> Void)?
     /// v0.3.12 — 지금 아이템이 끝까지 재생됐는지(끝난 뒤 새 트랙 주소가 오면 자동 재생).
     private var reachedEnd = false
 
@@ -523,6 +526,8 @@ final class MediaPlayerController: NSObject, ObservableObject {
             self.wantsPlayback = false
             self.reachedEnd = true
             self.publishNowPlaying(force: true)
+            // v0.3.13 빌드 25 — 조각 목록이 `/state.duration` 보다 먼저 끝났는지 먼저 살펴본다.
+            self.reportEarlyEndIfNeeded()
             // v0.3.12 — 반복 재생(한 곡 반복·전체 반복) 판단은 세션이 맡는다.
             self.onPlaybackEnded?()
         }
@@ -579,6 +584,24 @@ final class MediaPlayerController: NSObject, ObservableObject {
         }
         // v0.3.11 — AirPlay 팝업이 '재생 중이 아님'이 아니라 이 영상을 재생 중으로 알게 한다.
         publishNowPlaying(force: true)
+    }
+
+    /// v0.3.13 빌드 25 — 링크 재생(HLS)이 PC 가 알려 준 전체 길이(`/state.duration`)보다 먼저 끝났는지 본다.
+    /// AVPlayer 는 PC 가 보낸 조각 목록(`index.m3u8`)에 적힌 데까지만 재생할 수 있다. 조각 목록의 끝이
+    /// `/state.duration` 보다 눈에 띄게 짧으면(1.5초 초과) 그 사실을 세션에 알려 한 번 안내한다.
+    /// (플레이어가 버퍼를 남기고 멈춘 것이 아니라 PC 가 보낸 목록 자체가 짧다는 뜻 — 원인은 PC 쪽이다.)
+    private func reportEarlyEndIfNeeded() {
+        guard isHLS else { return }
+        let sec = player.currentTime().seconds
+        if sec.isFinite { currentTime = max(0, sec) }
+        let endedAt = startOffset + currentTime
+        let stated = displayDuration
+        let itemTotal = player.currentItem?.duration.seconds ?? .nan
+        let itemText = (itemTotal.isFinite && itemTotal > 0) ? String(format: "%.1f", itemTotal) : "inf"
+        NSLog("[DuckCast] hls-end at=%.1f stated=%.1f item=%@ vodStart=%.1f vodMedia=%.1f ahead=%.1f",
+              endedAt, stated, itemText, startOffset, mediaSpan, computeAhead())
+        guard stated > 1, stated - endedAt > 1.5 else { return }
+        onPlaybackEndedEarly?(endedAt, stated)
     }
 
     /// v0.3.12 — 정확한 자리(tolerance 0)로 옮긴 뒤 재생을 시작한다.

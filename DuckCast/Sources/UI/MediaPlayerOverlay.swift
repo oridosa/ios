@@ -174,6 +174,11 @@ final class MediaKeyCatcherView: UIView {
 /// - 2단계 탭 + 자동 숨김: 숨김 상태에서 화면 탭 → 하단바만 표시(재생 유지),
 ///   하단바가 떠 있을 때 영상 탭 → 재생·일시정지. 재생 중 3초 무입력 자동 숨김 + `⌄` 로 즉시 숨김.
 /// - 상단 왼쪽 `≡ 메뉴` 버튼 자리(`headerLeading`)를 비워 제목 캡슐이 절대 겹치지 않는다.
+///
+/// v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨을 때 **상단 제목 캡슐(+파일 재생의 닫기 ✕)도 함께**
+/// 부드럽게 숨는다(PlayerScreen 의 상단 바·왼쪽 `≡` 메뉴도 같은 `barsVisible` 을 보고 같이 숨는다).
+/// 화면 탭 → 위(제목)·아래(재생바)가 함께 나타난다. 도구 시트가 열려 있는 동안(`controlsPinned`)은
+/// 자동 숨김을 멈추고 컨트롤을 띄워 둔다.
 struct MediaPlayerOverlay: View {
     @EnvironmentObject var session: DuckCastSession
     @ObservedObject var controller: MediaPlayerController
@@ -186,6 +191,9 @@ struct MediaPlayerOverlay: View {
     var keyboardEnabled: Bool = true
     /// v0.3.9 — 하단 컨트롤 바 보임/숨김. PlayerScreen 의 [도구 열기] 버튼도 이 값을 본다.
     @Binding var barsVisible: Bool
+    /// v0.3.13 빌드 25 — 도구창(아이폰 도구 시트 등)이 열려 있는지.
+    /// true 인 동안은 자동 숨김을 멈추고(도구를 쓰는 중 상단 바·재생바가 사라지지 않게) 컨트롤을 보여 둔다.
+    var controlsPinned: Bool = false
 
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
@@ -263,6 +271,26 @@ struct MediaPlayerOverlay: View {
         .onDisappear {
             cancelAutoHide()
         }
+        .onChange(of: barsVisible) { visible in
+            // v0.3.13 빌드 25 — 상단(제목·≡ 메뉴)도 같은 값으로 숨고 나타난다.
+            // 바깥(PlayerScreen 의 상단 막대 탭)에서 다시 보이게 하면 자동 숨김을 다시 건다.
+            if visible {
+                scheduleAutoHide()
+            } else {
+                cancelAutoHide()
+            }
+        }
+        .onChange(of: controlsPinned) { pinned in
+            // v0.3.13 빌드 25 — 도구창이 열려 있는 동안은 자동 숨김을 멈추고 컨트롤을 보여 둔다.
+            if pinned {
+                cancelAutoHide()
+                if !barsVisible {
+                    withAnimation(.easeInOut(duration: 0.18)) { barsVisible = true }
+                }
+            } else if controller.isPlaying {
+                scheduleAutoHide()
+            }
+        }
         .onChange(of: controller.isPlaying) { playing in
             if playing {
                 scheduleAutoHide()
@@ -322,6 +350,10 @@ struct MediaPlayerOverlay: View {
         .padding(.leading, headerLeading)
         .padding(.trailing, 12)
         .padding(.top, headerTop + 10)
+        // v0.3.13 빌드 25 — 상단 제목 캡슐(과 파일 재생의 닫기 ✕)도 재생바와 함께 숨고 나타난다.
+        .opacity(barsVisible ? 1 : 0)
+        .allowsHitTesting(barsVisible)
+        .animation(.easeInOut(duration: 0.18), value: barsVisible)
     }
 
     private func failureBox(_ message: String) -> some View {
@@ -936,7 +968,7 @@ struct MediaPlayerOverlay: View {
     private func scheduleAutoHide() {
         hideWork?.cancel()
         hideWork = nil
-        guard barsVisible, controller.isPlaying else { return }
+        guard barsVisible, controller.isPlaying, !controlsPinned else { return }
         let work = DispatchWorkItem {
             if controller.isPlaying {
                 withAnimation(.easeInOut(duration: 0.18)) { barsVisible = false }
