@@ -426,7 +426,6 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         pointerDragRecognizer.maximumNumberOfTouches = 1
         pointerDragRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         pointerDragRecognizer.allowedScrollTypesMask = []
-        pointerDragRecognizer.buttonMaskRequired = .primary
 
         pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinchRecognizer.delegate = self
