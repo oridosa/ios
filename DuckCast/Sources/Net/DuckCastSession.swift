@@ -174,8 +174,12 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var lastControlOffNo: Int? = nil
 
     /// PC 단축키로 조종이 해제된 뒤(아직 다시 허용되지 않음) 보여 줄 안내. 아니면 nil.
+    /// v0.3.14 빌드 28 · 클로드 `#898` — 단축키 해제 때도 PC 가 보낸 `off_text` 가 있으면 그 글을 그대로 보여 준다
+    /// (가림막만 걷은 첫 번째 누름은 잠기지 않아 앱에서 바로 다시 켤 수 있다 — PC 글에 그 안내가 들어 있다).
     var controlRevokedHint: String? {
         guard controlRevokedByPCKey, !pcState.controlAllowed else { return nil }
+        let text = pcState.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
         return "PC 단축키(\(controlRevokedKey)) 등으로 조종이 해제됐어요. PC에서 다시 허용해 주세요."
     }
 
@@ -1675,8 +1679,10 @@ final class DuckCastSession: NSObject, ObservableObject {
             } else if state.privacyOff == "key" {
                 controlRevokedByPCKey = true
                 controlRevokedKey = key
+                let offText = state.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
                 autoDisableControlAfterPCRevoked(
-                    message: "PC 단축키(\(key))로 조종이 해제됐어요. PC에서 다시 허용해 주세요.", announce: true)
+                    message: offText.isEmpty ? "PC 단축키(\(key))로 조종이 해제됐어요. PC에서 다시 허용해 주세요." : offText,
+                    announce: true)
             } else {
                 autoDisableControlAfterPCRevoked(message: "PC에서 제어를 꺼서 제어 모드를 껐어요", announce: true)
             }
@@ -1702,14 +1708,16 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
     }
 
-    /// PC 가 알려 준 해제 사유·안내 글로 토스트 문구를 만든다(`off_text` 가 있으면 그 글 우선).
+    /// PC 가 알려 준 해제 사유·안내 글로 토스트 문구를 만든다.
+    /// v0.3.14 빌드 28 · 클로드 `#898` — `hotkey` 해제 때도 PC 가 보낸 `off_text` 를 먼저 그대로 쓴다.
+    /// 비어 있을 때만 기존 fallback 문구를 쓴다.
     static func controlOffMessage(_ state: PCState) -> String {
+        let text = state.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
         let key = state.stopKeyLabel
         if state.controlOffReason == "hotkey" {
             return "PC 단축키(\(key)) 등으로 조종이 해제됐어요. PC에서 다시 허용해 주세요."
         }
-        let text = state.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty { return text }
         switch state.controlOffReason {
         case "pc": return "PC에서 제어를 꺼서 제어 모드를 껐어요"
         case "left": return "제어를 켠 기기가 떠나서 조종이 해제됐어요"
@@ -3032,6 +3040,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var chatTimer: Timer?
     private var chatSince = 0
     private var chatPollInFlight = false
+    /// v0.3.14 빌드 28 · 클로드 `#898` — 보내기가 실패하면 성공할 때까지 같은 글 번호(`id`)를 다시 쓴다(PC 가 한 번만 받는다).
+    private var pendingChatId: String? = nil
 
     /// 지금 한 줄 대화를 쓸 수 있는지 — PC v0.10.13+(`/state.api.chat == 1`)이고 `/state.chat.open == true` 일 때만.
     var chatAvailable: Bool {
@@ -3097,42 +3107,50 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     /// `POST /api/chat {"text","id"}` — 한 줄을 보낸다. 같은 `id` 로 다시 보내면 PC 가 한 번만 받는다.
-    func sendChat(_ raw: String) {
+    /// v0.3.14 빌드 28 · 클로드 `#898` — 실패하면 같은 `id` 를 기억해 두고(성공 시에만 새로 만든다),
+    /// 성공 여부(`Bool`)를 돌려줘 호출한 쪽이 실패 때 입력칸 글을 지우지 않게 한다.
+    @discardableResult
+    func sendChat(_ raw: String) async -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard chatAvailable else {
             showNotice("한 줄 대화는 외부 연결이 열려 있을 때만 쓸 수 있어요")
-            return
+            return false
         }
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
         guard text.count <= 300 else {
             showNotice("한 줄은 300자까지 보낼 수 있어요")
-            return
+            return false
         }
-        guard !chatSending, !uiLocked, let connection = connection, let token = token else { return }
+        guard !chatSending, !uiLocked, let connection = connection, let token = token else { return false }
         chatSending = true
-        let messageId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        if pendingChatId == nil {
+            pendingChatId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        let messageId = pendingChatId ?? ""
+        let connectionId = connection.id
         let room = chatRoom
-        Task { [weak self] in
-            do {
-                let result = try await DuckCastAPI.sendChat(connection: connection, token: token, text: text, id: messageId)
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    self.chatSending = false
-                    guard self.connection?.id == connection.id, self.chatRoom == room else { return }
-                    if result.ok {
-                        self.mergeChatResult(result)
-                    } else {
-                        self.showNotice(DuckCastSession.chatReasonMessage(result.reason, fallback: result.error))
-                    }
+        do {
+            let result = try await DuckCastAPI.sendChat(connection: connection, token: token, text: text, id: messageId)
+            let accepted: Bool = await MainActor.run {
+                self.chatSending = false
+                guard self.connection?.id == connectionId, self.chatRoom == room else { return false }
+                if result.ok {
+                    self.pendingChatId = nil
+                    self.mergeChatResult(result)
+                    return true
                 }
-            } catch {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.chatSending = false
-                    let text = DuckCastSession.describe(error)
-                    if !text.isEmpty { self.showNotice(text) }
-                }
+                self.showNotice(DuckCastSession.chatReasonMessage(result.reason, fallback: result.error))
+                return false
             }
+            return accepted
+        } catch {
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                self.chatSending = false
+                let message = DuckCastSession.describe(error)
+                if !message.isEmpty { self.showNotice(message) }
+            }
+            return false
         }
     }
 

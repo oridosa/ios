@@ -10,8 +10,9 @@ import Combine
 /// - **8766 파일 서버 길 (PC v0.10.0 이하 fallback)**: 재생목록 조회 `/files/api/playlists` 와 고치기
 ///   `/files/api/playlist` 에 8자리 파일 PIN 으로 로그인한 토큰이 필요하다(키체인 보관).
 ///
-/// 어느 길이든 [바로 재생] 은: 링크를 재생목록에 넣고(`do=add`) 곧바로 재생(`do=play`) → PC 가 링크를 HLS 조각으로
-/// 바꾸면 `DuckCastSession` 이 `/state.vod.hls` 를 `MediaPlayerController`(AVPlayer + AirPlay) 로 연다.
+/// 어느 길이든 [바로 재생] 은: PC v0.10.13+ (`/state.api.recent == 1`) 에서는 `do=open` 한 번으로 목록에 넣지 않고
+/// 링크를 바로 튼다(열리면 최근 재생에만 남는다). 옛 PC 에서는 링크를 재생목록에 넣고(`do=add`) 곧바로 재생(`do=play`) →
+/// PC 가 링크를 HLS 조각으로 바꾸면 `DuckCastSession` 이 `/state.vod.hls` 를 `MediaPlayerController`(AVPlayer + AirPlay) 로 연다.
 final class MediaPlaylistModel: ObservableObject {
     /// v0.3.14 — 링크 바로 재생 때 PC 에 넣어 곧바로 틀어 두는 숨은 작업 목록 이름.
     /// 사용자의 `내 재생목록`·직접 만든 목록은 `＋ 추가`로 담은 것만 남기고, 자동으로 쌓이는 기록은
@@ -39,6 +40,9 @@ final class MediaPlaylistModel: ObservableObject {
     @Published var screenMode = false
     private var screenFetch: ((String) async throws -> PlaylistShow)?
     private var screenAct: (([String: Any]) async throws -> PlaylistShow)?
+    /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — `/state.api.recent == 1` 이면 참(`do=open` 바로 재생).
+    /// 거짓이면 옛 PC 라 숨은 `최근 재생` 작업 목록을 거치는 폴백을 쓴다.
+    private var screenHasRecent: (() -> Bool)?
     /// v0.3.3 — 링크의 제목을 PC 가 찾는 동안(`wait: true`) 3초마다 최대 1분간 다시 물어본다.
     private var waitTask: Task<Void, Never>?
 
@@ -165,9 +169,11 @@ final class MediaPlaylistModel: ObservableObject {
     /// `/state.api.playlists == 1` 이면 8766 로그인 없이 화면 PIN 쿠키만으로 재생목록을 쓴다.
     /// `fetch`/`act` 는 `DuckCastSession` 이 지금 연결·토큰으로 부른다.
     func useScreen(fetch: @escaping (String) async throws -> PlaylistShow,
-                   act: @escaping ([String: Any]) async throws -> PlaylistShow) {
+                   act: @escaping ([String: Any]) async throws -> PlaylistShow,
+                   hasRecent: (() -> Bool)? = nil) {
         screenFetch = fetch
         screenAct = act
+        screenHasRecent = hasRecent
         if screenMode { return }
         screenMode = true
         loggedIn = true
@@ -189,7 +195,8 @@ final class MediaPlaylistModel: ObservableObject {
                 act: { [weak session] body in
                     guard let session = session else { throw ScreenPlaylistError.notConnected }
                     return try await session.screenPlaylistAct(body)
-                }
+                },
+                hasRecent: { [weak session] in session?.pcState.hasRecentAPI ?? false }
             )
         } else {
             useFiles()
@@ -206,6 +213,7 @@ final class MediaPlaylistModel: ObservableObject {
         screenMode = false
         screenFetch = nil
         screenAct = nil
+        screenHasRecent = nil
         loggedIn = false
         busy = false
         playlists = []
@@ -478,7 +486,9 @@ final class MediaPlaylistModel: ObservableObject {
     /// `clipId` — PC 클립보드 항목 번호(`POST /api/playlist` 의 `clip` 필드, PC v0.10.2).
     ///
     /// v0.3.14 — 화면 PIN 길(PC v0.10.1+)에서는 사용자의 `내 재생목록`·직접 만든 목록에 자동으로 쌓지 않는다.
-    /// PC 의 숨은 작업 목록(`최근 재생`)을 지금 링크 하나만 남기고 비워 넣어 튼다.
+    /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — `/state.api.recent == 1` 이면 `do=open` 한 번으로 목록 없이
+    /// 바로 튼다(임시 `최근 재생` 작업 목록을 만들지 않는다). 그 필드가 없는 옛 PC 에서만 숨은 작업 목록
+    /// `최근 재생`을 지금 링크 하나만 남기고 비워 넣어 트는 폴백을 쓴다.
     /// 자동으로 쌓이는 `최근 재생`(최대 5개 · 최신순 · UserDefaults)은 호출한 쪽(`notePlayedURL`)이 기록한다.
     func playLink(url: String, clipId: String? = nil) async -> Bool {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -489,6 +499,9 @@ final class MediaPlaylistModel: ObservableObject {
         }
         let isScreen = screenMode
         if isScreen {
+            if screenHasRecent?() ?? false {
+                return await playLinkViaOpen(url: trimmed, clipId: clipId)
+            }
             return await playLinkViaStagingList(url: trimmed, clipId: clipId)
         }
         if !isScreen {
@@ -559,9 +572,51 @@ final class MediaPlaylistModel: ObservableObject {
         }
     }
 
-    /// v0.3.14 — 화면 PIN 길(PC v0.10.1+) 링크 바로 재생: PC 의 숨은 작업 목록(`최근 재생`)을
-    /// 지금 링크 하나만 남기고 비운 뒤 넣어 튼다. 사용자의 재생목록은 건드리지 않고,
-    /// 화면에 보여 줄 목록(`playlistName`·`items`)도 그대로 둔 채 지금 재생 정보(`now`)만 채운다.
+    /// v0.3.14 빌드 28 · PC v0.10.13 `#896`/`#898` — 목록에 넣지 않고 링크를 바로 튼다(`do=open`).
+    /// `{"do":"open","url":".."}` 또는 `{"do":"open","clip":"복사한 것의 id"}` 한 번이면 끝이고,
+    /// 답 모양과 실패(`error`, HTTP 상태)는 `do=play` 와 같다. 사용자의 재생목록·화면에 보이는 목록은
+    /// 건드리지 않고 지금 재생 정보만 채운다.
+    private func playLinkViaOpen(url: String, clipId: String?) async -> Bool {
+        guard let act = screenAct else {
+            await MainActor.run { self.errorMessage = "재생목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요." }
+            return false
+        }
+        await MainActor.run {
+            if !self.busy { self.busy = true }
+            self.errorMessage = nil
+            self.statusMessage = "PC 에 링크를 보내는 중…"
+        }
+        do {
+            var body: [String: Any] = ["do": "open"]
+            if let clipId = clipId, !clipId.isEmpty {
+                body["clip"] = clipId
+            } else {
+                body["url"] = url
+            }
+            let played = try await act(body)
+            await MainActor.run {
+                guard self.screenMode else { return }
+                self.busy = false
+                self.statusMessage = "PC 에서 영상을 여는 중…"
+                self.now = played.now
+                if played.hasRecentField { self.pcRecent = played.recent }
+            }
+            return true
+        } catch {
+            let message = describe(error)
+            await MainActor.run {
+                self.busy = false
+                self.statusMessage = nil
+                self.errorMessage = message
+            }
+            return false
+        }
+    }
+
+    /// v0.3.14 — 화면 PIN 길(PC v0.10.1+) 링크 바로 재생 폴백: `/state.api.recent != 1` 인 옛 PC 에서는
+    /// PC 의 숨은 작업 목록(`최근 재생`)을 지금 링크 하나만 남기고 비운 뒤 넣어 튼다.
+    /// 사용자의 재생목록은 건드리지 않고, 화면에 보여 줄 목록(`playlistName`·`items`)도 그대로 둔 채
+    /// 지금 재생 정보(`now`)만 채운다.
     private func playLinkViaStagingList(url: String, clipId: String?) async -> Bool {
         guard let fetch = screenFetch, let act = screenAct else {
             await MainActor.run { self.errorMessage = "재생목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요." }

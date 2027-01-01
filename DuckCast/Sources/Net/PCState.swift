@@ -232,6 +232,9 @@ struct PCState: Equatable {
     var chatState: PCChatState? = nil
     /// v0.3.14 빌드 27 · PC v0.10.13 — `/state.api.chat == 1` 이면 `GET /api/chat`·`POST /api/chat` 을 쓸 수 있다.
     var apiChat: Int = 0
+    /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — `/state.api.recent == 1` 이면 `POST /api/playlist do=open` 으로
+    /// 재생목록에 넣지 않고 링크를 바로 튼다(임시 `최근 재생` 작업 목록을 만들지 않는다).
+    var apiRecent: Int = 0
     /// v0.3.2 · PC v0.10.1 — `/state.api.playlists == 1` 이면 8765 화면 PIN 쿠키만으로
     /// `/api/playlists`·`/api/playlist` 재생목록을 쓸 수 있다(8766 파일 서버 불필요).
     var apiPlaylists: Int = 0
@@ -332,6 +335,8 @@ struct PCState: Equatable {
     var hasShutdownAPI: Bool { apiShutdown >= 1 }
     /// v0.3.14 빌드 27 · PC v0.10.13 — 한 줄 대화(`/api/chat`)를 쓸 수 있는지.
     var hasChatAPI: Bool { apiChat >= 1 }
+    /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — 목록 없이 바로 트는 `do=open` 을 쓸 수 있는지.
+    var hasRecentAPI: Bool { apiRecent >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
@@ -561,6 +566,7 @@ struct PCState: Equatable {
             state.apiPrivacy = pcIntValue(api["privacy"]) ?? 0
             state.apiShutdown = pcIntValue(api["shutdown"]) ?? 0
             state.apiChat = pcIntValue(api["chat"]) ?? 0
+            state.apiRecent = pcIntValue(api["recent"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""

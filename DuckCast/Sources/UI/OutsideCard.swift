@@ -247,8 +247,16 @@ struct OutsideCard: View {
     private func sendChatDraft() {
         let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !session.chatSending else { return }
-        session.sendChat(text)
-        chatDraft = ""
+        // v0.3.14 빌드 28 · 클로드 #898 — 보내기가 실패하면 적은 글을 입력칸에 그대로 남겨 다시 보낼 수 있게 한다.
+        // 성공했을 때만 입력칸을 비우고(그사이 더 적은 글이 있으면 덮어쓰지 않는다), 같은 글 번호(`id`)로 다시 보낸다.
+        Task {
+            let ok = await session.sendChat(text)
+            await MainActor.run {
+                if ok, chatDraft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    chatDraft = ""
+                }
+            }
+        }
     }
 
     /// v0.3.10 — 본문의 주소/코드 자리에 `note` 안내를 대신 보여 주고 있어 아래 줄에 또 쓰지 않는다.
