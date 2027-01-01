@@ -161,8 +161,63 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var secretCurrentDisplay: String = ""
     /// 지금 PC 가 재생 중인 영상의 주소(앱이 시작했거나 클립보드에서 찾음 — `/state` 에는 주소가 없다).
     @Published var currentPlayURL: String = ""
+    /// v0.3.14 — `최근 재생`(최대 5개 · 최신순 · `UserDefaults` 저장). 앱에서 링크를 바로 재생할 때마다 자동 기록한다.
+    @Published var recentPlayed: [RecentPlayedItem] = []
+    /// v0.3.14 — `최근 재생` 최대 개수(6번째부터 가장 오래된 항목 자동 삭제).
+    static let recentPlayedLimit = 5
+    static let recentPlayedKey = "duckcast.recentPlayed.v1"
+    /// v0.3.14 — PC 단축키(Win+Shift+Q 등)로 조종이 해제됐음을 기억한다(`제어 모드`를 다시 누를 때 친절한 안내).
+    private var controlRevokedByPCKey = false
+    private var controlRevokedKey = "Win+Shift+Q"
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.control.off_no` 의 마지막 값.
+    /// 처음 받은 값은 외워 두기만 하고, 그 뒤 커졌을 때만 해제 이벤트로 보고 토스트한다.
+    private var lastControlOffNo: Int? = nil
 
-    /// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기(임시 주소)' 제어
+    /// PC 단축키로 조종이 해제된 뒤(아직 다시 허용되지 않음) 보여 줄 안내. 아니면 nil.
+    var controlRevokedHint: String? {
+        guard controlRevokedByPCKey, !pcState.controlAllowed else { return nil }
+        return "PC 단축키(\(controlRevokedKey)) 등으로 조종이 해제됐어요. PC에서 다시 허용해 주세요."
+    }
+
+    /// v0.3.14 — `최근 재생`에 링크를 기록한다(중복은 맨 위로 이동, 6번째부터 오래된 항목 삭제).
+    func recordRecentPlayed(url: String, title: String = "") {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let previous = recentPlayed.first(where: { $0.url == trimmed })
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keptTitle = cleanTitle.isEmpty ? (previous?.title ?? "") : cleanTitle
+        var list = recentPlayed.filter { $0.url != trimmed }
+        list.insert(RecentPlayedItem(url: trimmed, title: keptTitle, playedAt: Date().timeIntervalSince1970), at: 0)
+        if list.count > DuckCastSession.recentPlayedLimit {
+            list = Array(list.prefix(DuckCastSession.recentPlayedLimit))
+        }
+        recentPlayed = list
+        saveRecentPlayed()
+    }
+
+    /// v0.3.14 — 재생 중 PC 가 알려 준 제목으로 `최근 재생` 항목 제목을 채운다.
+    func updateRecentPlayedTitle(url: String, title: String) {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty, !cleanTitle.isEmpty,
+              let index = recentPlayed.firstIndex(where: { $0.url == trimmedURL }),
+              recentPlayed[index].title != cleanTitle else { return }
+        recentPlayed[index].title = cleanTitle
+        saveRecentPlayed()
+    }
+
+    private func loadRecentPlayed() {
+        guard let data = UserDefaults.standard.data(forKey: DuckCastSession.recentPlayedKey),
+              let rows = try? JSONDecoder().decode([RecentPlayedItem].self, from: data) else { return }
+        recentPlayed = Array(rows.prefix(DuckCastSession.recentPlayedLimit))
+    }
+
+    private func saveRecentPlayed() {
+        guard let data = try? JSONEncoder().encode(recentPlayed) else { return }
+        UserDefaults.standard.set(data, forKey: DuckCastSession.recentPlayedKey)
+    }
+
+    /// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '외부 연결(임시 주소)' 제어
     /// v0.3.13 · PC v0.10.12 — `GET /current_url` 을 부르는 동안 표시.
     @Published var currentURLBusy = false
     /// v0.3.13 · PC v0.10.12 — `POST /privacy` 를 보내는 동안 표시.
@@ -426,6 +481,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             externalOutputMode = outputMode
         }
         player.setMode(streamMode)
+        // v0.3.14 — 저장해 둔 `최근 재생`(최대 5개)을 읽는다.
+        loadRecentPlayed()
         externalDisplay.start(session: self)
         installAudioObservers()
         installHardwareKeyboardObservers()
@@ -442,6 +499,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         for observer in appLifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
+        chatTimer?.invalidate()
+        chatTimer = nil
     }
 
     /// v0.3.12 빌드 20 — 잠금·다른 앱 전환(백그라운드)과 복귀 알림을 받는다.
@@ -822,6 +881,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlTask?.cancel()
         controlTask = nil
         controlPending = false
+        // v0.3.14 — 새 연결에서는 PC 단축키 해제 표시도 초기화.
+        controlRevokedByPCKey = false
+        lastControlOffNo = nil
+        stopChatPolling(clear: true)
         statePollInFlight = false
         statePollStartedAt = nil
         consecutiveStateTimeouts = 0
@@ -917,6 +980,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlTask?.cancel()
         controlTask = nil
         controlPending = false
+        // v0.3.14 — 연결을 끊으면 PC 단축키 해제 표시도 초기화.
+        controlRevokedByPCKey = false
+        lastControlOffNo = nil
+        stopChatPolling(clear: true)
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         wsSession?.invalidateAndCancel()
@@ -1564,13 +1631,96 @@ final class DuckCastSession: NSObject, ObservableObject {
         syncShutdownState(from: state)
         // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
         // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
-        if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia && !restoreControlWanted {
-            autoDisableControlAfterPCRevoked()
+        // v0.3.14 빌드 27 · 클로드 #894/#895 확정 규격 — `/state.control.off_reason`·`off_no`·`off_text`.
+        //   `off_no` 는 처음 받은 값을 외워 두고 커졌을 때만 토스트한다(옛 사유·재연결 후 오탐 방지).
+        //   필드가 없는 옛 PC 는 예전처럼 control.allowed true→false 와 `privacy_info.off` 로 판단한다.
+        let revoked = state.controlApp && wasAllowed && !state.controlAllowed
+            && state.mode != "media" && !fromMedia && !restoreControlWanted
+        if state.controlAllowed {
+            controlRevokedByPCKey = false
+        }
+        var handledByOffNo = false
+        if state.controlApp {
+            let offNo = state.controlOffNo
+            if let known = lastControlOffNo {
+                if offNo > known {
+                    lastControlOffNo = offNo
+                    if !state.controlAllowed {
+                        handledByOffNo = true
+                        noteControlOffEvent(state)
+                    }
+                } else if offNo < known {
+                    // PC 가 다시 켜져 해제 번호가 처음부터 다시 시작됐다 — 기준만 새로 외운다.
+                    lastControlOffNo = offNo
+                }
+            } else {
+                // 연결 뒤 처음 받은 번호 — 외워 두기만 하고 옛 사유로 토스트하지 않는다.
+                lastControlOffNo = offNo
+            }
+            if !state.controlAllowed && !handledByOffNo && state.controlOffReason == "hotkey" {
+                // 이미 꺼져 있던 상태(첫 /state·재연결)에서도 단축키 해제 사실만 기억해 둔다.
+                noteControlOffState(state)
+            }
+        }
+        if revoked && !handledByOffNo {
+            // off_no 가 안 커졌거나 옛 PC(필드 없음) — control.allowed true→false 로 안내한다.
+            let key = state.stopKeyLabel
+            let hasOff = state.controlOffNo > 0 || !state.controlOffReason.isEmpty
+            if hasOff {
+                if state.controlOffReason == "hotkey" {
+                    controlRevokedByPCKey = true
+                    controlRevokedKey = key
+                }
+                autoDisableControlAfterPCRevoked(message: DuckCastSession.controlOffMessage(state), announce: true)
+            } else if state.privacyOff == "key" {
+                controlRevokedByPCKey = true
+                controlRevokedKey = key
+                autoDisableControlAfterPCRevoked(
+                    message: "PC 단축키(\(key))로 조종이 해제됐어요. PC에서 다시 허용해 주세요.", announce: true)
+            } else {
+                autoDisableControlAfterPCRevoked(message: "PC에서 제어를 꺼서 제어 모드를 껐어요", announce: true)
+            }
+        }
+    }
+
+    /// v0.3.14 빌드 27 · PC v0.10.13 — `/state.control.off_no` 가 커진 새 해제 사건.
+    private func noteControlOffEvent(_ state: PCState) {
+        if state.controlOffReason == "hotkey" {
+            controlRevokedByPCKey = true
+            controlRevokedKey = state.stopKeyLabel
+        } else if !state.controlOffReason.isEmpty {
+            controlRevokedByPCKey = false
+        }
+        autoDisableControlAfterPCRevoked(message: DuckCastSession.controlOffMessage(state), announce: true)
+    }
+
+    /// 이미 꺼져 있던 상태에서도 단축키 해제 사실만 기억한다(토스트 없음).
+    private func noteControlOffState(_ state: PCState) {
+        if state.controlOffReason == "hotkey" {
+            controlRevokedByPCKey = true
+            controlRevokedKey = state.stopKeyLabel
+        }
+    }
+
+    /// PC 가 알려 준 해제 사유·안내 글로 토스트 문구를 만든다(`off_text` 가 있으면 그 글 우선).
+    static func controlOffMessage(_ state: PCState) -> String {
+        let key = state.stopKeyLabel
+        if state.controlOffReason == "hotkey" {
+            return "PC 단축키(\(key)) 등으로 조종이 해제됐어요. PC에서 다시 허용해 주세요."
+        }
+        let text = state.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
+        switch state.controlOffReason {
+        case "pc": return "PC에서 제어를 꺼서 제어 모드를 껐어요"
+        case "left": return "제어를 켠 기기가 떠나서 조종이 해제됐어요"
+        case "pin": return "PC PIN이 바뀌어 조종이 해제됐어요. QR을 다시 찍어 주세요"
+        default: return "PC에서 제어를 꺼서 제어 모드를 껐어요"
         }
     }
 
     /// PC 가 제어를 끄거나 허락을 거둬(`control.allowed` true→false) 앱의 제어 모드도 자동으로 끈다.
-    private func autoDisableControlAfterPCRevoked() {
+    /// v0.3.14 — 까닭에 따라 다른 안내(`message`)를 띄운다(단축키 해제면 단축키 이름을 알려 준다).
+    private func autoDisableControlAfterPCRevoked(message: String, announce: Bool) {
         let wasOn = controlEnabled || controlPending
         controlTask?.cancel()
         controlTask = nil
@@ -1579,8 +1729,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         controlEnabled = false
         restoreControlWanted = false
         mediaControlWanted = false
-        if wasOn {
-            showNotice("PC에서 제어를 꺼서 제어 모드를 껐어요")
+        if wasOn, announce, !message.isEmpty {
+            showNotice(message)
         }
     }
 
@@ -1701,10 +1851,12 @@ final class DuckCastSession: NSObject, ObservableObject {
                 OutsideSessionStore.touch(left: state.outsideLeft, most: state.outsideMost)
             }
         }
-        // v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기' 상태(`/state.door`: phase·left·most·can).
+        // v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '외부 연결(임시 주소)' 상태(`/state.door`: phase·left·most·can).
         if state.hasOutsideAPI {
             syncOutsideControl(from: state)
         }
+        // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화(`/state.chat` · `/api/chat`) 1초 폴링.
+        syncChat(from: state)
         // v0.3.6 · PC v0.10.4 (#807-3) — `/state.clips` 번호가 바뀌면 클립보드를 다시 받는다.
         noteClipsTick(state.clipsTick)
         // v0.3.6 — 클립보드는 화면 모드에서도 한 번 받아 둔다(링크 입력칸 placeholder 가 클립보드 1번 URL 을 보여 준다).
@@ -1739,6 +1891,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             }
             if pendingPlayURL == nil, !currentPlayURL.isEmpty, !state.title.isEmpty {
                 rememberURL(currentPlayURL, title: state.title)
+                // v0.3.14 — `최근 재생` 항목 제목을 PC 가 알려 준 제목으로 채운다.
+                updateRecentPlayedTitle(url: currentPlayURL, title: state.title)
             }
         } else {
             urlPlayId = -1
@@ -2213,7 +2367,7 @@ final class DuckCastSession: NSObject, ObservableObject {
     func togglePrivacy() {
         guard !uiLocked, connection != nil else { return }
         if connection?.isOutside == true && !pcState.privacy {
-            showNotice("밖에서 쓰기 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)")
+            showNotice("외부 연결 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)")
             return
         }
         if !pcState.privacy, pcState.privacyCan == false {
@@ -2862,9 +3016,153 @@ final class DuckCastSession: NSObject, ObservableObject {
             }
         }
         if !ok, errorText.isEmpty, showError {
-            showNotice("밖에서 쓰기를 바꾸지 못했어요.")
+            showNotice("외부 연결을 바꾸지 못했어요.")
         }
         updateOutsidePhasePolling()
+    }
+
+    // MARK: - v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화(외부 연결이 열려 있는 동안만)
+
+    /// 한 줄 대화 메시지(최근 50개 · PC 메모리에만 있고 닫으면 사라진다).
+    @Published var chatItems: [PCChatItem] = []
+    /// 지금 대화 방 번호(`/state.chat.room`). 바뀌면 새로 연 것이니 `since=0` 부터 다시 받는다.
+    @Published var chatRoom: String = ""
+    /// 보내는 중(두 번 눌러 두 번 보내지 않게).
+    @Published var chatSending = false
+    private var chatTimer: Timer?
+    private var chatSince = 0
+    private var chatPollInFlight = false
+
+    /// 지금 한 줄 대화를 쓸 수 있는지 — PC v0.10.13+(`/state.api.chat == 1`)이고 `/state.chat.open == true` 일 때만.
+    var chatAvailable: Bool {
+        guard pcState.hasChatAPI, let info = pcState.chatState else { return false }
+        return info.open
+    }
+
+    /// `/state.api.chat`·`/state.chat` 변화를 반영한다 — 열려 있으면 1초 폴링 시작, 닫히면 멈추고 비운다.
+    private func syncChat(from state: PCState) {
+        guard state.hasChatAPI, let info = state.chatState, info.open else {
+            stopChatPolling(clear: true)
+            return
+        }
+        if info.room != chatRoom {
+            // 방이 바뀌면 새로 연 것 — `since=0` 부터 다시 받는다.
+            chatRoom = info.room
+            chatSince = 0
+            if !chatItems.isEmpty { chatItems = [] }
+        }
+        if chatTimer == nil {
+            let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.pollChat()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            chatTimer = timer
+            pollChat()
+        }
+    }
+
+    private func stopChatPolling(clear: Bool) {
+        chatTimer?.invalidate()
+        chatTimer = nil
+        chatPollInFlight = false
+        if clear {
+            chatSince = 0
+            if !chatRoom.isEmpty { chatRoom = "" }
+            if !chatItems.isEmpty { chatItems = [] }
+        }
+    }
+
+    /// `GET /api/chat?since=N` — 새 한 줄만 받아 이어 붙인다.
+    private func pollChat() {
+        guard !intentionalDisconnect, chatAvailable, !chatPollInFlight,
+              let connection = connection, let token = token else { return }
+        chatPollInFlight = true
+        let since = chatSince
+        let room = chatRoom
+        Task { [weak self] in
+            do {
+                let result = try await DuckCastAPI.chat(connection: connection, token: token, since: since)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.chatPollInFlight = false
+                    guard self.connection?.id == connection.id, self.chatAvailable, self.chatRoom == room else { return }
+                    self.mergeChatResult(result)
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.chatPollInFlight = false
+                }
+            }
+        }
+    }
+
+    /// `POST /api/chat {"text","id"}` — 한 줄을 보낸다. 같은 `id` 로 다시 보내면 PC 가 한 번만 받는다.
+    func sendChat(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard chatAvailable else {
+            showNotice("한 줄 대화는 외부 연결이 열려 있을 때만 쓸 수 있어요")
+            return
+        }
+        guard !text.isEmpty else { return }
+        guard text.count <= 300 else {
+            showNotice("한 줄은 300자까지 보낼 수 있어요")
+            return
+        }
+        guard !chatSending, !uiLocked, let connection = connection, let token = token else { return }
+        chatSending = true
+        let messageId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let room = chatRoom
+        Task { [weak self] in
+            do {
+                let result = try await DuckCastAPI.sendChat(connection: connection, token: token, text: text, id: messageId)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.chatSending = false
+                    guard self.connection?.id == connection.id, self.chatRoom == room else { return }
+                    if result.ok {
+                        self.mergeChatResult(result)
+                    } else {
+                        self.showNotice(DuckCastSession.chatReasonMessage(result.reason, fallback: result.error))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.chatSending = false
+                    let text = DuckCastSession.describe(error)
+                    if !text.isEmpty { self.showNotice(text) }
+                }
+            }
+        }
+    }
+
+    /// 받은 한 줄들을 `n` 번호 순서로 합친다(최근 50개). 방 번호가 바뀌었으면 새로 시작한다.
+    private func mergeChatResult(_ result: DuckCastAPI.ChatResult) {
+        if !result.room.isEmpty, result.room != chatRoom {
+            chatRoom = result.room
+            chatSince = 0
+            chatItems = []
+        }
+        if result.n > chatSince { chatSince = result.n }
+        if !result.items.isEmpty {
+            var map: [Int: PCChatItem] = [:]
+            for item in chatItems { map[item.n] = item }
+            for item in result.items { map[item.n] = item }
+            chatItems = Array(map.values.sorted { $0.n < $1.n }.suffix(50))
+        }
+    }
+
+    /// 한 줄 대화가 거절된 까닭(`too_long`·`empty`·`too_fast`·`closed`) → 사람에게 보여 줄 글.
+    static func chatReasonMessage(_ reason: String, fallback: String) -> String {
+        let text = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
+        switch reason {
+        case "too_long": return "한 줄은 300자까지 보낼 수 있어요"
+        case "empty": return "보낼 글을 적어 주세요"
+        case "too_fast": return "너무 빨리 보냈어요. 잠시 뒤 다시 보내 주세요"
+        case "closed": return "외부 연결이 닫혀서 한 줄 대화를 쓸 수 없어요"
+        default: return "한 줄을 보내지 못했어요"
+        }
     }
 
     /// 앱이 링크를 시작했을 때 부른다 — PC `/state.play` 가 `fromPlayId` 보다 커지면 그 영상의 주소로 확정한다.
@@ -2874,6 +3172,8 @@ final class DuckCastSession: NSObject, ObservableObject {
         pendingPlayURL = trimmed
         pendingBasePlayId = fromPlayId
         currentPlayURL = trimmed
+        // v0.3.14 — 앱에서 링크를 바로 재생할 때마다 `최근 재생`(최대 5개 · 최신순)에 자동 기록한다.
+        recordRecentPlayed(url: trimmed)
         // 레이스 — 응답이 오기 전에 이미 새 play 번호를 받아 두었을 수 있어 그대로 두고,
         // 다음 /state 에서 `state.playId > fromPlayId` 이면 확정한다.
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
@@ -3013,7 +3313,12 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 제어가 안 될 때 보여 줄 안내(PC v0.10.0 잠금·허락·구버전 구분).
     func controlHint() -> String {
         if pcState.controlLocked {
+            if let revoked = controlRevokedHint { return revoked }
             return "PC에서 꺼 두었어요. PC에서 켜 주세요"
+        }
+        // v0.3.14 — PC 단축키(Win+Shift+Q 등)로 조종이 해제된 직후에는 그 단축키를 짚어 준다.
+        if let revoked = controlRevokedHint, pcState.controlApp {
+            return revoked
         }
         if pcState.controlApp {
             if pcState.hasScreenPlaylistAPI {
@@ -3058,8 +3363,13 @@ final class DuckCastSession: NSObject, ObservableObject {
             return
         }
         if pcState.controlLocked {
-            showNotice("PC에서 꺼 두었어요. PC에서 켜 주세요")
+            showNotice(controlRevokedHint ?? "PC에서 꺼 두었어요. PC에서 켜 주세요")
             return
+        }
+        // v0.3.14 — PC 단축키(Win+Shift+Q 등)로 해제된 직후라면 그 단축키를 먼저 알려 준다.
+        // (그래도 기존처럼 PC 에 다시 허락을 묻는 흐름은 그대로 진행한다 — 보안 규칙 변화 없음.)
+        if let revoked = controlRevokedHint {
+            showNotice(revoked)
         }
         startControlAuthFlow()
     }

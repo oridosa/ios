@@ -104,7 +104,7 @@ struct CompactCard<Content: View>: View {
 }
 
 /// v0.3.13 — 도구창 6장 구조(인덕 님 확정):
-/// 1. 제어 · 2. 클립보드 · 3. 재생목록 · 4. 파일 · 5. 화면 및 소리 · 6. 밖에서 쓰기.
+/// 1. 제어 · 2. 클립보드 · 3. 재생목록 · 4. 파일 · 5. 화면 및 소리 · 6. 외부 연결.
 enum ToolCardID: String, CaseIterable, Identifiable {
     case control
     case clipboard
@@ -122,7 +122,7 @@ enum ToolCardID: String, CaseIterable, Identifiable {
         case .playlist: return "재생목록"
         case .files: return "파일"
         case .screenSound: return "화면 및 소리"
-        case .outside: return "밖에서 쓰기"
+        case .outside: return "외부 연결"
         }
     }
 
@@ -140,7 +140,7 @@ enum ToolCardID: String, CaseIterable, Identifiable {
 
 /// 아이패드 오른쪽 반투명 오버레이 도구창과 아이폰 도구 시트가 함께 쓰는 패널 내용(v0.3.13).
 ///
-/// - 카드 6장 순서 고정: 제어 · 클립보드 · 재생목록 · 파일 · 화면 및 소리 · 밖에서 쓰기.
+/// - 카드 6장 순서 고정: 제어 · 클립보드 · 재생목록 · 파일 · 화면 및 소리 · 외부 연결.
 /// - 펼침 상태는 여기서 가지고(`expandedCards`), 상·하단 단축바의 카드 바로가기(`session.requestToolCard`)로
 ///   해당 카드를 펼치고 그 자리로 스크롤한다.
 /// - `제어` 카드의 단축키는 상·하단 바에 꺼내 놓은 것과 겹치지 않게 자동 필터링한다(`dedupeWithBars`).
@@ -179,7 +179,7 @@ struct ControlPanelView: View {
                     if id == .clipboard {
                         session.showNotice("PC 덕캐스트에서 'PC에서 복사한 내용을 앱에 보여 주기'를 켜면 이 카드를 쓸 수 있어요.")
                     } else if id == .outside {
-                        session.showNotice("PC 덕캐스트 [밖에서 쓰기]를 쓸 수 있을 때 이 카드가 보여요.")
+                        session.showNotice("PC 덕캐스트 [외부 연결]을 쓸 수 있을 때 이 카드가 보여요.")
                     }
                     return
                 }
@@ -335,7 +335,10 @@ struct ControlCard: View {
                         hint("영상 재생 중에는 터치 조종을 잠시 쉬어요. 영상의 [🖥 전체 화면]이나 창을 누르면 영상을 닫고 바로 PC 화면으로 돌아가요.", warning: false)
                     }
                 } else if !session.pcState.controlAllowed {
-                    if session.pcState.controlApp {
+                    if let revoked = session.controlRevokedHint {
+                        // v0.3.14 — PC 단축키(Win+Shift+Q 등)로 조종이 해제된 직후에는 그 단축키를 짚어 준다.
+                        hint(revoked, warning: true)
+                    } else if session.pcState.controlApp {
                         hint(session.pcState.hasScreenPlaylistAPI
                              ? "왼쪽 위 메뉴에서 [제어 모드 켜기]를 누르면 바로 켜져요(PC v0.10.1). PC에서 뺀 기기만 PC에서 허락을 물어요."
                              : "왼쪽 위 메뉴에서 [제어 모드 켜기]를 누르면 PC에 허락을 묻는 창이 떠요. PC에서 [허락]을 누르면 이 기기가 켤 수 있어요.",
@@ -436,11 +439,11 @@ private struct CompactShortcutButtonStyle: ButtonStyle {
 // MARK: - 2. 클립보드 → ClipboardCard.swift
 // MARK: - 3. 재생목록 · 4. 파일 → PlaylistCards.swift
 // MARK: - 5. 화면 및 소리 → ScreenSoundCard.swift
-// MARK: - 6. 밖에서 쓰기 → OutsideCard.swift
+// MARK: - 6. 외부 연결 → OutsideCard.swift
 
 /// 남은 시간 표시(`3:05` · `1:02:03`).
 /// v0.3.13 — 도구창에서 `연결 정보` 카드가 빠져도 HomeView(밖 연결 이어 하기)와
-/// `밖에서 쓰기` 카드가 계속 이 모양(`ConnectionCard.clock`)을 쓴다.
+/// `외부 연결` 카드가 계속 이 모양(`ConnectionCard.clock`)을 쓴다.
 enum ConnectionCard {
     static func clock(_ seconds: Int) -> String {
         let s = max(0, seconds)

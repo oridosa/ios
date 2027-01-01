@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // v0.3.13 (빌드 23) — 예전 `영상 · 재생목록 · 파일` 한 카드를 **`재생목록`** 과 **`파일`** 두 카드로 나눴다.
 //  - `재생목록`: `[ 유튜브·영상 링크 ] [ 현재 주소 ] [ ▶ 바로 재생 ]` + `PC 영상` / `내 재생목록` + 지금 재생 중.
@@ -26,6 +27,8 @@ struct PlaylistCard: View {
     /// v0.3.3 — 지금 재생 중인 영상 URL 자동 채움(✕로 지우면 이 재생에서는 다시 채우지 않는다).
     @State private var lastAutoFilledURL = ""
     @State private var autoFillDismissed = false
+    /// v0.3.14 — `＋ 추가` 피커 시트에 넘길 대상(`최근 재생`·`현재 재생 중` 항목 하나).
+    @State private var addTarget: PlaylistAddTarget?
     /// v0.3.6 (#807-4) — 링크 입력칸 포커스(탭하면 자동으로 채워진/보여 주던 URL 을 지운다).
     @FocusState private var linkFocused: Bool
 
@@ -56,7 +59,8 @@ struct PlaylistCard: View {
                         .foregroundStyle(Color.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                nowPlayingRow
+                currentPlaySection
+                recentSection
                 playlistSection
             }
         }
@@ -124,6 +128,10 @@ struct PlaylistCard: View {
             }, onClose: {
                 showScanner = false
             })
+        }
+        // v0.3.14 — `＋ 추가` 피커 시트: `내 재생목록` / 사용자가 만든 플레이리스트 중 어디에 넣을지 고른다.
+        .sheet(item: $addTarget) { target in
+            AddToPlaylistSheet(model: model, target: target)
         }
     }
 
@@ -308,6 +316,10 @@ struct PlaylistCard: View {
                 opening = true
                 session.pollState()
                 session.pollStateBurst()
+                // v0.3.14 빌드 27 · PC v0.10.13 — 실제로 열린 링크가 PC `recent` 에 적히므로 잠시 뒤 목록을 새로 받는다.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    Task { await model.refresh(silent: true) }
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
                     if opening { opening = false }
                 }
@@ -386,48 +398,332 @@ struct PlaylistCard: View {
         }
     }
 
-    // MARK: - 지금 재생 중 (8765 `/state.playlist` — 파일 로그인 없이도 보인다)
+    // MARK: - ▶ 현재 재생 중 · 최근 재생 · ＋ 추가 피커 (v0.3.14 · PC v0.10.13 #894/#895)
+
+    /// v0.3.14 빌드 27 · PC v0.10.13 — `/state.now`(지금 실제로 열린 영상). 없으면 옛 PC.
+    private var nowInfo: PCNowPlaying? { session.pcState.nowPlaying }
+
+    /// `/state.now.id` — 지금 재생 중인 링크의 `최근 재생` 번호(`＋ 추가`에 쓴다).
+    private var currentRecentId: String {
+        (session.pcState.nowPlaying?.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 지금 재생 중인 항목의 제목 — `/state.now` → `/state.playlist` → `/state.title` → 주소 호스트 순.
+    private var currentPlayTitle: String {
+        if let now = nowInfo, !now.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return now.title
+        }
+        if let now = nowPlaying, !now.title.isEmpty { return now.title }
+        let title = session.pcState.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        let url = session.currentPlayURL
+        if !url.isEmpty, let host = URL(string: url)?.host, !host.isEmpty { return host }
+        return "재생 중"
+    }
+
+    private var currentPlaySubtitle: String {
+        if let now = nowInfo {
+            if !now.list.isEmpty {
+                return now.count > 0 ? "\(now.list) · \(now.number)/\(now.count)" : now.list
+            }
+            if !now.id.isEmpty { return "링크 바로 재생" }
+        }
+        if let now = nowPlaying, !now.name.isEmpty {
+            if now.name == MediaPlaylistModel.recentPlaylistName {
+                return "링크 바로 재생 · 최근 재생"
+            }
+            return "\(now.name) · \(now.number)/\(now.count)"
+        }
+        let url = session.currentPlayURL
+        if !url.isEmpty, let host = URL(string: url)?.host, !host.isEmpty { return host }
+        return "링크 재생"
+    }
+
+    /// 지금 무언가 재생 중인지(`/state.now` 또는 목록 정보 또는 링크 재생 상태).
+    private var isPlayingNow: Bool {
+        nowInfo != nil || nowPlaying != nil || session.pcState.mode == "media"
+    }
+
+    /// 이전/다음 버튼을 보여 줄지 — 목록에서 튼 것이고 여러 편일 때만(링크 바로 재생·작업 목록 1편은 숨김).
+    private var showsTransport: Bool {
+        guard let now = nowPlaying else { return false }
+        return now.count > 1 || now.name != MediaPlaylistModel.recentPlaylistName
+    }
+
+    /// 이 주소가 지금 재생 중인지(구 PC·앱 `UserDefaults` 폴백 최근 재생에서만 쓴다).
+    private func isPlayingURL(_ url: String) -> Bool {
+        guard isPlayingNow else { return false }
+        guard nowInfo?.id.isEmpty ?? true else { return false }
+        let current = session.currentPlayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return false }
+        return current == url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 강조 행 안의 `재생 중` 배지.
+    private var playingBadge: some View {
+        Text("재생 중")
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.accentColor))
+    }
 
     @ViewBuilder
-    private var nowPlayingRow: some View {
-        if let now = nowPlaying {
+    private var currentPlaySection: some View {
+        if isPlayingNow {
             VStack(alignment: .leading, spacing: 6) {
-                Text("지금 재생 중")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(DuckTheme.text3)
+                HStack(spacing: 5) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                    Text("현재 재생 중")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(DuckTheme.text2)
+                    Spacer(minLength: 0)
+                }
                 HStack(spacing: 8) {
-                    Button {
-                        step("prev")
-                    } label: {
-                        Image(systemName: "backward.end.fill")
+                    if showsTransport {
+                        Button {
+                            step("prev")
+                        } label: {
+                            Image(systemName: "backward.end.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!(nowPlaying?.hasPrev ?? false) || model.busy)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!now.hasPrev || model.busy)
-
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(now.title.isEmpty ? now.name : now.title)
+                        Text(currentPlayTitle)
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(DuckTheme.text)
                             .lineLimit(1)
-                        Text("\(now.name) · \(now.number)/\(now.count)")
+                        Text(currentPlaySubtitle)
                             .font(.caption2)
                             .foregroundStyle(DuckTheme.text2)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
-
-                    Button {
-                        step("next")
-                    } label: {
-                        Image(systemName: "forward.end.fill")
+                    addButton(url: session.currentPlayURL, recentId: currentRecentId,
+                              title: currentPlayTitle, host: "",
+                              enabled: !(currentRecentId.isEmpty && session.currentPlayURL.isEmpty))
+                    if showsTransport {
+                        Button {
+                            step("next")
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!(nowPlaying?.hasNext ?? false) || model.busy)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!now.hasNext || model.busy)
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.16))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.60), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    /// 최근 재생 한 줄 — PC v0.10.13+ 의 `recent`(id 기반) 또는 옛 PC용 앱의 `UserDefaults` 폴백.
+    private enum RecentEntry: Identifiable {
+        case pc(PCRecentLink)
+        case local(RecentPlayedItem)
+
+        var id: String {
+            switch self {
+            case .pc(let row): return "pc:" + row.id
+            case .local(let item): return "local:" + item.url
+            }
+        }
+    }
+
+    /// 최근 재생 목록 — PC 가 `recent` 필드를 주면 그 값(최신순 5개 · id 기반), 아니면 앱의 `UserDefaults` 최근 재생.
+    private var recentEntries: [RecentEntry] {
+        if !model.pcRecent.isEmpty {
+            return model.pcRecent.prefix(5).map { .pc($0) }
+        }
+        return session.recentPlayed.map { .local($0) }
+    }
+
+    @ViewBuilder
+    private var recentSection: some View {
+        let entries = recentEntries
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text3)
+                    Text("최근 재생")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(DuckTheme.text2)
+                    Spacer(minLength: 0)
+                    Text("최대 5개 · 최신순")
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text3)
+                }
+                ForEach(entries) { entry in
+                    recentRow(entry)
                 }
             }
         }
+    }
+
+    private func recentTitle(_ row: PCRecentLink) -> String {
+        let trimmed = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if !row.host.isEmpty { return row.host }
+        return row.isFile ? "PC 파일" : "링크"
+    }
+
+    /// PC `최근 재생` 줄이 지금 재생 중인지 — `/state.now.id` 와 일치.
+    private func isPCRecentPlaying(_ row: PCRecentLink) -> Bool {
+        let nowId = currentRecentId
+        return !nowId.isEmpty && nowId == row.id
+    }
+
+    @ViewBuilder
+    private func recentRow(_ entry: RecentEntry) -> some View {
+        switch entry {
+        case .pc(let row):
+            let playing = isPCRecentPlaying(row)
+            HStack(spacing: 6) {
+                Button {
+                    playPCRecent(row)
+                } label: {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.busy)
+                .accessibilityLabel(playing ? "재생 중 · 다시 재생" : "다시 재생")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(recentTitle(row))
+                        .font(.caption)
+                        .foregroundStyle(DuckTheme.text)
+                        .lineLimit(1)
+                    if !row.host.isEmpty {
+                        Text(row.host)
+                            .font(.caption2)
+                            .foregroundStyle(DuckTheme.text2)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                if playing { playingBadge }
+                addButton(recentId: row.id, title: recentTitle(row), host: row.host, enabled: true)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(playing ? Color.accentColor.opacity(0.16) : DuckTheme.inner)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(playing ? DuckTheme.accentStroke : Color.clear, lineWidth: 1)
+            )
+        case .local(let item):
+            let playing = isPlayingURL(item.url)
+            HStack(spacing: 6) {
+                Button {
+                    replayRecent(item)
+                } label: {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.busy)
+                .accessibilityLabel(playing ? "재생 중 · 다시 재생" : "다시 재생")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.displayTitle)
+                        .font(.caption)
+                        .foregroundStyle(DuckTheme.text)
+                        .lineLimit(1)
+                    if !item.host.isEmpty {
+                        Text(item.host)
+                            .font(.caption2)
+                            .foregroundStyle(DuckTheme.text2)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                if playing { playingBadge }
+                addButton(url: item.url, title: item.title.isEmpty ? item.displayTitle : item.title,
+                          host: item.host, enabled: true)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(playing ? Color.accentColor.opacity(0.16) : DuckTheme.inner)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(playing ? DuckTheme.accentStroke : Color.clear, lineWidth: 1)
+            )
+        }
+    }
+
+    /// PC v0.10.13+ `최근 재생` 항목 다시 틀기 — `do=play_recent id=..`.
+    private func playPCRecent(_ row: PCRecentLink) {
+        prepare()
+        guard model.screenMode else {
+            session.showNotice("PC 덕캐스트를 v0.10.13으로 업데이트하면 최근 재생에서 다시 틀 수 있어요")
+            return
+        }
+        Task {
+            let ok = await model.playRecent(id: row.id)
+            await MainActor.run {
+                if ok {
+                    session.pollState()
+                    session.pollStateBurst()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        Task { await model.refresh(silent: true) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 옛 PC(앱 `UserDefaults` 최근 재생) — 주소로 링크 바로 재생.
+    private func replayRecent(_ item: RecentPlayedItem) {
+        prepare()
+        session.linkDraft = item.url
+        guard model.loggedIn else {
+            session.showNotice("PC 재생목록에 한 번 연결하면 다시 재생할 수 있어요.")
+            return
+        }
+        let basePlayId = session.pcState.playId
+        Task { await beginPlay(item.url, fromPlayId: basePlayId) }
+    }
+
+    /// `＋`(추가) 아이콘 — 탭하면 재생목록 피커 시트가 뜬다.
+    /// PC `최근 재생` 항목은 `recentId`(PC v0.10.13+ `do=add recent=..`), 옛 PC 폴백은 `url` 로 담는다.
+    private func addButton(url: String = "", recentId: String = "", clipId: String? = nil,
+                           title: String, host: String = "", enabled: Bool) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            addTarget = PlaylistAddTarget(url: url, title: title, host: host, recentId: recentId, clipId: clipId)
+        } label: {
+            Image(systemName: "plus.circle")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(enabled ? Color(red: 0.50, green: 0.76, blue: 1.0) : DuckTheme.text3)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || model.busy)
+        .accessibilityLabel("재생목록에 추가")
     }
 
     private func step(_ direction: String) {
@@ -451,12 +747,14 @@ struct PlaylistCard: View {
     // MARK: - 재생목록 (아래 `PC 영상` / `내 재생목록`)
 
     /// 목록 이름 — PC 가 준 목록(`PC 영상` · `내 재생목록` …)을 먼저 보여 주고, 비어 있으면 기본 두 이름을 보여 준다.
+    /// v0.3.14 — 링크 바로 재생용 숨은 작업 목록(`최근 재생`)은 칩에 보여 주지 않는다.
     private var playlistNames: [String] {
         var names: [String] = []
         for fixed in ["PC 영상", "내 재생목록"] where model.playlists.contains(fixed) {
             names.append(fixed)
         }
-        for name in model.playlists where !names.contains(name) {
+        for name in model.playlists
+            where !names.contains(name) && name != MediaPlaylistModel.recentPlaylistName {
             names.append(name)
         }
         if names.isEmpty { names = ["PC 영상", "내 재생목록"] }
@@ -503,7 +801,7 @@ struct PlaylistCard: View {
                                 .foregroundStyle(DuckTheme.text2)
                         }
                     } else {
-                        Text("이 재생목록은 비어 있어요. 위에 링크를 넣고 [바로 재생]하면 여기에 들어가요.")
+                        Text("이 재생목록은 비어 있어요. 위 `최근 재생`이나 `현재 재생 중` 옆 ＋를 누르면 여기 담겨요.")
                             .font(.caption2)
                             .foregroundStyle(DuckTheme.text2)
                     }
@@ -521,69 +819,7 @@ struct PlaylistCard: View {
     private var itemList: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(visibleItems) { item in
-                HStack(spacing: 6) {
-                    Button {
-                        playItem(item)
-                    } label: {
-                        Image(systemName: "play.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.busy)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(item.title.isEmpty ? (item.wait ? "제목 찾는 중…" : "(제목 없음)") : item.title)
-                            .font(.caption)
-                            .foregroundStyle(DuckTheme.text)
-                            .lineLimit(1)
-                        if item.isFile {
-                            Text("PC 파일 · \(item.path)")
-                                .font(.caption2)
-                                .foregroundStyle(DuckTheme.text2)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        } else if item.wait {
-                            Text("PC 가 제목을 찾고 있어요 · 잠시 뒤 저절로 바뀌어요")
-                                .font(.caption2)
-                                .foregroundStyle(DuckTheme.text2)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let playing = playingIndex, playing == item.index {
-                        Text("재생 중")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    // v0.3.2 — 순서 바꾸기·삭제도 8765 화면 PIN 길에서 바로 된다(PC v0.10.1).
-                    Button {
-                        moveItem(item, by: -1)
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(item.index == 0 || model.busy)
-                    Button {
-                        moveItem(item, by: 1)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(item.index >= model.items.count - 1 || model.busy)
-                    Button(role: .destructive) {
-                        removeItem(item)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(model.busy)
-                }
+                itemRow(item)
             }
             if model.items.count > 5 {
                 Button(showAllItems ? "접기" : "\(model.items.count)편 모두 보기") {
@@ -594,6 +830,92 @@ struct PlaylistCard: View {
                 .foregroundStyle(Color.accentColor)
             }
         }
+    }
+
+    /// v0.3.14 — 재생 중인 항목은 행 배경·테두리 강조 + `재생 중` 배지(목록 번호 또는 제목 일치).
+    private func isItemPlaying(_ item: PlaylistItem) -> Bool {
+        if let playing = playingIndex, playing == item.index { return true }
+        // v0.3.14 빌드 27 · PC v0.10.13 — `/state.now`: 목록에서 튼 것이면 list·index 가 맞는다.
+        if let now = session.pcState.nowPlaying, !now.list.isEmpty,
+           now.list == model.playlistName, now.index == item.index { return true }
+        guard session.pcState.mode == "media" else { return false }
+        let title = session.pcState.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return false }
+        return item.title.trimmingCharacters(in: .whitespacesAndNewlines) == title
+    }
+
+    private func itemRow(_ item: PlaylistItem) -> some View {
+        let playing = isItemPlaying(item)
+        return HStack(spacing: 6) {
+            Button {
+                playItem(item)
+            } label: {
+                Image(systemName: "play.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.busy)
+            .accessibilityLabel(playing ? "재생 중 · 다시 재생" : "재생")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title.isEmpty ? (item.wait ? "제목 찾는 중…" : "(제목 없음)") : item.title)
+                    .font(.caption)
+                    .foregroundStyle(DuckTheme.text)
+                    .lineLimit(1)
+                if item.isFile {
+                    Text("PC 파일 · \(item.path)")
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if item.wait {
+                    Text("PC 가 제목을 찾고 있어요 · 잠시 뒤 저절로 바뀌어요")
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text2)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if playing { playingBadge }
+            // v0.3.2 — 순서 바꾸기·삭제도 8765 화면 PIN 길에서 바로 된다(PC v0.10.1).
+            Button {
+                moveItem(item, by: -1)
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .disabled(item.index == 0 || model.busy)
+            Button {
+                moveItem(item, by: 1)
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .disabled(item.index >= model.items.count - 1 || model.busy)
+            Button(role: .destructive) {
+                removeItem(item)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.busy)
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(playing ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(playing ? DuckTheme.accentStroke : Color.clear, lineWidth: 1)
+        )
     }
 
     private var visibleItems: [PlaylistItem] {
@@ -714,5 +1036,143 @@ struct BlueActionButtonStyle: ButtonStyle {
                     .fill(Color.accentColor.opacity(disabled ? 0.35 : (configuration.isPressed ? 0.8 : 1)))
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+// MARK: - v0.3.14 — ＋ 추가 플레이리스트 피커
+
+/// `＋`(추가) 아이콘이 띄우는 피커 시트에 넘기는 대상.
+/// PC v0.10.13+ `최근 재생` 줄은 `recentId`(PC 가 준 id), 옛 PC·현재 재생 중은 `url` 로 담는다.
+struct PlaylistAddTarget: Identifiable {
+    let id = UUID()
+    var url: String = ""
+    let title: String
+    var host: String = ""
+    var recentId: String = ""
+    var clipId: String? = nil
+
+    /// 보여 줄 호스트 — PC `recent.host` 가 있으면 그걸 쓰고, 없으면 주소에서 뽑는다.
+    var displayHost: String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed.hasPrefix("www.") ? String(trimmed.dropFirst(4)) : trimmed
+        }
+        let h = URL(string: url)?.host ?? ""
+        return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+    }
+}
+
+/// v0.3.14 — `최근 재생`·`현재 재생 중` 항목 옆 `＋` → 어느 재생목록에 넣을지 고르는 시트.
+/// 고르면 기존 `add` API(`POST /api/playlist do=add` · 구버전은 8766)로 원탭 저장한다.
+struct AddToPlaylistSheet: View {
+    @EnvironmentObject var session: DuckCastSession
+    @ObservedObject var model: MediaPlaylistModel
+    let target: PlaylistAddTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var addingName: String?
+    @State private var errorText: String?
+
+    /// 넣을 수 있는 목록 — `내 재생목록` + 사용자가 만든 재생목록(`PC 영상`·숨은 작업 목록은 뺌).
+    private var candidates: [String] {
+        var names: [String] = ["내 재생목록"]
+        for name in model.playlists
+            where !names.contains(name) && name != "PC 영상"
+                && name != MediaPlaylistModel.recentPlaylistName {
+            names.append(name)
+        }
+        return names
+    }
+
+    private var listTitle: String {
+        let trimmed = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return target.displayHost.isEmpty ? "링크" : target.displayHost
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(listTitle)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(2)
+                        if !target.displayHost.isEmpty {
+                            Text(target.displayHost)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } header: {
+                    Text("어느 재생목록에 넣을까요?")
+                }
+                Section {
+                    ForEach(candidates, id: \.self) { name in
+                        Button {
+                            add(to: name)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "list.bullet")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(name)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 0)
+                                if addingName == name {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "plus.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.busy || addingName != nil)
+                    }
+                } footer: {
+                    if let errorText = errorText, !errorText.isEmpty {
+                        Text(errorText)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("＋로 넣은 항목만 재생목록에 남아요.")
+                            .font(.caption2)
+                    }
+                }
+            }
+            .navigationTitle("재생목록에 추가")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("닫기") { dismiss() }
+                        .font(.footnote.weight(.bold))
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func add(to name: String) {
+        addingName = name
+        errorText = nil
+        Task {
+            let ok = await model.addLinkToPlaylist(url: target.url, title: target.title,
+                                                   playlist: name, recentId: target.recentId,
+                                                   clipId: target.clipId)
+            await MainActor.run {
+                addingName = nil
+                if ok {
+                    let added = model.statusMessage ?? ""
+                    if !added.isEmpty { session.showNotice(added) }
+                    dismiss()
+                } else {
+                    errorText = model.errorMessage ?? "재생목록에 넣지 못했어요."
+                }
+            }
+        }
     }
 }

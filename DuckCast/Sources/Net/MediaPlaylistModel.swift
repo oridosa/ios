@@ -13,6 +13,11 @@ import Combine
 /// 어느 길이든 [바로 재생] 은: 링크를 재생목록에 넣고(`do=add`) 곧바로 재생(`do=play`) → PC 가 링크를 HLS 조각으로
 /// 바꾸면 `DuckCastSession` 이 `/state.vod.hls` 를 `MediaPlayerController`(AVPlayer + AirPlay) 로 연다.
 final class MediaPlaylistModel: ObservableObject {
+    /// v0.3.14 — 링크 바로 재생 때 PC 에 넣어 곧바로 틀어 두는 숨은 작업 목록 이름.
+    /// 사용자의 `내 재생목록`·직접 만든 목록은 `＋ 추가`로 담은 것만 남기고, 자동으로 쌓이는 기록은
+    /// 앱의 `최근 재생`(`DuckCastSession.recentPlayed` · 최대 5개 · UserDefaults)이 맡는다.
+    static let recentPlaylistName = "최근 재생"
+
     let client = FilesClient()
 
     @Published var configured = false
@@ -27,6 +32,8 @@ final class MediaPlaylistModel: ObservableObject {
     @Published var mark: String = ""
     @Published var now: PlaylistNow?
     @Published var playlistBusy = false
+    /// v0.3.14 — PC 가 `recent` 필드를 주면 그 목록(호환용). 비어 있으면 앱의 `UserDefaults` 최근 재생을 쓴다.
+    @Published var pcRecent: [PCRecentLink] = []
 
     /// v0.3.2 — true 면 8765 화면 PIN 길(PC v0.10.1 `api.playlists == 1`), false 면 8766 파일 서버 길.
     @Published var screenMode = false
@@ -68,6 +75,7 @@ final class MediaPlaylistModel: ObservableObject {
         items = []
         mark = ""
         now = nil
+        pcRecent = []
         errorMessage = nil
         statusMessage = nil
         if client.hasToken() {
@@ -205,6 +213,7 @@ final class MediaPlaylistModel: ObservableObject {
         items = []
         mark = ""
         now = nil
+        pcRecent = []
         errorMessage = nil
         statusMessage = nil
         configured = false
@@ -230,13 +239,34 @@ final class MediaPlaylistModel: ObservableObject {
         return nil
     }
 
-    private func apply(_ show: PlaylistShow, rescheduleWait: Bool = true) {
+    /// v0.3.14 — 화면 PIN 길에서 지금 보여 줄 목록 이름. 비어 있으면 `내 재생목록`을 묻는다.
+    private var wantedPlaylistName: String {
+        (playlistName.isEmpty || playlistName == MediaPlaylistModel.recentPlaylistName)
+            ? "내 재생목록" : playlistName
+    }
+
+    /// v0.3.14 — 숨은 작업 목록(`최근 재생`)은 사용자 화면의 목록 칩·항목에 보여 주지 않는다.
+    private func sanitized(_ show: PlaylistShow) -> PlaylistShow {
+        var clean = show
+        clean.lists = show.lists.filter { $0 != MediaPlaylistModel.recentPlaylistName }
+        if show.name == MediaPlaylistModel.recentPlaylistName {
+            clean.name = ""
+            clean.items = []
+            clean.mark = ""
+        }
+        return clean
+    }
+
+    private func apply(_ rawShow: PlaylistShow, rescheduleWait: Bool = true) {
+        let show = sanitized(rawShow)
         playlists = show.lists
         if !show.name.isEmpty { playlistName = show.name }
         items = show.items
         mark = show.mark
-        now = show.now
-        playlistBusy = show.busy
+        now = rawShow.now
+        playlistBusy = rawShow.busy
+        // v0.3.14 — PC 가 `recent` 필드를 주면 그 값을 받아 둔다(없으면 앱의 UserDefaults 를 쓴다).
+        if rawShow.hasRecentField { pcRecent = rawShow.recent }
         if rescheduleWait { scheduleWaitPollIfNeeded() }
     }
 
@@ -256,7 +286,7 @@ final class MediaPlaylistModel: ObservableObject {
                     let show: PlaylistShow
                     if isScreen {
                         guard let fetch = self.screenFetch else { return }
-                        show = try await fetch(self.playlistName)
+                        show = try await fetch(self.wantedPlaylistName)
                     } else {
                         guard self.client.hasToken() else { return }
                         show = try await self.client.playlists(name: self.playlistName)
@@ -282,7 +312,7 @@ final class MediaPlaylistModel: ObservableObject {
                 if !silent { self.errorMessage = nil }
             }
             do {
-                let show = try await fetch(playlistName)
+                let show = try await fetch(wantedPlaylistName)
                 await MainActor.run {
                     guard self.screenMode else { return }
                     self.apply(show)
@@ -446,6 +476,10 @@ final class MediaPlaylistModel: ObservableObject {
     /// 링크를 지금 고른 재생목록(없으면 PC 기본 목록 '내 재생목록')에 넣고 곧바로 재생한다.
     /// 성공하면 PC 가 링크를 여는 중이고, 잠시 뒤 `/state.vod.hls` 로 AVPlayer 가 열린다.
     /// `clipId` — PC 클립보드 항목 번호(`POST /api/playlist` 의 `clip` 필드, PC v0.10.2).
+    ///
+    /// v0.3.14 — 화면 PIN 길(PC v0.10.1+)에서는 사용자의 `내 재생목록`·직접 만든 목록에 자동으로 쌓지 않는다.
+    /// PC 의 숨은 작업 목록(`최근 재생`)을 지금 링크 하나만 남기고 비워 넣어 튼다.
+    /// 자동으로 쌓이는 `최근 재생`(최대 5개 · 최신순 · UserDefaults)은 호출한 쪽(`notePlayedURL`)이 기록한다.
     func playLink(url: String, clipId: String? = nil) async -> Bool {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let scheme = URL(string: trimmed)?.scheme?.lowercased(),
@@ -454,6 +488,9 @@ final class MediaPlaylistModel: ObservableObject {
             return false
         }
         let isScreen = screenMode
+        if isScreen {
+            return await playLinkViaStagingList(url: trimmed, clipId: clipId)
+        }
         if !isScreen {
             guard loggedIn || client.hasToken() else {
                 await MainActor.run { self.errorMessage = "한 번만 8자리 파일 PIN(또는 QR)으로 연결하면 PC 에서 바로 틀어요." }
@@ -517,6 +554,241 @@ final class MediaPlaylistModel: ObservableObject {
                 self.statusMessage = nil
                 if case FilesClientError.unauthorized = error, !self.screenMode { self.loggedIn = false }
                 self.errorMessage = self.describe(error)
+            }
+            return false
+        }
+    }
+
+    /// v0.3.14 — 화면 PIN 길(PC v0.10.1+) 링크 바로 재생: PC 의 숨은 작업 목록(`최근 재생`)을
+    /// 지금 링크 하나만 남기고 비운 뒤 넣어 튼다. 사용자의 재생목록은 건드리지 않고,
+    /// 화면에 보여 줄 목록(`playlistName`·`items`)도 그대로 둔 채 지금 재생 정보(`now`)만 채운다.
+    private func playLinkViaStagingList(url: String, clipId: String?) async -> Bool {
+        guard let fetch = screenFetch, let act = screenAct else {
+            await MainActor.run { self.errorMessage = "재생목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요." }
+            return false
+        }
+        let staging = MediaPlaylistModel.recentPlaylistName
+        await MainActor.run {
+            if !self.busy { self.busy = true }
+            self.errorMessage = nil
+            self.statusMessage = "PC 에 링크를 보내는 중…"
+        }
+        do {
+            // 1) 작업 목록이 PC 에 있는지 본다. 없으면 만든다.
+            var show = try await fetch(staging)
+            if show.name != staging {
+                show = try await act(["do": "create", "name": staging])
+            }
+            // 만들지 못했으면(PC 재생목록 20개가 가득 참 등) 사용자의 다른 목록을 건드리지 않고 멈춘다.
+            guard show.name == staging else {
+                throw ScreenPlaylistError.http(500, "PC에 ‘최근 재생’ 재생목록을 만들지 못했어요. PC 재생목록이 가득 찼는지 확인해 주세요.")
+            }
+            let name = staging
+            // 2) 이전 링크를 비운다(목록이 커지지 않게 — 지금 링크 하나만 둔다).
+            var passes = 0
+            while !show.items.isEmpty && passes < 16 {
+                passes += 1
+                show = try await act(["do": "remove", "name": name, "index": 0, "mark": show.mark])
+            }
+            // 3) 지금 링크를 넣는다.
+            var addBody: [String: Any] = ["do": "add", "name": name]
+            if let clipId = clipId, !clipId.isEmpty {
+                addBody["clip"] = clipId
+            } else {
+                addBody["url"] = url
+            }
+            show = try await act(addBody)
+            guard !show.items.isEmpty else {
+                throw ScreenPlaylistError.http(500, "재생목록에 넣지 못했어요. PC 재생목록 화면을 확인해 주세요.")
+            }
+            // 4) 넣은 링크를 바로 튼다.
+            let index = show.items.count - 1
+            let played = try await act(["do": "play", "name": name, "index": index, "mark": show.mark])
+            await MainActor.run {
+                guard self.screenMode else { return }
+                self.busy = false
+                self.statusMessage = "PC 에서 영상을 여는 중…"
+                self.now = played.now
+            }
+            return true
+        } catch {
+            let message = describe(error)
+            await MainActor.run {
+                self.busy = false
+                self.statusMessage = nil
+                self.errorMessage = message
+            }
+            return false
+        }
+    }
+
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — PC `최근 재생` 항목을 바로 튼다(`do=play_recent id=..`).
+    /// 주소는 PC 에만 있고 앱은 `id` 로만 부른다.
+    func playRecent(id: String) async -> Bool {
+        let rid = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty else { return false }
+        guard screenMode, let act = screenAct else {
+            await MainActor.run { self.errorMessage = "PC 재생목록을 바로 부를 수 없어요. 잠시 뒤 다시 시도해 주세요." }
+            return false
+        }
+        await MainActor.run {
+            if !self.busy { self.busy = true }
+            self.errorMessage = nil
+            self.statusMessage = "PC 에 링크를 보내는 중…"
+        }
+        do {
+            let played = try await act(["do": "play_recent", "id": rid])
+            await MainActor.run {
+                guard self.screenMode else { return }
+                self.busy = false
+                self.statusMessage = "PC 에서 영상을 여는 중…"
+                self.now = played.now
+                if played.hasRecentField { self.pcRecent = played.recent }
+            }
+            return true
+        } catch {
+            let message = describe(error)
+            await MainActor.run {
+                self.busy = false
+                self.statusMessage = nil
+                self.errorMessage = message
+            }
+            return false
+        }
+    }
+
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — PC `최근 재생`을 비운다(`do=clear_recent`).
+    func clearRecent() async -> Bool {
+        guard screenMode, let act = screenAct else { return false }
+        do {
+            let show = try await act(["do": "clear_recent"])
+            await MainActor.run {
+                guard self.screenMode else { return }
+                self.pcRecent = show.hasRecentField ? show.recent : []
+                self.errorMessage = nil
+            }
+            return true
+        } catch {
+            let message = describe(error)
+            await MainActor.run {
+                guard self.screenMode else { return }
+                self.errorMessage = message
+            }
+            return false
+        }
+    }
+
+    /// v0.3.14 — `＋ 추가` 피커: `최근 재생`·`현재 재생 중` 항목을 고른 재생목록에 원탭으로 담는다(기존 add API).
+    /// - `내 재생목록`이 아직 PC 에 없으면 이름을 비워 보내 PC 가 만들게 한다.
+    /// - PC v0.10.13+ 에서는 `recent`(최근 재생 id)로 담고(`do=add name=.. recent=..`), 구버전은 `url`·`clip` 으로 담는다.
+    /// - 성공하면 그 목록을 화면에 보여 준다(`apply` 가 목록 칩·항목을 새로 채운다).
+    func addLinkToPlaylist(url: String, title: String = "", playlist: String, recentId: String = "",
+                           clipId: String? = nil) async -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasClip = !(clipId ?? "").isEmpty
+        let rid = recentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRecent = !rid.isEmpty
+        guard !trimmed.isEmpty || hasClip || hasRecent else {
+            await MainActor.run { self.errorMessage = "이 항목은 링크 주소가 없어 재생목록에 넣지 못했어요." }
+            return false
+        }
+        let wanted = playlist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nameToSend = (wanted == "내 재생목록" && !playlists.contains("내 재생목록")) ? "" : wanted
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if screenMode {
+            guard let act = screenAct else {
+                await MainActor.run { self.errorMessage = "재생목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요." }
+                return false
+            }
+            await MainActor.run {
+                if !self.busy { self.busy = true }
+                self.errorMessage = nil
+                self.statusMessage = nil
+            }
+            do {
+                func body(_ name: String) -> [String: Any] {
+                    var row: [String: Any] = ["do": "add", "name": name]
+                    if hasRecent { row["recent"] = rid }
+                    else if hasClip, let clipId = clipId { row["clip"] = clipId }
+                    else { row["url"] = trimmed }
+                    if !cleanTitle.isEmpty && !hasRecent { row["title"] = cleanTitle }
+                    return row
+                }
+                var show: PlaylistShow
+                do {
+                    show = try await act(body(nameToSend))
+                } catch {
+                    // 목록 이름이 그새 바뀌었으면 PC 기본 목록(`내 재생목록`)으로 한 번 더.
+                    guard conflictMessage(error) != nil, nameToSend != "" else { throw error }
+                    show = try await act(body(""))
+                }
+                // 이름을 비워 보낸 경우(`내 재생목록`을 새로 만들었다)·응답이 다른 목록으로 올 때를 대비해
+                // 넣으려던 목록을 한 번 더 확인한다.
+                if show.name.isEmpty || show.name == MediaPlaylistModel.recentPlaylistName {
+                    let wantedName = nameToSend.isEmpty ? "내 재생목록" : nameToSend
+                    if let fetch = screenFetch, let fetched = try? await fetch(wantedName),
+                       fetched.name == wantedName {
+                        show = fetched
+                    }
+                }
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.busy = false
+                    self.apply(show)
+                    let addedName = show.name.isEmpty ? (wanted.isEmpty ? "내 재생목록" : wanted) : show.name
+                    self.statusMessage = "‘\(addedName)’에 넣었어요."
+                }
+                return true
+            } catch {
+                let message = describe(error)
+                await MainActor.run {
+                    guard self.screenMode else { return }
+                    self.busy = false
+                    self.errorMessage = message
+                }
+                return false
+            }
+        }
+        guard !trimmed.isEmpty else {
+            await MainActor.run { self.errorMessage = "이 항목은 링크 주소가 없어 재생목록에 넣지 못했어요." }
+            return false
+        }
+        guard loggedIn || client.hasToken() else {
+            await MainActor.run { self.errorMessage = "한 번만 8자리 파일 PIN(또는 QR)으로 연결하면 재생목록에 담을 수 있어요." }
+            return false
+        }
+        await MainActor.run {
+            if !self.busy { self.busy = true }
+            self.errorMessage = nil
+            self.statusMessage = nil
+        }
+        do {
+            var row: [String: Any] = ["do": "add", "name": nameToSend]
+            if hasClip, let clipId = clipId { row["clip"] = clipId } else { row["url"] = trimmed }
+            if !cleanTitle.isEmpty { row["title"] = cleanTitle }
+            var show: PlaylistShow
+            do {
+                show = try await client.playlistAct(row)
+            } catch {
+                guard conflictMessage(error) != nil, nameToSend != "" else { throw error }
+                row["name"] = ""
+                show = try await client.playlistAct(row)
+            }
+            await MainActor.run {
+                guard !self.screenMode else { return }
+                self.busy = false
+                self.apply(show)
+                let addedName = show.name.isEmpty ? (wanted.isEmpty ? "내 재생목록" : wanted) : show.name
+                self.statusMessage = "‘\(addedName)’에 넣었어요."
+            }
+            return true
+        } catch {
+            let message = describe(error)
+            await MainActor.run {
+                guard !self.screenMode else { return }
+                self.busy = false
+                if case FilesClientError.unauthorized = error { self.loggedIn = false }
+                self.errorMessage = message
             }
             return false
         }

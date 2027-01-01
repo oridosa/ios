@@ -43,6 +43,7 @@ struct PlayerScreen: View {
 
     /// v0.3.13 빌드 25 — 링크 재생 중 재생 컨트롤(하단 재생바)이 자동으로 숨겨지면
     /// 상단의 영상 이름(MediaPlayerOverlay 제목 캡슐)과 왼쪽 위 `≡` 메뉴(상단 바)도 함께 숨긴다.
+    /// v0.3.14 — 아이패드 상·하단 커스텀 `단축모음 바`도 같은 값으로 함께 숨고, 화면을 탭하면 함께 돌아온다.
     /// 화면을 탭해 재생바가 다시 보이면 같은 값이 풀려 위·아래가 함께 돌아온다.
     private var hidesPlaybackChrome: Bool {
         session.mediaActive && !mediaBarsVisible
@@ -183,7 +184,7 @@ struct PlayerScreen: View {
             }
         }
         .onReceive(session.$toolCardRequestTick.dropFirst()) { _ in
-            // v0.3.13 — 단축바의 카드 바로가기(클립보드·재생목록·파일·밖에서 쓰기·창 선택) → 도구창을 펼친다.
+            // v0.3.13 — 단축바의 카드 바로가기(클립보드·재생목록·파일·외부 연결·창 선택) → 도구창을 펼친다.
             guard usesPadSidebar, !session.uiLocked else { return }
             if !sidebarOpen { withAnimation(.easeInOut(duration: 0.18)) { sidebarOpen = true } }
         }
@@ -194,7 +195,7 @@ struct PlayerScreen: View {
             }
         }
         // v0.3.5 (#801-5) — 밖 주소는 끊으면 PC 앞에서 새 코드를 열어야 다시 들어온다. 한 번 묻고 끊는다.
-        .alert("밖 연결 끊기", isPresented: $showOutsideDisconnectConfirm) {
+        .alert("외부 연결 끊기", isPresented: $showOutsideDisconnectConfirm) {
             Button("끊기", role: .destructive) {
                 closeInputBar()
                 session.disconnect()
@@ -449,6 +450,7 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 if barStore.visible {
                     // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 상단 바(≡·상태·단축·도구 토글)도 함께 숨는다.
+                    // v0.3.14 — 위·아래 커스텀 단축모음 바가 함께 숨고, 화면을 탭하면 함께 돌아온다.
                     // (레이아웃을 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.)
                     padTopBar(showTitle: width >= 980)
                         .opacity(hidesPlaybackChrome ? 0 : 1)
@@ -477,7 +479,18 @@ struct PlayerScreen: View {
                         }
                     }
                 if barStore.visible {
+                    // v0.3.14 — 링크 재생 중 재생바가 숨으면 위·아래 커스텀 단축모음 바도 함께 숨는다.
+                    // (레이아웃은 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.
+                    //  숨은 아래 막대 자리를 탭해도 화면 탭과 같이 재생 컨트롤과 함께 돌아온다.)
                     padBottomBar
+                        .opacity(hidesPlaybackChrome ? 0 : 1)
+                        .overlay {
+                            if hidesPlaybackChrome {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { revealMediaBars() }
+                            }
+                        }
                 }
             }
 

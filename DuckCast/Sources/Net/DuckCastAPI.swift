@@ -994,6 +994,115 @@ enum DuckCastAPI {
         }
     }
 
+    // MARK: - 한 줄 대화 (PC v0.10.13 · 클로드 #894/#895 · v0.3.14 빌드 27)
+
+    static let chatMinVersion = "0.10.13"
+
+    /// 한 줄 대화 한 번의 답 — `{"ok":true,"room":"a1b2","n":12,"items":[{n,from,name,text,at}]}`.
+    /// 실패면 `ok == false` 와 `reason`(`too_long`·`empty`·`too_fast`·`closed`)·`error`.
+    struct ChatResult {
+        let ok: Bool
+        let room: String
+        let n: Int
+        let items: [PCChatItem]
+        let reason: String
+        let error: String
+    }
+
+    private static func chatResult(_ json: [String: Any]) -> ChatResult {
+        let ok = json["ok"] as? Bool ?? true
+        let room = json["room"] as? String ?? ""
+        let n = (json["n"] as? NSNumber)?.intValue ?? 0
+        var items = PCChatItem.list(from: json)
+        // `POST /api/chat` 답이 방금 넣은 한 줄(`item`)만 줄 때도 받아 준다.
+        if items.isEmpty, let row = json["item"] as? [String: Any] {
+            items = PCChatItem.list(from: ["items": [row]])
+        }
+        let reason = json["reason"] as? String ?? ""
+        let error = (json["error"] as? String) ?? (json["message"] as? String) ?? ""
+        return ChatResult(ok: ok, room: room, n: n, items: items, reason: reason, error: error)
+    }
+
+    /// `GET /api/chat?since=N` — `since` 다음의 한 줄들. 1초마다 폴링한다(외부 연결이 열려 있는 동안만).
+    static func chat(connection: DuckConnection, token: String?, since: Int) async throws -> ChatResult {
+        let query = [URLQueryItem(name: "since", value: String(max(0, since)))]
+        guard let url = connection.httpURL(path: "/api/chat", query: query, includePin: token == nil) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 6
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        return try await chatPerform(request, connection: connection)
+    }
+
+    /// `POST /api/chat {"text","id"}` — 같은 `id` 로 다시 보내면 PC 가 한 번만 받는다.
+    static func sendChat(connection: DuckConnection, token: String?, text: String, id: String) async throws -> ChatResult {
+        guard let url = connection.httpURL(path: "/api/chat", includePin: token == nil) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        let body: [String: Any] = ["text": text, "id": id]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return try await chatPerform(request, connection: connection)
+    }
+
+    private static func chatPerform(_ request: URLRequest, connection: DuckConnection) async throws -> ChatResult {
+        let session = DuckCastAPI.sharedSession
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DuckCastAPIError.network("응답이 없어요.")
+            }
+            if http.statusCode == 404 {
+                throw DuckCastAPIError.featureNeedsUpdate(chatMinVersion)
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.http(401, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 409 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("full", "")
+            }
+            if http.statusCode == 503 {
+                throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DuckCastAPIError.http(http.statusCode, "")
+            }
+            if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return chatResult(json)
+            }
+            return ChatResult(ok: false, room: "", n: 0, items: [], reason: "", error: "한 줄 대화 응답을 읽지 못했어요.")
+        } catch let error as DuckCastAPIError {
+            throw error
+        } catch {
+            throw DuckCastAPI.networkError(error)
+        }
+    }
+
     static func formBody(_ form: [String: String]) -> String {
         form.keys.sorted().map { key in
             "\(urlEncode(key))=\(urlEncode(form[key] ?? ""))"

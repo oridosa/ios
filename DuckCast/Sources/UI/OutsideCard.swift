@@ -4,9 +4,9 @@ import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-// MARK: - 8. 밖에서 쓰기 (임시 외부 주소 · PC v0.10.4 · v0.3.6)
+// MARK: - 8. 외부 연결 (임시 외부 주소 · PC v0.10.4 · v0.3.6 · v0.3.14 명칭 통일)
 
-/// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안에서 임시 외부 주소(밖에서 쓰기)를 켜고 끈다.
+/// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안에서 임시 외부 주소(외부 연결)를 켜고 끈다.
 /// - `/state.door = {phase, left, most, can}` (집·밖 모두) · `/state.outside = {left, most}` (밖에서 들어온 앱에만)
 /// - `POST /outside` `d=state|open(min=15|30|60|240)|close|code`
 /// - 집 안 와이파이의 앱만 열기·새 코드가 된다. 밖에서 들어온 앱은 남은 시간 보기와 닫기만.
@@ -18,6 +18,8 @@ struct OutsideCard: View {
     @State private var showOutsideCloseConfirm = false
     /// v0.3.9 — 주소+코드 QR 그림. 상태가 바뀔 때만 다시 만든다(1초 카운트다운마다 새로 그리지 않게).
     @State private var qrImage: UIImage?
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화 입력칸.
+    @State private var chatDraft = ""
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     /// v0.3.10 · 클로드 #846-3 — 카드를 펴 둔 동안만 10초마다 상태를 새로 받는다(다른 기기가 코드를 썼을 때 QR/코드 갱신).
     private let slowTicker = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -58,7 +60,7 @@ struct OutsideCard: View {
     }
 
     var body: some View {
-        CompactCard(title: "밖에서 쓰기", systemImage: "globe", summary: summary, expanded: $expanded) {
+        CompactCard(title: "외부 연결", systemImage: "globe", summary: summary, expanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
                 content
             }
@@ -126,6 +128,127 @@ struct OutsideCard: View {
                 errorRow(note)
             }
         }
+        // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화(외부 연결이 열려 있는 동안만).
+        if session.chatAvailable {
+            chatSection
+        }
+    }
+
+    // MARK: - v0.3.14 한 줄 대화 (외부 연결 화면과 실시간 · 1초 폴링 · 최근 50줄)
+
+    private var chatSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+                Text("한 줄 대화")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(DuckTheme.text2)
+                Spacer(minLength: 0)
+                Text("최근 50줄")
+                    .font(.caption2)
+                    .foregroundStyle(DuckTheme.text3)
+            }
+            if session.chatItems.isEmpty {
+                Text("외부 연결 웹 화면과 여기 사이에 한 줄 메모를 주고받아요.")
+                    .font(.caption2)
+                    .foregroundStyle(DuckTheme.text3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(session.chatItems) { item in
+                                chatRow(item)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 150)
+                    .onChange(of: session.chatItems.last?.n) { _ in
+                        if let last = session.chatItems.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                TextField("한 줄 (300자까지)", text: $chatDraft)
+                    .textFieldStyle(.plain)
+                    .font(.footnote)
+                    .foregroundStyle(DuckTheme.text)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .submitLabel(.send)
+                    .onSubmit { sendChatDraft() }
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuckTheme.field)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(DuckTheme.hairline, lineWidth: 0.8)
+                    )
+                Button {
+                    sendChatDraft()
+                } label: {
+                    Group {
+                        if session.chatSending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("보내기")
+                                .font(.system(size: 12.5, weight: .bold))
+                        }
+                    }
+                    .frame(minWidth: 44)
+                }
+                .buttonStyle(BlueActionButtonStyle(disabled: chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.chatSending))
+                .disabled(chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.chatSending)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func chatRow(_ item: PCChatItem) -> some View {
+        let mine = item.from == "app"
+        let who: String
+        if item.from == "pc" { who = "PC" }
+        else if item.from == "web" { who = "웹" }
+        else if item.from == "app" { who = (item.name.isEmpty ? "앱" : item.name) }
+        else { who = item.name.isEmpty ? item.from : item.name }
+        return VStack(alignment: .leading, spacing: 1) {
+            Text(who + (mine ? " · 나" : ""))
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(DuckTheme.text3)
+            Text(item.text)
+                .font(.caption)
+                .foregroundStyle(DuckTheme.text)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(mine ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.06))
+        )
+        .id(item.id)
+    }
+
+    private func sendChatDraft() {
+        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !session.chatSending else { return }
+        session.sendChat(text)
+        chatDraft = ""
     }
 
     /// v0.3.10 — 본문의 주소/코드 자리에 `note` 안내를 대신 보여 주고 있어 아래 줄에 또 쓰지 않는다.
@@ -153,7 +276,7 @@ struct OutsideCard: View {
     @ViewBuilder
     private var offContent: some View {
         if isOutsideConnection {
-            Text("밖에서 쓰기가 꺼져 있어요.")
+            Text("외부 연결이 꺼져 있어요.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } else {
@@ -173,7 +296,7 @@ struct OutsideCard: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!session.outsideControlCan || session.outsideControlBusy)
                     .opacity(session.outsideControlCan ? 1 : 0.45)
-                    .accessibilityLabel("밖에서 쓰기 \(OutsideCard.durationLabel(minutes)) 동안 켜기")
+                    .accessibilityLabel("외부 연결 \(OutsideCard.durationLabel(minutes)) 동안 켜기")
                 }
             }
             if !session.outsideControlCan {
@@ -233,7 +356,7 @@ struct OutsideCard: View {
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel("밖에서 쓰기 상태 새로고침")
+            .accessibilityLabel("외부 연결 상태 새로고침")
         }
 
         if !isOutsideConnection {
@@ -287,14 +410,14 @@ struct OutsideCard: View {
             }
             HStack(spacing: 6) {
                 if !session.outsideControlUsed { newCodeButton }
-                closeButton(title: "밖에서 쓰기 끄기")
+                closeButton(title: "외부 연결 끄기")
             }
         } else {
             Text("PC 화면과 글자는 클라우드플레어 서버를 거쳐요. 데이터는 1080p 30fps 한 시간에 1.7GB쯤(720p 0.75GB) 들어요.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            closeButton(title: "밖에서 쓰기 끄기")
+            closeButton(title: "외부 연결 끄기")
         }
     }
 
@@ -394,7 +517,7 @@ struct OutsideCard: View {
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .accessibilityLabel("밖에서 쓰기 QR 코드")
+        .accessibilityLabel("외부 연결 QR 코드")
     }
 
     private var addressRow: some View {
@@ -462,7 +585,7 @@ struct OutsideCard: View {
     }
 }
 
-/// v0.3.9 — `CoreImage.CIQRCodeGenerator` 로 만든 QR 그림(`밖에서 쓰기` 카드 안 표시용).
+/// v0.3.9 — `CoreImage.CIQRCodeGenerator` 로 만든 QR 그림(`외부 연결` 카드 안 표시용).
 /// 주소+코드(`https://주소#dc=1&c=코드8자`)를 그대로 담는다.
 struct QRCodeView {
     private static let context = CIContext(options: nil)

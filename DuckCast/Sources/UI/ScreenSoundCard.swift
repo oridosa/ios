@@ -403,7 +403,7 @@ struct ScreenSoundCard: View {
 
     /// `프라이버시` 토글 — PC 모니터를 검은 가림막으로 덮는다(아이패드에는 PC 화면이 그대로 보임).
     /// v0.3.13 · PC v0.10.12 확정 규격 나: `/state.screen.privacy_info.can == false` 면 흐리게(누르면 `reason` 안내),
-    /// 밖에서 쓰기 중에는 켜기 불가(끄기만). 응답 오는 동안(최대 3초)은 로딩 표시.
+    /// 외부 연결 중에는 켜기 불가(끄기만). 응답 오는 동안(최대 3초)은 로딩 표시.
     private var privacyButton: some View {
         let on = session.pcState.privacy
         let canTurnOn = session.pcState.privacyCan != false && session.connection?.isOutside != true
@@ -456,7 +456,7 @@ struct ScreenSoundCard: View {
             return "프라이버시 가림막은 PC 덕캐스트 v0.10.12 부터 돼요."
         }
         if session.connection?.isOutside == true {
-            return "밖에서 쓰기 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)."
+            return "외부 연결 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)."
         }
         if state.privacyCan == false {
             // v0.3.13 빌드 26 · 클로드 #890 — raw reason(old_windows·no_key …) 대신 PC 가 준 사람용 글(privacy_info.error)을 먼저 보여 준다.

@@ -9,7 +9,7 @@ import SwiftUI
 /// - 입력·제어 (4): 제어 ON/OFF · 좌클릭 · 휠클릭 · 우클릭
 /// - 화면·전환·소리 (8): TV 출력(둘 다/TV만/끄기) · 모니터 어둡게/밝게 · 프라이버시 · 전체 화면 · 창 선택 ·
 ///   절전모드 · 영상 모드(즉각/부드러움) · 소리
-/// - 카드 바로가기 (4): 클립보드 · 재생목록 · 파일 · 밖에서 쓰기
+/// - 카드 바로가기 (4): 클립보드 · 재생목록 · 파일 · 외부 연결
 ///
 /// (`키보드 열기` 는 왼쪽 위 `≡` 메뉴로 옮겼고, `가상키보드 끄기` 버튼은 완전히 없앴다.)
 enum ShortcutBarItem: String, CaseIterable, Identifiable {
@@ -82,7 +82,7 @@ enum ShortcutBarItem: String, CaseIterable, Identifiable {
         case .clipboard: return "클립보드"
         case .playlist: return "재생목록"
         case .files: return "파일"
-        case .outside: return "밖에서 쓰기"
+        case .outside: return "외부 연결"
         }
     }
 
@@ -118,7 +118,7 @@ enum ShortcutBarItem: String, CaseIterable, Identifiable {
         case .clipboard: return "클립보드"
         case .playlist: return "재생목록"
         case .files: return "파일"
-        case .outside: return "밖에서 쓰기"
+        case .outside: return "외부 연결"
         }
     }
 

@@ -135,7 +135,7 @@ struct HomeView: View {
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("밖 연결 이어 하기")
+                        Text("외부 연결 이어 하기")
                             .font(.headline)
                             .foregroundStyle(.primary)
                         Text("\(saved.host) · 남은 시간 \(ConnectionCard.clock(saved.remaining))")

@@ -543,6 +543,39 @@ struct PlaylistNow: Equatable {
     var hasPrev: Bool
 }
 
+/// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `GET /api/playlists` 응답의 `recent` 한 줄.
+/// 주소는 내려오지 않고 `id` 로만 부른다(`do=play_recent id=..` · `do=add name=.. recent=id`).
+/// PC 가 아직 `recent` 를 안 주면 앱의 `UserDefaults` `최근 재생`(`DuckCastSession.recentPlayed`)을 쓴다.
+struct PCRecentLink: Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let title: String
+    let host: String
+    let at: Double
+
+    var isFile: Bool { kind == "file" }
+
+    static func list(from json: [String: Any]) -> [PCRecentLink] {
+        guard let rows = json["recent"] as? [[String: Any]] else { return [] }
+        var result: [PCRecentLink] = []
+        for row in rows {
+            guard let id = (row["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty else { continue }
+            var at = 0.0
+            if let number = row["at"] as? NSNumber { at = number.doubleValue }
+            result.append(PCRecentLink(
+                id: id,
+                kind: row["kind"] as? String ?? "link",
+                title: row["title"] as? String ?? "",
+                host: row["host"] as? String ?? "",
+                at: at
+            ))
+            if result.count >= 5 { break }
+        }
+        return result
+    }
+}
+
 struct PlaylistShow: Equatable {
     var lists: [String] = []
     var name: String = ""
@@ -550,6 +583,9 @@ struct PlaylistShow: Equatable {
     var mark: String = ""
     var now: PlaylistNow?
     var busy: Bool = false
+    /// v0.3.14 — PC 가 `recent` 필드를 주면 그 값(최대 5개). `hasRecentField == false` 면 앱의 `UserDefaults` 를 쓴다.
+    var recent: [PCRecentLink] = []
+    var hasRecentField: Bool = false
 
     /// 8766 `/files/api/playlists`·`/files/api/playlist` 와 8765 `/api/playlists`·`/api/playlist`(PC v0.10.1) 가
     /// 같은 모양의 JSON 을 돌려준다. 여기서 앱의 PlaylistShow 로 바꾼다.
@@ -559,6 +595,11 @@ struct PlaylistShow: Equatable {
         show.name = json["name"] as? String ?? ""
         show.mark = json["mark"] as? String ?? ""
         show.busy = json["busy"] as? Bool ?? false
+        // v0.3.14 — PC 가 `recent` 필드를 주면 받아 둔다(없으면 앱의 UserDefaults 최근 재생 사용).
+        if let recentAny = json["recent"], recentAny is [Any] {
+            show.hasRecentField = true
+            show.recent = PCRecentLink.list(from: json)
+        }
         var items: [PlaylistItem] = []
         if let rows = json["items"] as? [[String: Any]] {
             for (index, row) in rows.enumerated() {

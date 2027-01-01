@@ -7,12 +7,24 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 26) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.14 (빌드 27) |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.13)
+## DuckCast iOS/iPadOS 수신기 (v0.3.14)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.14 빌드 27 (PC v0.10.13 #894/#895 확정 규격 반영 — UI 명칭 `외부 연결` 통일 · `/state.control.off_reason` 해제 안내 · 한 줄 대화(`/api/chat`) · 링크 재생 시 단축모음 바 자동 숨김 · `재생목록` 카드 개편(`recent` 5개 + `▶ 현재 재생 중` + `＋ 추가` 피커) — 2027-01-01)**:
+  - **UI 명칭 통일(`밖에서 쓰기` → `외부 연결`)**: 도구창 카드 제목(`ToolCardID.outside`), 단축모음 후보/바 버튼 이름(`ShortcutBarItem.outside`), `OutsideCard` 제목·접근성 라벨·버튼(`외부 연결 끄기`·`외부 연결 상태 새로고침`·`외부 연결 QR 코드`), 프라이버시 안내(`외부 연결 중에는 프라이버시 가림막을 켤 수 없어요`), `외부 연결을 바꾸지 못했어요`, 홈 `외부 연결 이어 하기`, 연결 끊기 확인창 제목까지 모두 `외부 연결`로 통일했다.
+  - **`Win+Shift+Q` 등 PC 단축키로 조종이 해제됐을 때 친절한 안내 (PC v0.10.13 확정 규격)**: `/state.control.off_reason`(`hotkey`|`pc`|`left`|`pin`|`other`)·`off_no`·`off_text` 를 읽어 `off_no` 가 **처음 받은 값은 외워 두기만** 하고 그 뒤 **커졌을 때만** 토스트한다(옛 사유·재연결 오탐 방지). `hotkey` 면 단축키(`control.stop_key`, 기본 `Win+Shift+Q`)를 짚어 **`PC 단축키(Win+Shift+Q) 등으로 조종이 해제됐어요. PC에서 다시 허용해 주세요.`**, 그 밖은 PC 가 준 `off_text` → 없으면 사유별 문구. `제어` 카드 안내·`제어 모드` 다시 누를 때·조종 명령을 보낼 때도 같은 안내를 보여 주고, 필드가 없는 옛 PC 는 예전처럼 `control.allowed` true→false 와 `privacy_info.off == "key"` 로 판단한다(허락 검증·보안 규칙은 그대로).
+  - **한 줄 대화 (`/state.api.chat == 1` · `/state.chat {open,room,n}` · `GET /api/chat?since=N` · `POST /api/chat {text,id}`)**: 외부 연결이 열려 있는 동안(`chat.open == true`) 1초마다 새 한 줄만 받아 최근 50줄을 보여 주고(방 번호 `room` 이 바뀌면 `since=0` 부터 다시 받음), `외부 연결` 카드 안에 입력칸·`보내기` 를 둔다. 같은 `id`(앱이 만든 무작위 글)로 다시 보내면 PC 가 한 번만 받으며, `too_long`(300자)·`empty`·`too_fast`·`closed` 사유는 사람이 읽을 문구로 안내한다.
+  - **링크 재생 중 위·아래 `단축모음 바` 함께 자동 숨김**: `PlayerScreen` 아이패드 `padBottomBar`도 상단 바와 같은 `hidesPlaybackChrome`(=`mediaActive && !mediaBarsVisible`) 값으로 투명도만 바꿔 함께 숨기고, 숨은 아래 막대 자리를 탭해도 재생 컨트롤·상단 바와 함께 돌아온다(레이아웃을 유지해 영상 크기가 튀지 않는다).
+  - **`재생목록` 카드 개편 (PC v0.10.13 확정 규격 + 구 PC 폴백)**:
+    - **`▶ 현재 재생 중`** 섹션 — `/state.now {id,title,list,index,number,count}` 를 우선 읽어(없으면 `/state.playlist`·`/state.title`) 강조한 테두리 상자로 보여 주고, 옆에 **`＋`(추가)** 아이콘과 목록 재생일 때만 이전/다음 버튼 배치.
+    - **`최근 재생` 섹션(최대 5개 · 최신순 · 자동 유지)** — PC 가 준 `GET /api/playlists.recent [{id,kind,title,host,at}]` 를 우선 표시하고(주소 없이 `id` 로만 부름), 그 필드가 없는 옛 PC 에서는 앱의 `UserDefaults`(`duckcast.recentPlayed.v1`)에 링크 바로 재생마다 자동 기록(중복 맨 위로 · 6번째부터 가장 오래된 항목 삭제 · PC `/state.title` 로 제목 채움).
+    - **`＋ 추가` 피커 시트** — `현재 재생 중`·`최근 재생` 각 항목 옆 `＋` → `내 재생목록`/사용자가 만든 재생목록 중 고르는 시트 → `do=add name=.. recent=<id>`(구 PC 폴백은 `url`·`clip`, 구버전 8766). `최근 재생` 다시 틀기는 `do=play_recent id=..`(모델에 `do=clear_recent` 도 준비).
+    - **현재 재생 중 강조** — `내 재생목록`·사용자 목록 행도 지금 재생 중이면(`/state.now.list`·`index` 또는 목록 번호·제목 일치) 행 배경·테두리 강조 + `재생 중` 배지(파란 캡슐).
+    - **자동 누적 없음** — 링크 바로 재생은 사용자의 `내 재생목록`·직접 만든 목록에 쌓지 않고, PC 의 숨은 작업 목록(`최근 재생`)에 지금 링크 하나만 넣어 튼다(PC 가 실제로 연 링크는 PC `recent` 에 자동 기록됨). `내 재생목록`·사용자 목록은 사용자가 `＋`로 담은 것만 남는다.
+  - 버전 `0.3.14` (빌드 `27`).
 - **v0.3.13 빌드 26 (PC v0.10.12 `#890` 연동 4건 · `#888` 조기 종료 1회 복구·진단 — 2027-01-01)**:
   - **PC 끄기 카운트다운 + `[취소]` (`/state.shutdown` · `POST /api/shutdown cancel=1`)**: 확인 Alert 에 「저장 안 한 프로그램이 있으면 PC가 안 꺼지고 기다릴 수 있어요」를 더하고 10초를 세는 흐름으로 맞췄다. `confirm=1` 성공(`{"ok":true,"left":10}`)해도 연결을 끊지 않고, `/state.shutdown.left > 0` 동안 화면 위 빨간 배너 **`N초 뒤 PC를 꺼요` + `[취소]`** 를 띄운다(1초마다 줄여 셈 · `PCState.shutdownLeft`). `[취소]` → `cancel=1`(성공 「PC 끄기를 취소했어요」, `reason: late` 면 「이미 끄는 중이라 취소하지 못했어요」). `/state.shutdown.error` 가 새로 생기면 토스트로 안내. PC 가 실제로 꺼져 연결이 끊겼을 때만(카운트다운 끝·`left == 0` 뒤) 재연결·실패 화면 대신 홈으로 돌아간다(「PC가 꺼져 연결이 끝났어요」). reason 코드 `bad_request`·`locked`·`failed`·`off`·`no_pin`·`outside`·`late` 문구 대응.
   - **`/state.error` 표시**: `/state` 맨 바꿉 `error` 를 `PCState.stateError` 로 파싱해 영상/링크 재생 중 새로 채워지면 토스트로 안내한다(같은 문구가 `/state` 마다 와도 한 번만 · 비었다가 다시 차면 또 안내).

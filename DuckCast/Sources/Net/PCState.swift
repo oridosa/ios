@@ -128,6 +128,49 @@ private func pcDoubleValue(_ any: Any?) -> Double? {
     return nil
 }
 
+/// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.now`: 지금 실제로 열린 영상.
+/// 목록에서 튼 것이 아니면 `list` 가 빈 글자 · `index` -1, `id` 는 `최근 재생` 번호다. 멈추면 nil.
+struct PCNowPlaying: Equatable {
+    var id: String = ""
+    var title: String = ""
+    var list: String = ""
+    var index: Int = -1
+    var number: Int = 0
+    var count: Int = 0
+}
+
+/// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.chat`: 한 줄 대화 상태(외부 연결이 열려 있는 동안만).
+struct PCChatState: Equatable {
+    var open: Bool = false
+    var room: String = ""
+    var n: Int = 0
+}
+
+/// `GET /api/chat?since=N` · `POST /api/chat` 응답의 한 줄.
+struct PCChatItem: Identifiable, Equatable {
+    let n: Int
+    let from: String
+    let name: String
+    let text: String
+    let at: Double
+    var id: Int { n }
+
+    static func list(from json: [String: Any]) -> [PCChatItem] {
+        guard let rows = json["items"] as? [[String: Any]] else { return [] }
+        var result: [PCChatItem] = []
+        for row in rows {
+            let n = pcIntValue(row["n"]) ?? 0
+            let text = row["text"] as? String ?? ""
+            guard n > 0, !text.isEmpty else { continue }
+            var at = 0.0
+            if let number = row["at"] as? NSNumber { at = number.doubleValue }
+            result.append(PCChatItem(n: n, from: row["from"] as? String ?? "",
+                                     name: row["name"] as? String ?? "", text: text, at: at))
+        }
+        return result
+    }
+}
+
 /// PC DuckCast `/state` 응답에서 앱이 쓰는 값만 추린 것.
 struct PCState: Equatable {
     var mode: String = "screen"
@@ -146,6 +189,11 @@ struct PCState: Equatable {
     var controlApp: Bool = false
     var controlWindows: Bool = false
     var controlStopKey: String = ""
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 조종이 꺼진 까닭(`off_reason`: hotkey|pc|left|pin|other),
+    /// 해제 횟수(`off_no`: 해제마다 1씩 커진다), PC 안내 글(`off_text`). 켜져 있으면 빈 글자. 없으면 옛 PC.
+    var controlOffReason: String = ""
+    var controlOffNo: Int = 0
+    var controlOffText: String = ""
     /// `/state.control.keys`: 지금 누를 수 있는 단축키 이름
     /// (`Win+Shift+S`·`Escape`·`Ctrl+Z`·`Ctrl+Y` … PC v0.10.3 은 조합키도).
     var controlKeys: [String] = []
@@ -178,6 +226,12 @@ struct PCState: Equatable {
     var qualities: [PCQuality] = []
     /// v0.3.1 — `/state.playlist`: PC 가 재생목록을 틀고 있을 때 지금 편의 자리(없으면 nil).
     var playlistNow: PlaylistNow? = nil
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.now`: 지금 실제로 열린 영상(없으면 nil).
+    var nowPlaying: PCNowPlaying? = nil
+    /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.chat`(한 줄 대화) 상태. 없으면 nil.
+    var chatState: PCChatState? = nil
+    /// v0.3.14 빌드 27 · PC v0.10.13 — `/state.api.chat == 1` 이면 `GET /api/chat`·`POST /api/chat` 을 쓸 수 있다.
+    var apiChat: Int = 0
     /// v0.3.2 · PC v0.10.1 — `/state.api.playlists == 1` 이면 8765 화면 PIN 쿠키만으로
     /// `/api/playlists`·`/api/playlist` 재생목록을 쓸 수 있다(8766 파일 서버 불필요).
     var apiPlaylists: Int = 0
@@ -190,7 +244,7 @@ struct PCState: Equatable {
     var apiStats: Int = 0
     /// v0.3.6 · PC v0.10.4 — `/state.api.power == 1` 이면 `POST /power`(d=sleep|wake) 로 절전모드를 켜고 끈다.
     var apiPower: Int = 0
-    /// v0.3.6 · PC v0.10.4 — `/state.api.outside == 1` 이면 앱에서 `POST /outside` 로 밖에서 쓰기를 제어한다.
+    /// v0.3.6 · PC v0.10.4 — `/state.api.outside == 1` 이면 앱에서 `POST /outside` 로 외부 연결을 제어한다.
     var apiOutside: Int = 0
     /// v0.3.7 · PC v0.10.5 (규격 다) — `/state.api.leave == 1` 이면 [연결 끊기]·다른 주소로 옮길 때 `POST /leave` 로 자리를 바로 비운다.
     var apiLeave: Int = 0
@@ -276,8 +330,17 @@ struct PCState: Equatable {
     var hasPrivacyAPI: Bool { apiPrivacy >= 1 }
     /// v0.3.13 빌드 25 · PC v0.10.12 — `≡` 메뉴의 [중지 후 시스템 종료]를 쓸 수 있는지.
     var hasShutdownAPI: Bool { apiShutdown >= 1 }
+    /// v0.3.14 빌드 27 · PC v0.10.13 — 한 줄 대화(`/api/chat`)를 쓸 수 있는지.
+    var hasChatAPI: Bool { apiChat >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
+
+    /// v0.3.14 — PC 가 알려 준 조종 멈춤 단축키(`/state.control.stop_key`, 예: `Win+Shift+Q`).
+    /// PC 가 알려 주지 않으면 기본 `Win+Shift+Q`.
+    var stopKeyLabel: String {
+        let trimmed = controlStopKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Win+Shift+Q" : trimmed
+    }
 
     /// v0.3.11 빌드 18 · 규격 다 — 연결 정보 카드에 보여 줄 즉각 모드 압축 문구(값이 없으면 nil).
     /// 예: `"압축 12ms · GPU"` · `"압축 15ms · CPU"`.
@@ -299,6 +362,10 @@ struct PCState: Equatable {
         if let value = dict["windows"] as? Bool { state.controlWindows = value }
         if let value = dict["app"] as? Bool { state.controlApp = value }
         if let value = dict["stop_key"] as? String { state.controlStopKey = value }
+        // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 조종이 꺼진 까닭·횟수·안내 글. 없으면 옛 PC.
+        if let value = dict["off_reason"] as? String { state.controlOffReason = value }
+        if let value = pcIntValue(dict["off_no"]) { state.controlOffNo = value }
+        if let value = dict["off_text"] as? String { state.controlOffText = value }
         if let keys = dict["keys"] as? [String] {
             state.controlKeys = keys
         } else if let keys = dict["keys"] as? [Any] {
@@ -493,6 +560,7 @@ struct PCState: Equatable {
             state.apiCurrentURL = pcIntValue(api["current_url"]) ?? 0
             state.apiPrivacy = pcIntValue(api["privacy"]) ?? 0
             state.apiShutdown = pcIntValue(api["shutdown"]) ?? 0
+            state.apiChat = pcIntValue(api["chat"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""
@@ -536,6 +604,29 @@ struct PCState: Equatable {
                     hasPrev: playlist["has_prev"] as? Bool ?? false
                 )
             }
+        }
+        // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.now`(지금 실제로 열린 영상). 멈추면 null.
+        if let now = root["now"] as? [String: Any] {
+            state.nowPlaying = PCNowPlaying(
+                id: now["id"] as? String ?? "",
+                title: now["title"] as? String ?? "",
+                list: now["list"] as? String ?? "",
+                index: pcIntValue(now["index"]) ?? -1,
+                number: pcIntValue(now["number"]) ?? 0,
+                count: pcIntValue(now["count"]) ?? 0
+            )
+        } else {
+            state.nowPlaying = nil
+        }
+        // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — `/state.chat`(한 줄 대화).
+        if let chat = root["chat"] as? [String: Any] {
+            state.chatState = PCChatState(
+                open: chat["open"] as? Bool ?? false,
+                room: chat["room"] as? String ?? "",
+                n: pcIntValue(chat["n"]) ?? 0
+            )
+        } else {
+            state.chatState = nil
         }
         return state
     }
