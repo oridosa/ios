@@ -7,12 +7,23 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 도구 카드 순서 편집 · 통합 영상/재생목록/파일 카드 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.12 (빌드 22) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 23) |
 
-## DuckCast iOS/iPadOS 수신기 (v0.3.12)
+## DuckCast iOS/iPadOS 수신기 (v0.3.13)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.13 빌드 23 (2번 미니멀 엣지 바 개편 · 상·하단 커스텀 단축모음 바 · 반투명 오버레이 도구창 6장 · `현재 주소`/`프라이버시` 연동 · 휠 스크롤 반응성 — 2027-01-01)**:
+  - **2번 미니멀 엣지 바(다크 모노크롬)**: 순수 다크 모노크롬(옵시디언 블랙 `DuckTheme`) + 파란색(`Color.accentColor`) 활성 포인트 + 얇은 헤어라인 보더. 오리 마스코트·노란색 포인트는 넣지 않았다. 상단 바 왼쪽 `≡` 메뉴·상태(`● 56fps · 즉각`), 가운데 `DuckCast v0.3.13`, 오른쪽 커스텀 단축 버튼 + 도구창 토글 아이콘. 하단 바는 3그룹(탐색 / 탭 / 조작) 커스텀 단축 버튼 + `편집`.
+  - **PC 화면 100% 가로 폭 유지 + 오른쪽 반투명 오버레이 도구창**: 도구창을 열어도 영상 레이아웃을 줄이거나 밀지 않고(예전 `HStack` 분할 제거), 영상 영역 오른쪽에 `.ultraThinMaterial` + 어두운 틴트의 둥근 반투명 패널로 겹쳐 띄운다. 바깥 여백/테두리 탭으로 접는 기존 UX 유지.
+  - **상·하단 커스텀 단축모음 바(`UserDefaults` `duckcast.shortcutBar.*`)**: 후보 풀 30개(탐색·탭·조작 14 + 입력·제어 4 + 화면·전환·소리 8 + 카드 바로가기 4)를 `편집` 시트에서 상단 바 / 하단 바에 넣기·빼기·순서 변경(넣으면 다른 자리에서 자동 제거). 기본 상단: `TV 출력(둘 다|TV만)` · `모니터 어둡게` · `프라이버시` · `제어 ON/OFF`. 기본 하단: `뒤로·앞으로·새로고침·주소창` | `이전 탭·다음 탭·새 탭·탭 복원·탭 닫기` | `복사·캡쳐` (+ `편집`).
+  - **상·하단 바 중복 제거**: 상·하단 바에 꺼내 놓은 단축키는 `제어` 카드에서 자동으로 필터링하고, 0개 남으면 안내 한 줄을 표시한다. `≡` 메뉴 맨 위에 `단축모음 꺼내기/숨기기`(숨기면 바가 모두 사라지고 `≡`·도구 토글만 남음)와 `키보드 열기` 를 배치.
+  - **가상키보드 끄기/켜기 버튼 완전 제거 · 블루투스 키보드 자동 감지**: `GCKeyboard.coalesced`/`GCKeyboardDidConnect`·`DidDisconnect` 로 블루투스 키보드가 붙어 있으면 가상키보드 자동 꺼짐, 분리되면 기본 동작. 빌드 21의 `backgroundKeyCatcher` 상시 포커스는 그대로 유지.
+  - **도구창 6장 구조**: ① 제어(컴팩트 4·5·5 단축키만, 키보드·가상키보드 버튼 제외) ② 클립보드 ③ 재생목록(`[유튜브·영상 링크][현재 주소][▶ 바로 재생]` + `PC 영상`/`내 재생목록` + 지금 재생 중) ④ 파일(파일 주고받기 독립 카드) ⑤ 화면 및 소리(`화면 전환`+`화면`+`영상 모드`+`소리` 4장 통합 · TV 출력 → 전체 화면/창 선택/절전모드 → 모니터 어둡게/밝게 옆에 프라이버시 → 비율·해상도·FPS → 영상 모드 → 소리) ⑥ 밖에서 쓰기. 카드 순서 고정(기존 순서 편집 제거), `연결 정보` 카드는 `≡` 메뉴의 `QR 다시 찍기`와 화면 및 소리 안 `외부 씬:` 진단 1줄로 흡수.
+  - **`현재 주소` (PC v0.10.12 · 셋톡 #883 확정 규격 가)**: `/state.api.current_url == 1` 이면 `GET /api/current_url` → 성공 시 링크 칸에 채우고 토스트, `secret == true` 면 `host/…` 로 가려 표시. `ok == false` 면 PC 가 준 `error` 를 그대로 토스트. 구버전 PC 는 `PC 덕캐스트를 v0.10.12로 업데이트하면 쓸 수 있어요` 안내.
+  - **`프라이버시` (PC v0.10.12 · 확정 규격 나)**: `/state.api.privacy == 1` 이면 `POST /privacy` `on=1`/`on=0`(명시 전송 · 응답 오는 동안 로딩), `/state.screen.privacy` 로 상태 반영, `/state.screen.privacy_info` 의 `can`/`reason`/`off`(key·left·stopped·sleep·failed) 처리 — `can == false` 면 흐림+이유 안내, 밖에서 쓰기 중에는 켜기 불가(끄기만), `off` 가 새로 채워지면 짧게 토스트. 상단 바·화면 및 소리 카드에 버튼 배치.
+  - **휠 스크롤 반응성 개선(추가 지시)**: `VideoSurfaceView` `WheelTuning` — 물리 마우스 휠·트랙패드 스크롤 1pt→3단위(예전 1.0), 손가락 스와이프 9pt마다 8배 `fine`(예전 18pt·4배), 마우스 패드 두 손가락 10pt마다 8배(예전 20pt·5배) · 12ms 발송 간격 제한 · 손 뗀 뒤 남은 이동량 flush · ±500단위 상한.
+  - 버전 `0.3.13` (빌드 `23`).
 - **v0.3.12 빌드 22 (iOS 27 외부 TV 16:9 + 아이패드 동시 출력 · 제어 버튼 컴팩트 4·5·5(복사 포함) · 마우스 가운데 단추 — 2027-01-01)**:
   - **iOS 27 외부 디스플레이 `UISceneAccessory` 등록**: iOS 27 부터 비대화형 외부 디스플레이 씬(`windowExternalDisplayNonInteractive` — AirPlay 화면 미러링·USB-C HDMI)은 자동으로 오지 않는다. `RootView` 배경에 숨은 호스트 컨트롤러(`ExternalSceneAccessoryHostController`)를 두고 `#available(iOS 27.0, *)` 에서 `UISceneAccessory.externalNonInteractive(sceneConfiguration:)` 를 `UIViewController.registerSceneAccessory(_:)` 로 등록해 `UISceneAccessoryRegistration` 을 `ExternalDisplayManager` 가 붙잡는다(Info.plist `UIApplicationSceneManifest` 와 iOS 26 이하 배선은 그대로 유지). `AppDelegate.configurationForConnecting` 은 iOS 27 부터 이 역할을 직접 설정하지 않는다. 진단 1줄에 `TV출력 둘 다 · iOS27 등록 켬/가능` 처럼 등록·가능 여부를 함께 표시한다.
   - **TV 16:9 + 아이패드 동시 출력(`둘 다` 기본) / `TV만` / `끄기` 토글**: `화면 전환` 카드에 `TV 출력` 선택을 넣었다(`UserDefaults` `duckcast.externalOutputMode` 기억). `StreamPlayer` 에 TV 전용 두 번째 `AVSampleBufferDisplayLayer`(`externalDisplayLayer`)를 두고 아이패드 레이어로 보낸 프레임의 복사본을 같은 시계(또는 즉각+무소리면 `DisplayImmediately`)로 함께 보낸다(중간에 붙으면 다음 키프레임부터, 0.5초마다 키프레임). **`둘 다`**: TV 에는 도구·테두리 없는 16:9 PC 화면만 꽉 차게, 아이패드에는 지금과 같은 화면(영상+도구)을 그대로 유지. **`TV만`**: 예전처럼 아이패드 레이어를 TV 로 옮기고 아이패드 영상 판은 비워 마우스 패드·리모컨으로 사용(발열·배터리 절약, 가상 커서도 TV 에 표시). **`끄기`**: 외부 TV 로 보내지 않음(iOS 27 은 `registration.isEnabled = false`). 링크 영상 AirPlay(`isExternalPlaybackActive`) 중에는 기존처럼 TV 를 가로채지 않는다.

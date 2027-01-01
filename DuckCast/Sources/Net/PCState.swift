@@ -193,6 +193,16 @@ struct PCState: Equatable {
     var apiLeave: Int = 0
     /// v0.3.12 · PC v0.10.10 (클로드 #867 규격 라) — `/state.api.bright == 1` 이면 `POST /bright` 로 모니터 밝기를 조절한다.
     var apiBright: Int = 0
+    /// v0.3.13 · PC v0.10.12 — `/state.api.current_url == 1` 이면 `GET /current_url` 로 PC 브라우저의 현재 주소를 읽는다.
+    var apiCurrentURL: Int = 0
+    /// v0.3.13 · PC v0.10.12 — `/state.api.privacy == 1` 이면 `POST /privacy`(on=1|0) 로 프라이버시 가림막을 켜고 끈다.
+    var apiPrivacy: Int = 0
+    /// v0.3.13 · PC v0.10.12 — `/state.screen.privacy`: PC 모니터 프라이버시 검은 가림막이 켜져 있는지.
+    var privacy: Bool = false
+    /// v0.3.13 · PC v0.10.12 — `/state.screen.privacy_info`: `can`(켤 수 있는지 · nil 이면 모름), `reason`(안 되는 까닭), `off`(꺼진 까닭: key·left·stopped·sleep·failed).
+    var privacyCan: Bool? = nil
+    var privacyReason: String = ""
+    var privacyOff: String = ""
     /// v0.3.12 — `/state.screen.bright`: `{on, level, busy, can, note}` (밝기·어둡게 상태).
     var brightOn: Bool = false
     var brightLevel: Int? = nil
@@ -248,6 +258,9 @@ struct PCState: Equatable {
     var hasClipboardV2: Bool { apiClipboard >= 2 }
     /// v0.3.12 · PC v0.10.10 (규격 라) — `api.bright == 1` 이면 `POST /bright` 를 쓸 수 있다.
     var hasBrightAPI: Bool { apiBright >= 1 }
+    /// v0.3.13 · PC v0.10.12 — 원탭 `현재 주소`(`GET /current_url`)·`프라이버시`(`POST /privacy`)를 쓸 수 있는지.
+    var hasCurrentURLAPI: Bool { apiCurrentURL >= 1 }
+    var hasPrivacyAPI: Bool { apiPrivacy >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
     var isOutside: Bool { outsideMost > 0 || outsideLeft > 0 }
 
@@ -314,6 +327,31 @@ struct PCState: Equatable {
         state.brightNote = dict["note"] as? String ?? ""
     }
 
+    /// v0.3.13 · PC v0.10.12 — `/state.screen.privacy`(또는 `POST /privacy` 답의 `privacy`·`screen.privacy`)를 읽는다.
+    /// bool · 숫자(1/0) · 문자열("1"/"true") · `{on: true}` 어느 꼴이 와도 받는다.
+    static func applyPrivacy(_ any: Any?, to state: inout PCState) {
+        guard let any = any else { return }
+        if let flag = any as? Bool {
+            state.privacy = flag
+            return
+        }
+        if let number = any as? NSNumber {
+            state.privacy = number.intValue != 0
+            return
+        }
+        if let text = any as? String {
+            state.privacy = (text == "1" || text.lowercased() == "true" || text.lowercased() == "on")
+            return
+        }
+        if let dict = any as? [String: Any] {
+            if let on = dict["on"] as? Bool {
+                state.privacy = on
+            } else if let value = pcIntValue(dict["on"]) {
+                state.privacy = value != 0
+            }
+        }
+    }
+
     /// `/state.screen` (또는 `POST /screen-settings` 답의 `screen`)에서 PC 화면 송출 설정을 읽는다.
     static func applyScreen(_ dict: [String: Any], to state: inout PCState) {
         if let res = dict["res"] as? String, !res.isEmpty { state.screenRes = res }
@@ -337,6 +375,13 @@ struct PCState: Equatable {
         // v0.3.12 · PC v0.10.10 (클로드 #867 규격 라) — `/state.screen.bright`: {on, level, busy, can, note}.
         if let bright = dict["bright"] as? [String: Any] {
             applyBright(bright, to: &state)
+        }
+        // v0.3.13 · PC v0.10.12 — `/state.screen.privacy`: 프라이버시 가림막 상태(bool · 1/0 · {on}).
+        applyPrivacy(dict["privacy"], to: &state)
+        if let info = dict["privacy_info"] as? [String: Any] {
+            state.privacyCan = info["can"] as? Bool
+            state.privacyReason = info["reason"] as? String ?? ""
+            state.privacyOff = info["off"] as? String ?? ""
         }
         if let presets = dict["presets"] as? [String: Any] {
             if let resList = presets["res"] as? [String] {
@@ -414,6 +459,8 @@ struct PCState: Equatable {
             state.apiOutside = pcIntValue(api["outside"]) ?? 0
             state.apiLeave = pcIntValue(api["leave"]) ?? 0
             state.apiBright = pcIntValue(api["bright"]) ?? 0
+            state.apiCurrentURL = pcIntValue(api["current_url"]) ?? 0
+            state.apiPrivacy = pcIntValue(api["privacy"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""

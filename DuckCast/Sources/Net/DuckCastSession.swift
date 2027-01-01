@@ -119,11 +119,11 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 새로고침 버튼을 누를 때마다 하나씩 오른다 — 사이드바의 재생목록 카드가 이걸 보고 다시 불러온다.
     @Published var refreshTick = 0
 
-    // v0.3.4 — 영상 모드(부드러운/즉각)·가상키보드 끄기·블루투스 키보드·PC 입력칸 글
+    /// v0.3.4 — 영상 모드(부드러운/즉각)·블루투스 키보드·PC 입력칸 글
     /// 기본값은 부드러운 영상 모드(인덕 님 결정). UserDefaults 에 기억한다.
     @Published var streamMode: StreamMode = .smooth
-    /// 가상키보드 끄기 버튼(블루투스 키보드를 쓸 때 화면 키보드가 안 올라오게).
-    @Published var virtualKeyboardOff: Bool = false
+    /// v0.3.13 — `가상키보드 끄기/켜기` 버튼은 UI 에서 완전히 없앴다. 블루투스 키보드가 붙어 있으면
+    /// (`GCKeyboard.coalesced` 감지) 자동으로 가상키보드를 끄고, 분리되면 기본 동작으로 돌아간다.
     /// `GCKeyboard.coalesced != nil` — 블루투스 키보드가 붙어 있는지.
     @Published var hardwareKeyboardConnected: Bool = false
     /// PC 가 같은 소켓으로 보낸 `{"typing":true,"field":{"text":"…"}}` 를 입력바에 비추기 위한 값.
@@ -148,7 +148,20 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 지금 PC 가 재생 중인 영상의 주소(앱이 시작했거나 클립보드에서 찾음 — `/state` 에는 주소가 없다).
     @Published var currentPlayURL: String = ""
 
-    // v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기(임시 주소)' 제어
+    /// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안 '밖에서 쓰기(임시 주소)' 제어
+    /// v0.3.13 · PC v0.10.12 — `GET /current_url` 을 부르는 동안 표시.
+    @Published var currentURLBusy = false
+    /// v0.3.13 · PC v0.10.12 — `POST /privacy` 를 보내는 동안 표시.
+    @Published var privacyBusy = false
+    /// v0.3.13 — 도구창(오른쪽 오버레이)의 특정 카드를 열어 달라는 요청(상·하단 단축바의 카드 바로가기·창 선택).
+    @Published var toolCardRequestTick = 0
+    private(set) var toolCardRequest: ToolCardID? = nil
+
+    /// 카드 바로가기 — 도구창을 열고 그 카드를 펼친다(ControlPanelView 가 듣는다).
+    func requestToolCard(_ id: ToolCardID) {
+        toolCardRequest = id
+        toolCardRequestTick &+= 1
+    }
     /// `/state.door.phase` — `off` | `opening` | `open`.
     @Published var outsideControlPhase: String = "off"
     @Published var outsideControlLeft: Int = 0
@@ -362,7 +375,8 @@ final class DuckCastSession: NSObject, ObservableObject {
            let repeatMode = MediaRepeatMode(rawValue: repeatSaved) {
             mediaRepeatMode = repeatMode
         }
-        virtualKeyboardOff = UserDefaults.standard.bool(forKey: "duckcast.virtualKeyboardOff")
+        // v0.3.13 — 저장해 둔 `duckcast.virtualKeyboardOff` 는 더 이상 쓰지 않는다(버튼 제거 ·
+        // 블루투스 키보드가 붙어 있으면 `hardwareKeyboardConnected` 로 자동으로 꺼진다).
         // v0.3.12 빌드 22 — 저장해 둔 TV 출력 방식(기본 `둘 다`).
         if let outputSaved = UserDefaults.standard.string(forKey: "duckcast.externalOutputMode"),
            let outputMode = ExternalOutputMode(rawValue: outputSaved) {
@@ -403,13 +417,9 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     // MARK: - v0.3.4 설정 · 블루투스 키보드
 
-    /// 가상키보드를 끌지(수동으로 껐거나 블루투스 키보드가 붙어 있을 때).
-    var suppressVirtualKeyboard: Bool { virtualKeyboardOff || hardwareKeyboardConnected }
-
-    func setVirtualKeyboardOff(_ on: Bool) {
-        if virtualKeyboardOff != on { virtualKeyboardOff = on }
-        UserDefaults.standard.set(on, forKey: "duckcast.virtualKeyboardOff")
-    }
+    /// 가상키보드를 끌지 — v0.3.13 부터는 **블루투스 키보드가 붙어 있을 때만** 자동으로 끈다.
+    /// (`가상키보드 끄기/켜기` 버튼은 UI 에서 완전히 없앴다. 분리되면 기본 동작으로 돌아간다.)
+    var suppressVirtualKeyboard: Bool { hardwareKeyboardConnected }
 
     func setStreamMode(_ newMode: StreamMode) {
         guard streamMode != newMode else { return }
@@ -1453,7 +1463,12 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// 이때 PC 가 잠시 `allowed = false` 로 보내도 제어 모드를 끄지 않고(곧 `restoreControlAfterMedia` 가 되살린다).
     private func setPCState(_ state: PCState, fromMedia: Bool = false) {
         let wasAllowed = pcState.controlAllowed
+        let previousPrivacyOff = pcState.privacyOff
         pcState = state
+        // v0.3.13 · PC v0.10.12 — 프라이버시 가림막이 꺼진 까닭(`privacy_info.off`)이 새로 채워지면 짧게 알린다.
+        if !state.privacyOff.isEmpty && state.privacyOff != previousPrivacyOff {
+            showNotice(DuckCastSession.privacyOffMessage(state.privacyOff))
+        }
         // v0.3.3 — 영상(media) 재생 중에는 PC 가 control.allowed=false 를 보내지만
         // 제어 모드 스위치는 끄지 않고 유지한다(영상 중 전체 화면·창 전환에 필요).
         if state.controlApp && wasAllowed && !state.controlAllowed && state.mode != "media" && !fromMedia && !restoreControlWanted {
@@ -2042,6 +2057,136 @@ final class DuckCastSession: NSObject, ObservableObject {
     func setMonitorBrightness(_ level: Int) {
         guard pcState.hasBrightAPI, pcState.brightCan != false else { return }
         postBright(d: "set", level: level)
+    }
+
+    // MARK: - v0.3.13 · PC v0.10.12 — 원탭 `현재 주소`(GET /current_url) · `프라이버시`(POST /privacy)
+
+    /// `재생목록` 카드의 [현재 주소] — PC 브라우저가 보고 있는 지금 주소를 읽어 URL 칸에 채운다.
+    /// v0.3.13 · PC v0.10.12 (셋톡 #883 확정 규격 가):
+    /// - `/state.api.current_url == 1` 일 때만 `GET /api/current_url` 을 부른다(아니면 업데이트 안내 토스트).
+    /// - HTTP 200 이어도 `ok == false` 면 PC 가 준 `error` 를 그대로 토스트로 띄운다.
+    /// - `secret == true` 면 로그인 열쇠가 든 주소일 수 있어 원문 대신 `host/…` 로 가려서 칸에 채운다.
+    func fetchCurrentURL() {
+        guard !uiLocked, let connection = connection else { return }
+        guard pcState.hasCurrentURLAPI else {
+            showNotice("PC 덕캐스트를 v0.10.12로 업데이트하면 쓸 수 있어요")
+            return
+        }
+        guard !currentURLBusy else { return }
+        currentURLBusy = true
+        let token = self.token
+        Task { [weak self] in
+            do {
+                let result = try await DuckCastAPI.currentURL(connection: connection, token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.currentURLBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    if result.secret {
+                        let host = URL(string: result.url)?.host ?? ""
+                        self.linkDraft = host.isEmpty ? "비밀 주소 …" : "\(host)/…"
+                        self.showNotice("비밀 주소라 원문 대신 가려서 채웠어요")
+                    } else {
+                        self.linkDraft = result.url
+                        let browser = result.browser.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.showNotice(browser.isEmpty ? "현재 주소를 링크 칸에 채웠어요" : "현재 주소를 링크 칸에 채웠어요 (\(browser))")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.currentURLBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let text = DuckCastSession.describe(error)
+                    if !text.isEmpty { self.showNotice(text) }
+                }
+            }
+        }
+    }
+
+    /// `프라이버시` 토글 — PC 모니터를 검은 가림막으로 덮는다(아이패드에는 PC 화면이 그대로 보임).
+    /// v0.3.13 · PC v0.10.12 (셋톡 #883 확정 규격 나):
+    /// - `POST /privacy` `on=1`/`on=0` (토글 없음 — 지금 상태의 반대값을 명시해서 보낸다).
+    /// - `/state.screen.privacy_info.can == false` 면 `reason` 안내 · 밖에서 쓰기 중에는 켜기 불가(끄기만).
+    func togglePrivacy() {
+        guard !uiLocked, connection != nil else { return }
+        if connection?.isOutside == true && !pcState.privacy {
+            showNotice("밖에서 쓰기 중에는 프라이버시 가림막을 켤 수 없어요 (끄기만 돼요)")
+            return
+        }
+        if !pcState.privacy, pcState.privacyCan == false {
+            let reason = pcState.privacyReason.trimmingCharacters(in: .whitespacesAndNewlines)
+            showNotice(reason.isEmpty ? "지금은 프라이버시 가림막을 켤 수 없어요" : reason)
+            return
+        }
+        setPrivacy(!pcState.privacy)
+    }
+
+    func setPrivacy(_ on: Bool) {
+        guard !uiLocked, let connection = connection else { return }
+        guard pcState.hasPrivacyAPI else {
+            showNotice("PC 덕캐스트를 v0.10.12로 업데이트하면 쓸 수 있어요")
+            return
+        }
+        guard !privacyBusy else { return }
+        privacyBusy = true
+        let token = self.token
+        Task { [weak self] in
+            do {
+                // 확정 규격 나 — `POST /privacy` `on=1`|`on=0` (명시 전송 · 최대 3초 걸릴 수 있어 로딩 표시).
+                let json = try await DuckCastAPI.privacy(connection: connection, token: token, on: on)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.privacyBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let ok = (json["ok"] as? Bool) ?? (json["error"] == nil && json["reason"] == nil)
+                    if ok {
+                        var state = self.pcState
+                        var applied = false
+                        if let screen = json["screen"] as? [String: Any] {
+                            PCState.applyScreen(screen, to: &state)
+                            if screen["privacy"] != nil { applied = true }
+                        }
+                        if json["privacy"] != nil {
+                            PCState.applyPrivacy(json["privacy"], to: &state)
+                            applied = true
+                        }
+                        if json["on"] != nil {
+                            PCState.applyPrivacy(json["on"], to: &state)
+                            applied = true
+                        }
+                        if !applied { state.privacy = on }
+                        self.pcState = state
+                        self.showNotice(state.privacy ? "프라이버시 가림막을 켰어요" : "프라이버시 가림막을 껐어요")
+                        self.pollState()
+                        self.pollStateBurst()
+                    } else {
+                        let message = (json["error"] as? String) ?? ""
+                        self.showNotice(message.isEmpty ? "프라이버시 가림막을 바꾸지 못했어요." : message)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.privacyBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let text = DuckCastSession.describe(error)
+                    if !text.isEmpty { self.showNotice(text) }
+                }
+            }
+        }
+    }
+
+    /// PC 가 알려 준 프라이버시 가림막이 꺼진 까닭(`privacy_info.off`) → 짧은 토스트 문구.
+    static func privacyOffMessage(_ code: String) -> String {
+        switch code {
+        case "key": return "프라이버시 가림막이 해제 단축키로 꺼졌어요"
+        case "left": return "프라이버시 가림막이 꺼졌어요 (연결이 바뀜)"
+        case "stopped": return "프라이버시 가림막이 꺼졌어요 (송출이 멈춤)"
+        case "sleep": return "프라이버시 가림막이 꺼졌어요 (절전모드)"
+        case "failed": return "프라이버시 가림막을 띄우지 못했어요"
+        default: return "프라이버시 가림막이 꺼졌어요"
+        }
     }
 
     // MARK: - v0.3.12 — 링크 재생 반복(끔 → 전체 → 한 곡 → 끔)

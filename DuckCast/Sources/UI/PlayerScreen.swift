@@ -2,17 +2,22 @@ import SwiftUI
 import UIKit
 
 /// 영상 화면 + 도구.
-/// - 아이패드: 왼쪽 영상 + 오른쪽(우측) 접고 펼 수 있는 사이드바
-/// - 아이폰: 영상 위 플로팅 버튼 + 도구 시트
 ///
-/// v0.3.4
-/// - 왼쪽 위에 **숨김 메뉴**(`새로고침 · 제어모드 · 마우스패드 · 잠금모드 · 대기모드 · 연결끊기`) 하나만 둔다.
-///   예전에는 이 버튼들이 화면·사이드바에 흩어져 있었다(#14·#16·#17).
-/// - 글자 입력 바는 화면 **아래 가운데**에 뜬다. PC 입력칸을 누르면(`typing:true`) 키보드는 안 올리고
-///   그 칸에 적혀 있던 글을 채운 입력바만 띄운다(블루투스 키보드가 붙어 있으면 바로 쳐진다).
+/// v0.3.13 (빌드 23) — **2번 미니멀 엣지 바(다크 모노크롬)** 개편:
+/// - 아이패드: 위·아래 검은 여백에 **커스텀 단축모음 바**(상단: 상태 + 커스텀 단축 버튼 + 도구창 토글,
+///   하단: 3그룹 단축 버튼 + `편집`). 왼쪽 위 `≡` 메뉴에 `단축모음 꺼내기/숨기기`·`키보드 열기`.
+/// - **PC 화면 100% 가로 폭 유지**: 도구창(`덕캐스트 도구`)을 열어도 영상 레이아웃이 줄거나 밀리지 않고,
+///   오른쪽에 **반투명 블러 오버레이**(`.ultraThinMaterial` + 어두운 틴트)로 뜬다.
+/// - 아이폰: 예전처럼 영상 위 플로팅 버튼 + 도구 시트.
+/// - 글자 입력 바는 화면 아래 가운데(블루투스 키보드가 붙어 있으면 가상키보드는 자동으로 꺼진다).
 struct PlayerScreen: View {
     @EnvironmentObject var session: DuckCastSession
     @Environment(\.scenePhase) private var scenePhase
+
+    /// v0.3.13 — 상·하단 커스텀 단축모음 바 구성(UserDefaults 저장).
+    @StateObject private var barStore = ShortcutBarStore()
+    /// v0.3.13 — 하단 바 `편집` 시트.
+    @State private var showBarEditor = false
 
     @State private var sidebarOpen = true
     @State private var showTools = false
@@ -34,10 +39,8 @@ struct PlayerScreen: View {
         UIDevice.current.userInterfaceIdiom == .pad
     }
 
-    /// v0.3.9 — 왼쪽 위 `≡ 메뉴` 버튼 폭(제어 표시·마우스패드 표시가 붙으면 넓어진다).
-    private var topMenuWidth: CGFloat {
-        48 + (session.controlEnabled ? 13 : 0) + (session.touchpadMode ? 18 : 0)
-    }
+    /// v0.3.13 — 왼쪽 위 `≡` 메뉴 버튼 폭(40pt 아이콘 버튼).
+    private var topMenuWidth: CGFloat { 40 }
 
     /// v0.3.9 — 영상 플레이어 제목 캡슐이 `≡ 메뉴` 와 겹치지 않도록 비워 둘 왼쪽 여백(메뉴 폭 + 14pt 간격).
     private var mediaHeaderLeading: CGFloat {
@@ -72,7 +75,7 @@ struct PlayerScreen: View {
         GeometryReader { geometry in
             Group {
                 if usesPadSidebar {
-                    padLayout(width: geometry.size.width)
+                    padLayout(width: geometry.size.width, height: geometry.size.height)
                 } else {
                     phoneLayout
                 }
@@ -99,12 +102,17 @@ struct PlayerScreen: View {
                                      onClose: { closeInputBar() })
                         .frame(maxWidth: usesPadSidebar ? 520 : .infinity)
                         .padding(.horizontal, 12)
-                        .padding(.bottom, usesPadSidebar ? 14 : 84)
+                        .padding(.bottom, inputBarBottomPadding)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(DuckTheme.screen.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        // v0.3.13 — 하단 바 `편집` 시트(상단 바 / 하단 바에 넣기 · 빼기 · 순서 변경).
+        .sheet(isPresented: $showBarEditor) {
+            ShortcutEditorSheet(store: barStore)
+        }
         .overlay(alignment: .top) { noticeOverlay }
         // v0.3.3 — 잠금모드: 화면 구석에 작은 자물쇠를 띄우고, 옆으로 밀어야 풀린다.
         .overlay {
@@ -130,11 +138,10 @@ struct PlayerScreen: View {
             // PC 커서가 글 쓰는 곳(IDC_IBEAM)이라 {"typing": true} 가 왔다 —
             // v0.3.4 · PC v0.10.3 — 키보드는 자동으로 올리지 않고, 아래 가운데 입력바에 적혀 있던 글을 채워 띄운다.
             // v0.3.10 — 입력칸을 누를 때마다 사용자가 접어 둔 도구상자(사이드바)를 자동으로 다시 펴지 않는다.
-            // (테두리 탭으로 접어 둔 사이드바가 글자 칸 탭·키보드 신호 때문에 튀어나오던 문제. 입력바만 띄운다.)
             guard session.controlEnabled else { return }
             keyboardAuto = true
             withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = true }
-            // 블루투스 키보드가 붙어 있거나 가상키보드를 꺼 두었을 때만 입력칸에 포커스를 준다(하드웨어 키 입력용).
+            // 블루투스 키보드가 붙어 있으면 입력칸에 포커스를 준다(하드웨어 키 입력용 · 가상키보드는 자동으로 꺼짐).
             keyboardFocused = session.suppressVirtualKeyboard
         }
         .onReceive(session.$sidebarCollapseTick) { _ in
@@ -149,6 +156,11 @@ struct PlayerScreen: View {
                 withAnimation(.easeInOut(duration: 0.15)) { inputBarVisible = false }
                 keyboardFocused = false
             }
+        }
+        .onReceive(session.$toolCardRequestTick.dropFirst()) { _ in
+            // v0.3.13 — 단축바의 카드 바로가기(클립보드·재생목록·파일·밖에서 쓰기·창 선택) → 도구창을 펼친다.
+            guard usesPadSidebar, !session.uiLocked else { return }
+            if !sidebarOpen { withAnimation(.easeInOut(duration: 0.18)) { sidebarOpen = true } }
         }
         .onChange(of: session.hardwareKeyboardConnected) { connected in
             // 입력바가 떠 있을 때 블루투스 키보드가 붙으면 바로 하드웨어 키를 받게 한다.
@@ -166,6 +178,14 @@ struct PlayerScreen: View {
         } message: {
             Text("끊으면 PC에서 새 코드를 열어야 다시 들어올 수 있어요.")
         }
+    }
+
+    /// 입력 바가 하단 단축모음 바(또는 아이폰 플로팅 버튼) 위에 뜨도록 비워 둘 아래 여백.
+    private var inputBarBottomPadding: CGFloat {
+        if usesPadSidebar {
+            return barStore.visible ? 66 : 14
+        }
+        return 84
     }
 
     // MARK: - 입력바 · 잠금 · 메뉴
@@ -194,9 +214,23 @@ struct PlayerScreen: View {
         session.lockScreen()
     }
 
-    /// v0.3.4 — 왼쪽 위 숨김 메뉴. 평소에는 작은 메뉴 버튼 하나만 보이고, 누르면 목록이 뜬다.
+    /// v0.3.13 — 왼쪽 위 `≡` 메뉴. 맨 위에 `단축모음 꺼내기/숨기기`·`키보드 열기` 를 두고 기존 항목 유지.
     private var topMenu: some View {
         Menu {
+            if usesPadSidebar {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { barStore.toggleVisible() }
+                } label: {
+                    Label(barStore.visible ? "단축모음 숨기기" : "단축모음 꺼내기",
+                          systemImage: barStore.visible ? "rectangle.bottomthird.inset.filled" : "rectangle.bottomthird.inset.filled")
+                }
+            }
+            Button {
+                toggleInputBar()
+            } label: {
+                Label(inputBarVisible ? "키보드 닫기" : "키보드 열기", systemImage: "keyboard")
+            }
+            Divider()
             Button {
                 session.refreshAll()
             } label: {
@@ -237,6 +271,12 @@ struct PlayerScreen: View {
                       systemImage: session.pcState.sleeping ? "sun.max.fill" : "moon.zzz.fill")
             }
             Divider()
+            Button {
+                closeInputBar()
+                session.disconnect(requestScan: true)
+            } label: {
+                Label("QR 다시 찍기", systemImage: "qrcode.viewfinder")
+            }
             Button(role: .destructive) {
                 closeInputBar()
                 // v0.3.5 (#801-5) — 밖 주소는 끊기 전에 한 번 묻는다.
@@ -249,24 +289,65 @@ struct PlayerScreen: View {
                 Label("연결 끊기", systemImage: "xmark.circle")
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 17, weight: .semibold))
-                if session.controlEnabled {
-                    Circle().fill(Color.green).frame(width: 7, height: 7)
-                }
-                if session.touchpadMode {
-                    Image(systemName: "cursorarrow")
-                        .font(.caption2.weight(.semibold))
-                }
-            }
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Capsule().fill(Color.black.opacity(0.55)))
-            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(DuckTheme.text)
+                .frame(width: 40, height: 38)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuckTheme.control)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(DuckTheme.controlStroke, lineWidth: 1)
+                )
         }
         .accessibilityLabel("메뉴")
+    }
+
+    /// v0.3.13 — 상단 바 왼쪽 상태(`● 56fps · 즉각`).
+    private var statusBadge: some View {
+        let connected = session.status.isConnected
+        let fps = session.receivedFPS > 0 ? session.receivedFPS : session.pcState.fps
+        let text: String
+        if connected {
+            text = fps > 0 ? "\(fps)fps · \(session.streamMode.shortLabel)" : "연결됨 · \(session.streamMode.shortLabel)"
+        } else {
+            text = session.status.text
+        }
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(connected ? DuckTheme.green : Color.gray)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(connected ? DuckTheme.green : DuckTheme.text2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// v0.3.13 — 도구창 열기/닫기 아이콘(상단 바 오른쪽 끝 · 바 숨김일 때는 영상 위에 띄운다).
+    private func panelToggleButton(floating: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { sidebarOpen.toggle() }
+        } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(DuckTheme.text)
+                .frame(width: 40, height: 38)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(sidebarOpen ? Color.blue.opacity(0.22)
+                              : (floating ? Color.black.opacity(0.55) : DuckTheme.control))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(sidebarOpen ? DuckTheme.accentStroke : DuckTheme.controlStroke, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(sidebarOpen ? "도구창 닫기" : "도구창 열기")
     }
 
     // MARK: - 알림 문구
@@ -275,56 +356,112 @@ struct PlayerScreen: View {
         Group {
             if let notice = session.notice {
                 NoticeToast(text: notice)
-                    .padding(.top, usesPadSidebar ? 10 : 58)
+                    .padding(.top, usesPadSidebar ? (barStore.visible ? 8 : 60) : 58)
                     .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.15), value: session.notice)
     }
 
-    // MARK: - 아이패드: 우측 사이드바
+    // MARK: - 아이패드: 상·하단 단축모음 바 + 100% 영상 + 오른쪽 반투명 도구창
 
-    private func padLayout(width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            VideoArea(showsTrackpadButtons: true,
-                      mediaHeaderLeading: mediaHeaderLeading,
-                      mediaHeaderTop: 0,
-                      mediaKeyboardEnabled: !inputBarVisible,
-                      mediaBarsVisible: $mediaBarsVisible)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topLeading) {
-                    topMenu.padding(12)
+    private func padLayout(width: CGFloat, height: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                if barStore.visible {
+                    padTopBar(showTitle: width >= 980)
                 }
-
-            if sidebarOpen {
-                Divider()
-                ControlPanelView(inputBarVisible: $inputBarVisible,
-                                 onKeyboardButton: { toggleInputBar() },
-                                 onCollapse: {
-                                     withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = false }
-                                 })
-                .frame(width: min(360, max(300, width * 0.36)))
-                .background(Color(.secondarySystemBackground))
-                .transition(.move(edge: .trailing))
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            if !sidebarOpen {
-                // v0.3.9 — 영상 재생 중에는 하단 컨트롤 바가 숨을 때 [도구 열기] 도 같이 숨고,
-                // 하단바가 뜨 있을 때는 그 오른쪽 줄(AirPlay·가리기)과 같은 높이에 가지런히 선다.
-                if !session.mediaActive || mediaBarsVisible {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { sidebarOpen = true }
-                    } label: {
-                        Label("도구 열기", systemImage: "chevron.left")
-                            .font(.footnote.weight(.semibold))
+                // PC 영상은 도구창을 열어도 100% 가로 폭 그대로다(예전처럼 HStack 으로 옆에 붙여 줄이지 않는다).
+                VideoArea(showsTrackpadButtons: true,
+                          mediaHeaderLeading: 12,
+                          mediaHeaderTop: 0,
+                          mediaKeyboardEnabled: !inputBarVisible,
+                          mediaBarsVisible: $mediaBarsVisible)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // v0.3.13 — 오른쪽 반투명 블러 오버레이 도구창(6장 구조). 영상 영역(상·하단 바 사이) 위에 겹쳐 뜬다.
+                    .overlay(alignment: .trailing) {
+                        if sidebarOpen {
+                            panelOverlay(width: width)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.top, session.mediaActive ? 10 : 20)
-                    .padding(.trailing, 12)
+                if barStore.visible {
+                    padBottomBar
                 }
             }
+
+            // 단축모음 바를 숨겼을 때: 왼쪽 위 `≡` 메뉴와 오른쪽 위 도구창 토글만 영상 위에 띄운다.
+            if !barStore.visible {
+                HStack(spacing: 0) {
+                    topMenu
+                    Spacer(minLength: 0)
+                    panelToggleButton(floating: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .zIndex(3)
+            }
         }
+        .animation(.easeInOut(duration: 0.18), value: sidebarOpen)
+        .animation(.easeInOut(duration: 0.18), value: barStore.visible)
+    }
+
+    private func padTopBar(showTitle: Bool) -> some View {
+        ZStack {
+            if showTitle {
+                Text("DuckCast v\(DuckCastAPI.appVersion)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(DuckTheme.text2)
+                    .allowsHitTesting(false)
+            }
+            HStack(spacing: 10) {
+                topMenu
+                statusBadge
+                Spacer(minLength: 8)
+                TopShortcutItemsView(store: barStore, session: session)
+                panelToggleButton(floating: false)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(DuckTheme.bar.ignoresSafeArea(edges: .top))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.black.opacity(0.65)).frame(height: 1)
+        }
+    }
+
+    private var padBottomBar: some View {
+        BottomShortcutBarView(store: barStore, session: session) {
+            showBarEditor = true
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+        .frame(maxWidth: .infinity)
+        .background(DuckTheme.bar.ignoresSafeArea(edges: .bottom))
+    }
+
+    /// 오른쪽 반투명 블러 오버레이 도구창 — 영상 위에 겹쳐 뜬다(영상 크기·위치 그대로).
+    private func panelOverlay(width: CGFloat) -> some View {
+        let panelWidth = min(400, max(300, width * 0.32))
+        return ControlPanelView(barStore: barStore, dedupeWithBars: true,
+                                inputBarVisible: $inputBarVisible)
+            .frame(width: panelWidth)
+            .frame(maxHeight: .infinity)
+            .background(
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Rectangle().fill(Color(red: 0.055, green: 0.055, blue: 0.065).opacity(0.58))
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 22, x: 0, y: 8)
+            .padding(.trailing, 10)
+            .padding(.vertical, 10)
     }
 
     // MARK: - 아이폰: 플로팅 + 시트
@@ -346,14 +483,9 @@ struct PlayerScreen: View {
         }
         .sheet(isPresented: $showTools, onDismiss: { }) {
             NavigationStack {
-                ControlPanelView(inputBarVisible: $inputBarVisible,
-                                 onKeyboardButton: {
-                                     showTools = false
-                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                         toggleInputBar()
-                                     }
-                                 })
-                    .background(Color(.secondarySystemBackground))
+                ControlPanelView(barStore: barStore, dedupeWithBars: false,
+                                 inputBarVisible: $inputBarVisible)
+                    .background(DuckTheme.screen)
                     .navigationTitle("덕캐스트 도구")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -362,6 +494,7 @@ struct PlayerScreen: View {
                         }
                     }
             }
+            .preferredColorScheme(.dark)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -370,15 +503,8 @@ struct PlayerScreen: View {
     private var phoneTopBar: some View {
         HStack(spacing: 8) {
             topMenu
+            statusBadge
             Spacer(minLength: 0)
-            if session.status.isConnected {
-                Text(session.status.text)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(Color.black.opacity(0.5)))
-            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)

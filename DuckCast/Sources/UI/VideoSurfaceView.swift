@@ -69,6 +69,27 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     /// 마우스 패드 감도 — 화면 폭만큼 밀면 커서가 그 1.5배쯤 움직인다.
     private let padGain: CGFloat = 1.5
     private var scrollAccumulator = CGPoint.zero
+    /// v0.3.13 — 휠 스크롤을 너무 자주(WS 홍수) 보내지 않도록 마지막 발송 시각.
+    private var lastWheelSentAt: CFTimeInterval = 0
+
+    // MARK: - v0.3.13 — 휠 스크롤 반응성 개선 (인덕 님 `"앱내에서 휠이 촥촥 안돌아가는데"`, `"즉시모드에서"`)
+    /// PC `duckcast/control.py` `wheel()` 은 `delta / 100` 을 노치 수로 본다(±120 = 한 칸, `fine` 이면 소수 노치도 그대로).
+    /// - 물리 마우스 휠·트랙패드 스크롤(`scrollDriven`): 예전 1pt→1단위(1노치에 100pt)라 너무 느렸다 → 1pt→3단위(약 33pt에 1노치).
+    /// - 손가락 스와이프: 예전 18pt마다 4배(비-fine 으로 반올림) → 9pt마다 8배(`fine`) 로 뚝뚝 끊김 제거(약 12.5pt에 1노치).
+    /// - 마우스 패드 두 손가락: 예전 20pt마다 5배 → 10pt마다 8배(`fine`).
+    /// - 보낸 만큼만 빠고 남은 이동량은 버리지 않고 이어 쓴다 · 손을 떼면 남은 양도 함께 보낸다.
+    private enum WheelTuning {
+        static let scrollScale: Double = 3.0
+        static let scrollThreshold: CGFloat = 2
+        static let fingerScale: Double = 8.0
+        static let fingerThreshold: CGFloat = 9
+        static let padTwoFingerScale: Double = 8.0
+        static let padTwoFingerThreshold: CGFloat = 10
+        /// 같은 시간 안(12ms)에 겹쳐 들어온 이동은 모아서 한 번에 보낸다(WS 과부하 방지 · 최대 ~80발/초).
+        static let minInterval: CFTimeInterval = 0.012
+        /// PC 가 한 번에 ±5노치(±500단위)까지 받는다.
+        static let maxUnits: Double = 500
+    }
 
     // 방금 드래그를 마쳐서 탭을 무시할 시각
     private var lastDragEnd = Date.distantPast
@@ -758,17 +779,21 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
                 applyZoom(zoomScale, pan: next, publish: true)
             } else if scrollDriven {
                 // v0.3.4 (#7) — 블루투스 마우스 휠·트랙패드 스크롤은 잘게(`fine`) 보낸다.
+                // v0.3.13 — 1pt→3단위로 올려 촥촥 돌아가게.
                 let translation = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
-                scrollWheel(delta: translation, threshold: 1, scale: 1.0, fine: true)
+                scrollWheel(delta: translation, threshold: WheelTuning.scrollThreshold,
+                            scale: WheelTuning.scrollScale, fine: true)
             } else {
                 // 한 손가락 스와이프(또는 확대 전 두 손가락 끌기) → PC 휠 스크롤.
                 let translation = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
-                scrollWheel(delta: translation, threshold: 18, scale: 4.0)
+                scrollWheel(delta: translation, threshold: WheelTuning.fingerThreshold,
+                            scale: WheelTuning.fingerScale, fine: true)
             }
         case .ended, .cancelled, .failed:
             flushPendingMove()
+            flushScrollRemainder()
         default:
             break
         }
@@ -908,11 +933,15 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             scrollAccumulator = .zero
         case .changed:
             if scrollDriven {
-                scrollWheel(delta: recognizer.translation(in: self), threshold: 1, scale: 1.0, fine: true)
+                scrollWheel(delta: recognizer.translation(in: self), threshold: WheelTuning.scrollThreshold,
+                            scale: WheelTuning.scrollScale, fine: true)
             } else {
-                scrollWheel(delta: recognizer.translation(in: self), threshold: 20, scale: 5.0)
+                scrollWheel(delta: recognizer.translation(in: self), threshold: WheelTuning.padTwoFingerThreshold,
+                            scale: WheelTuning.padTwoFingerScale, fine: true)
             }
             recognizer.setTranslation(.zero, in: self)
+        case .ended, .cancelled, .failed:
+            flushScrollRemainder()
         default:
             break
         }
@@ -924,11 +953,29 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         session.noteUserInteraction()
         scrollAccumulator.x += delta.x
         scrollAccumulator.y += delta.y
-        if abs(scrollAccumulator.y) >= threshold || abs(scrollAccumulator.x) >= threshold {
-            let dy = Double(-scrollAccumulator.y) * scale
-            let dx = Double(-scrollAccumulator.x) * scale
-            session.wheel(dx: dx, dy: dy, fine: fine)
-            scrollAccumulator = .zero
-        }
+        guard abs(scrollAccumulator.y) >= threshold || abs(scrollAccumulator.x) >= threshold else { return }
+        // 12ms 안에 겹쳐 들어온 이동은 다음 차례에 모아 보낸다(쌓아 두므로 이동을 잃지 않는다).
+        let now = CACurrentMediaTime()
+        if now - lastWheelSentAt < WheelTuning.minInterval, lastWheelSentAt > 0 { return }
+        lastWheelSentAt = now
+        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-scrollAccumulator.y) * scale))
+        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-scrollAccumulator.x) * scale))
+        session.wheel(dx: dx, dy: dy, fine: fine)
+        scrollAccumulator = .zero
+    }
+
+    /// v0.3.13 — 손을 뗐을 때 기준(threshold)에 못 미쳐 남은 이동량을 버리지 않고 보낸다.
+    private func flushScrollRemainder() {
+        guard let session = session else { return }
+        let dxRaw = scrollAccumulator.x
+        let dyRaw = scrollAccumulator.y
+        scrollAccumulator = .zero
+        guard abs(dxRaw) > 0.01 || abs(dyRaw) > 0.01 else { return }
+        guard session.controlEnabled, session.status.isConnected, session.pcState.controlAllowed else { return }
+        let scale = WheelTuning.fingerScale
+        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-dyRaw) * scale))
+        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-dxRaw) * scale))
+        if abs(dy) < 1 && abs(dx) < 1 { return }
+        session.wheel(dx: dx, dy: dy, fine: true)
     }
 }

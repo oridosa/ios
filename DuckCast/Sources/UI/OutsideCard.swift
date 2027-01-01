@@ -1,0 +1,482 @@
+import SwiftUI
+import UIKit
+import Combine
+import CoreImage
+import CoreImage.CIFilterBuiltins
+
+// MARK: - 8. 밖에서 쓰기 (임시 외부 주소 · PC v0.10.4 · v0.3.6)
+
+/// v0.3.6 · PC v0.10.4 (#807-7, #809) — 앱 안에서 임시 외부 주소(밖에서 쓰기)를 켜고 끈다.
+/// - `/state.door = {phase, left, most, can}` (집·밖 모두) · `/state.outside = {left, most}` (밖에서 들어온 앱에만)
+/// - `POST /outside` `d=state|open(min=15|30|60|240)|close|code`
+/// - 집 안 와이파이의 앱만 열기·새 코드가 된다. 밖에서 들어온 앱은 남은 시간 보기와 닫기만.
+struct OutsideCard: View {
+    @EnvironmentObject var session: DuckCastSession
+    /// v0.3.13 — 펼침 상태를 도구창(ControlPanelView)이 가진다(카드 바로가기로 펼칠 수 있게).
+    @Binding var expanded: Bool
+    @State private var now = Date()
+    @State private var showOutsideCloseConfirm = false
+    /// v0.3.9 — 주소+코드 QR 그림. 상태가 바뀔 때만 다시 만든다(1초 카운트다운마다 새로 그리지 않게).
+    @State private var qrImage: UIImage?
+    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// v0.3.10 · 클로드 #846-3 — 카드를 펴 둔 동안만 10초마다 상태를 새로 받는다(다른 기기가 코드를 썼을 때 QR/코드 갱신).
+    private let slowTicker = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
+
+    static let durations: [Int] = [15, 30, 60, 240]
+
+    static func durationLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 240: return "4시간"
+        case 60: return "1시간"
+        default: return "\(minutes)분"
+        }
+    }
+
+    private var isOutsideConnection: Bool { session.connection?.isOutside == true }
+    private var phase: String { session.outsideControlPhase }
+    private var remaining: Int { session.outsideControlRemaining(now: now) }
+
+    private var summary: String {
+        switch phase {
+        case "open": return "켜짐 · \(ConnectionCard.clock(remaining))"
+        case "opening": return "여는 중…"
+        default: return ""
+        }
+    }
+
+    /// QR 에 들어가는 꼴: `https://주소/#dc=1&c=코드8자` (첫 화면의 '밖 주소로 연결' 칸에 그대로 넣어도 된다).
+    /// v0.3.9 · PC v0.10.7 (클로드 #842) — `/outside` 응답의 `link` 가 있으면 그 글자 그대로 쓴다(없으면 구버전 PC 폴백 조합).
+    private var shareLink: String {
+        let link = session.outsideControlLink
+        if !link.isEmpty { return link }
+        let addr = session.outsideControlAddress
+        let code = session.outsideControlCode
+        guard !addr.isEmpty, !code.isEmpty else { return addr }
+        if addr.contains("#") { return addr }
+        let base = addr.hasSuffix("/") ? String(addr.dropLast()) : addr
+        return "\(base)/#dc=1&c=\(code)"
+    }
+
+    var body: some View {
+        CompactCard(title: "밖에서 쓰기", systemImage: "globe", summary: summary, expanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+        }
+        .onReceive(ticker) { date in now = date }
+        .onReceive(slowTicker) { _ in
+            // v0.3.10 · 클로드 #846-3 — 펴 둔 동안만 10초마다 새로고침(다른 기기가 코드를 쓰면 QR·코드가 바로 갱신된다).
+            guard expanded, phase == "open", !isOutsideConnection, !session.outsideControlBusy else { return }
+            session.refreshOutsideState()
+        }
+        .onAppear { refreshQR() }
+        .onChange(of: expanded) { open in
+            if open {
+                refreshQR()
+                session.refreshOutsideState(quiet: false)
+            }
+        }
+        .onChange(of: phase) { newPhase in
+            if expanded && newPhase == "open" { session.refreshOutsideState() }
+            refreshQR()
+        }
+        .onChange(of: shareLink) { _ in refreshQR() }
+        .alert("밖 주소 닫기", isPresented: $showOutsideCloseConfirm) {
+            Button("닫기", role: .destructive) { session.closeOutside() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 앱은 밖 주소로 연결돼 있어요. 닫으면 이 연결도 끊기고, PC에서 새 주소를 열어야 다시 들어올 수 있어요.")
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if phase == "opening" {
+            HStack(alignment: .top, spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(session.outsideControlStep.isEmpty
+                     ? "밖 주소를 여는 중… (터널 연결을 확인하고 있어요 · 2~3분 걸려요)"
+                     : session.outsideControlStep)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let note = session.outsideControlNote, !note.isEmpty {
+                errorRow(note)
+            }
+            if !isOutsideConnection {
+                closeButton(title: "여기서 그만두기")
+            }
+        } else if phase == "open" {
+            openContent
+        } else {
+            offContent
+        }
+
+        if !session.outsideControlHint.isEmpty && !noteShownInContent {
+            Text(session.outsideControlHint)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if phase != "opening", let note = session.outsideControlNote, !note.isEmpty {
+            // v0.3.7 — /state.door.why 와 같은 문구면 두 번 보여 주지 않는다.
+            let whyText = session.outsideControlWhy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !(!whyText.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == whyText) {
+                errorRow(note)
+            }
+        }
+    }
+
+    /// v0.3.10 — 본문의 주소/코드 자리에 `note` 안내를 대신 보여 주고 있어 아래 줄에 또 쓰지 않는다.
+    private var noteShownInContent: Bool {
+        guard !isOutsideConnection, phase == "open", !session.outsideControlHint.isEmpty else { return false }
+        if session.outsideControlAddress.isEmpty { return true }
+        return session.outsideControlCode.isEmpty && !session.outsideControlUsed
+    }
+
+    /// v0.3.10 · 클로드 #846-2 — 도는 스피너 대신 PC 가 준 `note` 문구만 보여 준다(집 와이파이가 아닌데 집 주소로 붙은 앱).
+    private func noteOnlyRow(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: 꺼짐
+
+    @ViewBuilder
+    private var offContent: some View {
+        if isOutsideConnection {
+            Text("밖에서 쓰기가 꺼져 있어요.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("PC 덕캐스트를 잠깐 밖(LTE·다른 와이파이)에서도 열 수 있게 임시 주소를 만들어요. 집 안 와이파이의 앱에서만 열고 새 코드를 받을 수 있고, 들어올 때는 8자리 코드와 PC 화면 PIN 이 있어야 해요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                ForEach(OutsideCard.durations, id: \.self) { minutes in
+                    Button {
+                        session.openOutside(minutes: minutes)
+                    } label: {
+                        Text(OutsideCard.durationLabel(minutes))
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!session.outsideControlCan || session.outsideControlBusy)
+                    .opacity(session.outsideControlCan ? 1 : 0.45)
+                    .accessibilityLabel("밖에서 쓰기 \(OutsideCard.durationLabel(minutes)) 동안 켜기")
+                }
+            }
+            if !session.outsideControlCan {
+                // v0.3.7 · PC v0.10.5 (규격 가) — /state.door.why 로 can 이 false 인 까닭을 버튼 바로 아래에 즉시 보여 준다.
+                let whyText = session.outsideControlWhy.trimmingCharacters(in: .whitespacesAndNewlines)
+                // v0.3.6 · #812 — PC 가 d=state 의 error 로 까닭을 주면 그 문구만 보여 주고, 기본 안내는 error 가 없을 때만 띄운다.
+                let errorText = (session.outsideControlNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !whyText.isEmpty {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "hourglass")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(whyText)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                } else if errorText.isEmpty {
+                    Text("지금은 PC에서 열 수 없어요. PC 덕캐스트 화면이 잠겨 있거나 송출이 꺼져 있을 수 있어요.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if session.outsideControlBusy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("여는 중…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    // MARK: 켜짐
+
+    @ViewBuilder
+    private var openContent: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "timer")
+                .foregroundStyle(.orange)
+            Text("남은 시간 \(ConnectionCard.clock(remaining))")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.orange)
+            if session.outsideControlMost > 0 {
+                Text("(최대 \(max(1, session.outsideControlMost / 60))분)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                session.refreshOutsideState(quiet: false)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("밖에서 쓰기 상태 새로고침")
+        }
+
+        if !isOutsideConnection {
+            if session.outsideControlAddress.isEmpty {
+                // 주소를 아직 못 받았을 때만 잠깐 도는 표시를 보여 준다.
+                // v0.3.10 · 클로드 #846-2 — PC 가 note 를 주면(집 와이파이가 아닌데 집 주소로 붙은 앱) 스피너 대신 그 문구만.
+                if !session.outsideControlHint.isEmpty {
+                    noteOnlyRow(session.outsideControlHint)
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("주소를 받아오는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                // v0.3.9 — 주소·코드가 오면 아이패드 카드 안에 바로 QR·주소·8자리 코드를 보여 준다.
+                // v0.3.9 · PC v0.10.7 (클로드 #842) — 코드는 1회용이라 쓴 뒤엔 PC 가 `code: ""`, `used: true` 를 준다.
+                //   그때는 주소만 그대로 두고 코드 자리에 "이미 썼어요" + [새 코드] 만 보여 준다(무한 "받아오는 중…" 금지).
+                if let image = qrImage {
+                    qrView(image)
+                }
+                addressRow
+                if !session.outsideControlCode.isEmpty {
+                    codeRow
+                    Button {
+                        UIPasteboard.general.string = shareLink
+                        session.showNotice("밖 주소+코드를 복사했어요")
+                    } label: {
+                        Label("주소+코드 한 번에 복사", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(shareLink.isEmpty)
+                } else if session.outsideControlUsed {
+                    usedCodeRow
+                } else if !session.outsideControlHint.isEmpty {
+                    // v0.3.10 · 클로드 #846-2 — PC 가 note 를 주면 도는 스피너 대신 그 문구만 보여 준다(무한 스피너 방지).
+                    noteOnlyRow(session.outsideControlHint)
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("코드를 받아오는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                if !session.outsideControlUsed { newCodeButton }
+                closeButton(title: "밖에서 쓰기 끄기")
+            }
+        } else {
+            Text("PC 화면과 글자는 클라우드플레어 서버를 거쳐요. 데이터는 1080p 30fps 한 시간에 1.7GB쯤(720p 0.75GB) 들어요.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            closeButton(title: "밖에서 쓰기 끄기")
+        }
+    }
+
+    /// v0.3.9 — 코드를 이미 쓴 상태(`used == true`): 코드 자리에 "이미 썼어요" 와 [새 코드] 버튼만.
+    private var usedCodeRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("코드")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("이미 썼어요")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(.orange)
+            }
+            Spacer(minLength: 0)
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.orange)
+            .controlSize(.small)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+    }
+
+    @ViewBuilder
+    private var newCodeButton: some View {
+        if session.outsideControlUsed {
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.orange)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        } else {
+            Button {
+                session.requestNewOutsideCode()
+            } label: {
+                Label("새 코드", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.outsideControlBusy || !session.outsideControlCan)
+        }
+    }
+
+    private func closeButton(title: String) -> some View {
+        Button(role: .destructive) {
+            if isOutsideConnection {
+                showOutsideCloseConfirm = true
+            } else {
+                session.closeOutside()
+            }
+        } label: {
+            Label(title, systemImage: "xmark.circle")
+                .font(.footnote.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.bordered)
+        .tint(.red)
+        .disabled(session.outsideControlBusy)
+    }
+
+    /// v0.3.9 — 주소+코드(또는 PC 가 준 `link`)가 바뀔 때만 QR 그림을 새로 만든다.
+    private func refreshQR() {
+        let hasTarget = !session.outsideControlAddress.isEmpty
+            && (!session.outsideControlLink.isEmpty || !session.outsideControlCode.isEmpty)
+        guard hasTarget else {
+            if qrImage != nil { qrImage = nil }
+            return
+        }
+        qrImage = QRCodeView.makeImage(shareLink)
+    }
+
+    private func qrView(_ image: UIImage) -> some View {
+        VStack(spacing: 4) {
+            Image(uiImage: image)
+                .interpolation(.none)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 132, height: 132)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+            Text("밖에서 아이패드로 찍으면 주소와 코드가 들어가요")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel("밖에서 쓰기 QR 코드")
+    }
+
+    private var addressRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("주소")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(session.outsideControlAddress)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            Button {
+                UIPasteboard.general.string = session.outsideControlAddress
+                session.showNotice("밖 주소를 복사했어요")
+            } label: {
+                Label("복사", systemImage: "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+    }
+
+    private var codeRow: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("코드")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(session.outsideControlCode)
+                    .font(.system(.footnote, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.primary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                UIPasteboard.general.string = session.outsideControlCode
+                session.showNotice("코드를 복사했어요")
+            } label: {
+                Label("복사", systemImage: "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+    }
+
+    private func errorRow(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// v0.3.9 — `CoreImage.CIQRCodeGenerator` 로 만든 QR 그림(`밖에서 쓰기` 카드 안 표시용).
+/// 주소+코드(`https://주소#dc=1&c=코드8자`)를 그대로 담는다.
+struct QRCodeView {
+    private static let context = CIContext(options: nil)
+
+    static func makeImage(_ text: String) -> UIImage? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        // 작은 모듈을 12배로 키워 만들고 화면에서는 `.interpolation(.none)` 으로 또렷하게 그린다.
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}

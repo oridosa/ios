@@ -14,9 +14,17 @@ enum DuckCastAPIError: LocalizedError {
     case outsideClosed(String)
     /// v0.3.6 · #803 — 밖 주소의 호스트를 찾지 못했다(DNS). 주소가 닫히면 Cloudflare 가 530 이나 '없는 주소'를 준다.
     case hostNotFound(String)
+    /// v0.3.13 · PC v0.10.12 — 지금 PC 판이 낮아 이 기능(현재 주소·프라이버시)을 쓸 수 없다(404).
+    case featureNeedsUpdate(String)
+    /// v0.3.13 — PC 가 안내 문구만 돌려줬을 때(그대로 보여 준다).
+    case message(String)
 
     var errorDescription: String? {
         switch self {
+        case .featureNeedsUpdate(let version):
+            return "PC 덕캐스트를 v\(version)로 업데이트하면 쓸 수 있어요"
+        case .message(let text):
+            return text
         case .badURL:
             return "주소를 만들지 못했어요."
         case .pinIncorrect:
@@ -129,7 +137,9 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.12"
+    static let appVersion = "0.3.13"
+    /// v0.3.13 — `현재 주소`·`프라이버시`가 들어간 PC 덕캐스트 판.
+    static let currentURLMinVersion = "0.10.12"
 
     // MARK: - v0.3.8 — 공용 URLSession (요청마다 새 세션을 만들지 않는다)
     /// v0.3.7 까지는 요청마다 `URLSession(configuration: .ephemeral)` 을 새로 만들고 `finishTasksAndInvalidate()` 했다.
@@ -766,6 +776,158 @@ enum DuckCastAPI {
             if message.count > 300 { message = String(message.prefix(300)) }
         }
         throw ScreenPlaylistError.http(http.statusCode, message)
+    }
+
+    // MARK: - 현재 주소 · 프라이버시 (PC v0.10.12, v0.3.13)
+
+    /// `GET /api/current_url` 응답 — PC 브라우저의 지금 주소(PC v0.10.12 · 셋톡 #883 확정 규격 가).
+    /// 성공: `{"ok":true,"url":"https://..","title":"..","browser":"크롬","video":true,"secret":false}`
+    /// 실패(HTTP 200): `{"ok":false,"reason":"no_browser","error":"사람에게 보일 글"}` → `error` 를 그대로 보여 준다.
+    struct CurrentURLResult {
+        let url: String
+        let title: String
+        let browser: String
+        let video: Bool
+        /// `secret == true` 면 로그인 열쇠가 든 주소일 수 있어 원문을 그대로 보여 주지 않는다.
+        let secret: Bool
+    }
+
+    /// v0.3.13 · PC v0.10.12 — `GET /api/current_url`: PC 에서 보고 있는 브라우저의 현재 주소를 읽는다.
+    /// 404 면 `.featureNeedsUpdate("0.10.12")` → “PC 덕캐스트를 v0.10.12로 업데이트하면 쓸 수 있어요”.
+    static func currentURL(connection: DuckConnection, token: String?) async throws -> CurrentURLResult {
+        guard let url = connection.httpURL(path: "/api/current_url", includePin: token == nil) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+
+        let session = DuckCastAPI.sharedSession
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DuckCastAPIError.network("응답이 없어요.")
+            }
+            if http.statusCode == 404 {
+                throw DuckCastAPIError.featureNeedsUpdate(currentURLMinVersion)
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.http(401, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 503 {
+                throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DuckCastAPIError.http(http.statusCode, "")
+            }
+            if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                if let ok = json["ok"] as? Bool, !ok {
+                    // 확정 규격 가 — HTTP 200 이어도 `ok == false` 면 `error` 를 그대로 사람에게 보여 준다.
+                    let text = (json["error"] as? String) ?? (json["message"] as? String)
+                        ?? (json["note"] as? String) ?? ""
+                    throw DuckCastAPIError.message(text.isEmpty ? "PC 브라우저의 현재 주소를 읽지 못했어요." : text)
+                }
+                let urlText = (json["url"] as? String) ?? (json["current_url"] as? String)
+                    ?? (json["address"] as? String) ?? (json["link"] as? String) ?? ""
+                let cleaned = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = (json["title"] as? String) ?? ""
+                let browser = (json["browser"] as? String) ?? ""
+                let video = (json["video"] as? Bool) ?? false
+                let secret = (json["secret"] as? Bool) ?? false
+                let note = (json["note"] as? String) ?? ""
+                if cleaned.isEmpty {
+                    let text = (json["error"] as? String) ?? ""
+                    throw DuckCastAPIError.message(text.isEmpty ? (note.isEmpty ? "PC 브라우저의 현재 주소를 읽지 못했어요." : note) : text)
+                }
+                return CurrentURLResult(url: cleaned, title: title, browser: browser, video: video, secret: secret)
+            }
+            let text = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = text.lowercased()
+            if (lower.hasPrefix("http://") || lower.hasPrefix("https://")) && !text.contains("\n") {
+                return CurrentURLResult(url: text, title: "", browser: "", video: false, secret: false)
+            }
+            throw DuckCastAPIError.message(text.isEmpty ? "PC 브라우저의 현재 주소를 읽지 못했어요." : String(text.prefix(200)))
+        } catch let error as DuckCastAPIError {
+            throw error
+        } catch {
+            throw DuckCastAPI.networkError(error)
+        }
+    }
+
+    /// v0.3.13 · PC v0.10.12 — `POST /privacy` (`on=1` / `on=0`): PC 모니터 프라이버시 검은 가림막을 켜고 끈다.
+    /// (기존 모니터 밝기 `/bright` 와 별개 독립 기능.) PC 가 아직 v0.10.11 이라 404 면 `.featureNeedsUpdate("0.10.12")`.
+    static func privacy(connection: DuckConnection, token: String?, on: Bool) async throws -> [String: Any] {
+        guard let url = connection.httpURL(path: "/privacy", includePin: token == nil) else {
+            throw DuckCastAPIError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        DuckCastAPI.applyCommonHeaders(to: &request)
+        if let token = token, !token.isEmpty {
+            request.setValue("duckcast_pin=\(token)", forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = "on=\(on ? "1" : "0")".data(using: .utf8)
+
+        let session = DuckCastAPI.sharedSession
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DuckCastAPIError.network("응답이 없어요.")
+            }
+            if http.statusCode == 404 {
+                throw DuckCastAPIError.featureNeedsUpdate(currentURLMinVersion)
+            }
+            if http.statusCode == 401 {
+                if connection.isOutside {
+                    throw DuckCastAPIError.outsideClosed("밖 주소가 만료됐어요. PC에서 새 주소를 열어 QR을 다시 찍어 주세요.")
+                }
+                throw DuckCastAPIError.http(401, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 403 {
+                if let denied = parseDenied(data), denied.reason != "pin" {
+                    throw DuckCastAPIError.denied(denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
+            }
+            if http.statusCode == 409 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("full", "")
+            }
+            if http.statusCode == 503 {
+                throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DuckCastAPIError.http(http.statusCode, "")
+            }
+            if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return json
+            }
+            return ["ok": true, "privacy": on]
+        } catch let error as DuckCastAPIError {
+            throw error
+        } catch {
+            throw DuckCastAPI.networkError(error)
+        }
     }
 
     static func formBody(_ form: [String: String]) -> String {
