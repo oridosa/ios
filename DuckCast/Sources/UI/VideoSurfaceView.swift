@@ -46,6 +46,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var doubleTapRecognizer: UITapGestureRecognizer!
     private var longPressRecognizer: UILongPressGestureRecognizer!
     private var panRecognizer: UIPanGestureRecognizer!
+    /// v0.3.13 빌드 24 — 블루투스 마우스(간접 포인터) 왼쪽 단추 클릭-드래그 전용. 즉시 PC 드래그로 보낸다.
+    private var pointerDragRecognizer: UIPanGestureRecognizer!
     private var pinchRecognizer: UIPinchGestureRecognizer!
     // 마우스 패드 모드 제스처
     private var padPanRecognizer: UIPanGestureRecognizer!
@@ -69,6 +71,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     /// 마우스 패드 감도 — 화면 폭만큼 밀면 커서가 그 1.5배쯤 움직인다.
     private let padGain: CGFloat = 1.5
     private var scrollAccumulator = CGPoint.zero
+    /// v0.3.13 빌드 24 — 마지막 휠 이동의 부호 규약(손가락 자연 스크롤 `true` = `-delta`, 물리 마우스 휠 `false` = `+delta`)과 배율.
+    /// 손을 뗄 때 남은 이동량(`flushScrollRemainder`)도 같은 규약으로 보내야 해서 기억해 둔다.
+    private var scrollInvert = true
+    private var scrollScaleUsed = WheelTuning.fingerScale
     /// v0.3.13 — 휠 스크롤을 너무 자주(WS 홍수) 보내지 않도록 마지막 발송 시각.
     private var lastWheelSentAt: CFTimeInterval = 0
 
@@ -94,6 +100,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     // 방금 드래그를 마쳐서 탭을 무시할 시각
     private var lastDragEnd = Date.distantPast
     private var padDragging = false
+    /// v0.3.13 빌드 24 — 간접 포인터 클릭-드래그가 실제로 dragDown 을 보냈는지.
+    private var pointerDragging = false
 
     // 확대(핀치 줌)
     private var zoomScale: CGFloat = 1.0
@@ -358,6 +366,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         tapRecognizer.isEnabled = !on
         longPressRecognizer.isEnabled = !on
         panRecognizer.isEnabled = !on
+        // 마우스 패드 모드에서는 간접 포인터 드래그도 패드 끌기(가상 커서 이동)가 맡는다.
+        pointerDragRecognizer.isEnabled = !on
         pinchRecognizer.isEnabled = !on
         doubleTapRecognizer.isEnabled = !on && zoomScale > 1.0001
         padPanRecognizer.isEnabled = on
@@ -375,7 +385,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
 
     private func cancelActiveGestures() {
         let all: [UIGestureRecognizer?] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer, panRecognizer,
-                                           pinchRecognizer, padPanRecognizer, padLongPressRecognizer,
+                                           pointerDragRecognizer, pinchRecognizer, padPanRecognizer, padLongPressRecognizer,
                                            padTapRecognizer, padTwoFingerTapRecognizer, padTwoFingerPanRecognizer,
                                            secondaryTapRecognizer, tertiaryTapRecognizer]
         pinching = false
@@ -408,6 +418,15 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         panRecognizer.maximumNumberOfTouches = 2
         // v0.3.4 · PC v0.10.3 (#767) — 블루투스 마우스 휠·트랙패드 두 손가락 스크롤을 받는다.
         panRecognizer.allowedScrollTypesMask = .all
+
+        // v0.3.13 빌드 24 — 블루투스 마우스(간접 포인터) 왼쪽 단추 클릭-드래그 전용.
+        // 휠 스크롤(터치 없음)은 받지 않고(`allowedScrollTypesMask = []`), 간접 포인터 터치만 받는다.
+        pointerDragRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePointerDrag(_:)))
+        pointerDragRecognizer.minimumNumberOfTouches = 1
+        pointerDragRecognizer.maximumNumberOfTouches = 1
+        pointerDragRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        pointerDragRecognizer.allowedScrollTypesMask = []
+        pointerDragRecognizer.buttonMaskRequired = .primary
 
         pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinchRecognizer.delegate = self
@@ -454,7 +473,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(tertiaryTapRecognizer)
 
         let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer,
-                                                        panRecognizer, pinchRecognizer]
+                                                        panRecognizer, pointerDragRecognizer, pinchRecognizer]
         for recognizer in directRecognizers {
             recognizer.cancelsTouchesInView = false
             recognizer.delegate = self
@@ -492,6 +511,21 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         return false
+    }
+
+    /// v0.3.13 빌드 24 — 블루투스 마우스(간접 포인터) 클릭-드래그는 `pointerDragRecognizer` 만 즉시 받는다.
+    /// `panRecognizer`·길게 누르기는 터치 없는 물리 휠 스크롤(scrollDriven)과 손가락 터치는 그대로 받되,
+    /// 간접 포인터 클릭-드래그를 스크롤로 삼키지 않는다.
+    /// (`panRecognizer.allowedTouchTypes` 를 `.direct` 로 막으면 터치 없는 휠 이벤트까지 못 받을 수 있어 delegate 로 구분한다.)
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let isPointer = touch.type == .indirectPointer
+        if gestureRecognizer === pointerDragRecognizer {
+            return isPointer
+        }
+        if gestureRecognizer === panRecognizer || gestureRecognizer === longPressRecognizer {
+            return !isPointer
+        }
+        return true
     }
 
     func setFitMode(_ mode: VideoFitMode) {
@@ -748,6 +782,41 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// v0.3.13 빌드 24 — 블루투스 마우스(또는 트랙패드) 왼쪽 단추 클릭-드래그.
+    /// 예전에는 간접 포인터 드래그가 `panRecognizer` 로 들어가 휠 스크롤로 처리됐다(스크롤바를 잡고 끌면 반대로 움직임).
+    /// 0.35초를 기다리지 않고 누른 채 끄는 즉시 PC 왼쪽 단추를 누른 채(dragDown) 좌표를 따라가고, 떼면 dragUp 을 보낸다.
+    @objc private func handlePointerDrag(_ recognizer: UIPanGestureRecognizer) {
+        guard let session = session else { return }
+        let point = recognizer.location(in: self)
+        let (x, y) = normalized(point)
+        switch recognizer.state {
+        case .began:
+            session.noteUserInteraction()
+            pointerDragging = false
+            if session.controlEnabled && session.pcState.controlAllowed {
+                pointerDragging = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                session.dragDown(x: x, y: y)
+            } else if !session.controlEnabled {
+                session.showNotice("제어 모드를 켜면 눌러서 조종할 수 있어요.")
+            } else {
+                session.showNotice(session.controlHint())
+            }
+        case .changed:
+            if pointerDragging {
+                session.pointerMove(x: x, y: y)
+            }
+        case .ended, .cancelled, .failed:
+            lastDragEnd = Date()
+            if pointerDragging {
+                pointerDragging = false
+                session.dragUp(x: x, y: y)
+            }
+        default:
+            break
+        }
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard session != nil else { return }
         let dragActive = longPressRecognizer.state == .began || longPressRecognizer.state == .changed
@@ -780,10 +849,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             } else if scrollDriven {
                 // v0.3.4 (#7) — 블루투스 마우스 휠·트랙패드 스크롤은 잘게(`fine`) 보낸다.
                 // v0.3.13 — 1pt→3단위로 올려 촥촥 돌아가게.
+                // v0.3.13 빌드 24 — 물리 마우스 휠은 이동량 부호가 손가락과 반대라 부호를 뒤집지 않는다(`invert: false`).
                 let translation = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
                 scrollWheel(delta: translation, threshold: WheelTuning.scrollThreshold,
-                            scale: WheelTuning.scrollScale, fine: true)
+                            scale: WheelTuning.scrollScale, fine: true, invert: false)
             } else {
                 // 한 손가락 스와이프(또는 확대 전 두 손가락 끌기) → PC 휠 스크롤.
                 let translation = recognizer.translation(in: self)
@@ -933,8 +1003,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             scrollAccumulator = .zero
         case .changed:
             if scrollDriven {
+                // v0.3.13 빌드 24 — 물리 마우스 휠은 부호를 뒤집지 않는다(`invert: false`).
                 scrollWheel(delta: recognizer.translation(in: self), threshold: WheelTuning.scrollThreshold,
-                            scale: WheelTuning.scrollScale, fine: true)
+                            scale: WheelTuning.scrollScale, fine: true, invert: false)
             } else {
                 scrollWheel(delta: recognizer.translation(in: self), threshold: WheelTuning.padTwoFingerThreshold,
                             scale: WheelTuning.padTwoFingerScale, fine: true)
@@ -948,9 +1019,14 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// 두 손가락(또는 직접 터치 한 손가락) 끌기 → 휠 스크롤(위로 밀면 아래로 스크롤).
-    private func scrollWheel(delta: CGPoint, threshold: CGFloat, scale: Double, fine: Bool = false) {
+    /// v0.3.13 빌드 24 — `invert`: 손가락 터치 스와이프(자연 스크롤)는 `true`(`-delta`), 블루투스 마우스 휠은 `false`(`+delta`).
+    /// PC `control.py` `wheel()` 은 받은 `dy` 가 양수면 아래로 스크롤한다(브라우저 `deltaY` 규약 · 윈도우 휠은 `-steps`).
+    /// 물리 휠은 `UIPanGestureRecognizer` 이동량의 부호가 손가락과 반대라 부호를 뒤집지 않고 그대로 보내야 방향이 맞는다.
+    private func scrollWheel(delta: CGPoint, threshold: CGFloat, scale: Double, fine: Bool = false, invert: Bool = true) {
         guard let session = session else { return }
         session.noteUserInteraction()
+        scrollInvert = invert
+        scrollScaleUsed = scale
         scrollAccumulator.x += delta.x
         scrollAccumulator.y += delta.y
         guard abs(scrollAccumulator.y) >= threshold || abs(scrollAccumulator.x) >= threshold else { return }
@@ -958,8 +1034,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         let now = CACurrentMediaTime()
         if now - lastWheelSentAt < WheelTuning.minInterval, lastWheelSentAt > 0 { return }
         lastWheelSentAt = now
-        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-scrollAccumulator.y) * scale))
-        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-scrollAccumulator.x) * scale))
+        let direction: Double = invert ? -1 : 1
+        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(scrollAccumulator.y) * scale * direction))
+        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(scrollAccumulator.x) * scale * direction))
         session.wheel(dx: dx, dy: dy, fine: fine)
         scrollAccumulator = .zero
     }
@@ -972,9 +1049,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         scrollAccumulator = .zero
         guard abs(dxRaw) > 0.01 || abs(dyRaw) > 0.01 else { return }
         guard session.controlEnabled, session.status.isConnected, session.pcState.controlAllowed else { return }
-        let scale = WheelTuning.fingerScale
-        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-dyRaw) * scale))
-        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(-dxRaw) * scale))
+        let scale = scrollScaleUsed
+        let direction: Double = scrollInvert ? -1 : 1
+        let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(dyRaw) * scale * direction))
+        let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(dxRaw) * scale * direction))
         if abs(dy) < 1 && abs(dx) < 1 { return }
         session.wheel(dx: dx, dy: dy, fine: true)
     }

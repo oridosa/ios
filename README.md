@@ -7,12 +7,16 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 23) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.13 (빌드 24) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.13)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.13 빌드 24 (물리 마우스 휠 방향 · 블루투스 마우스 클릭-드래그 즉시 PC 드래그 — 2027-01-01)**:
+  - **물리 마우스 휠 방향 수정**: `scrollWheel` 에 `invert` 를 두어, 물리 마우스 휠·트랙패드 스크롤(`scrollDriven == true`, `numberOfTouches == 0`)은 부호를 뒤집지 않고(`+delta`) 보낸다. 손가락 터치 스와이프(자연 스크롤)는 기존 `-delta` 유지. 남은 이동량(`flushScrollRemainder`)도 마지막 `invert`·배율을 기억해 같은 규약으로 보낸다. PC `control.py` `wheel()` 은 받은 `dy` 양수 = 아래로 스크롤(브라우저 `deltaY` 규약 · 윈도우 휠은 `-steps`)이라 휠을 아래로 굴리면 PC 도 아래로 스크롤된다.
+  - **블루투스 마우스 클릭-드래그 즉시 PC 드래그**: `pointerDragRecognizer`(`allowedTouchTypes = [.indirectPointer]`, `minimum/maximumNumberOfTouches = 1`, `allowedScrollTypesMask = []`, `buttonMaskRequired = .primary`)를 추가해 간접 포인터 왼쪽 단추 클릭-드래그를 즉시 `dragDown → pointerMove → dragUp` 으로 보낸다(0.35초 길게 누르기 기다림 없음 · 손가락 길게 누르기는 그대로). `gestureRecognizer(_:shouldReceive:)` 로 간접 포인터 터치는 `pointerDragRecognizer` 만, `panRecognizer`·`longPressRecognizer` 는 받지 않게 해 휠 스크롤(터치 없음)은 `panRecognizer` 가 계속 받는다. 제어 꺼짐·허락 안 됨이면 안내 토스트만 띄우고 명령을 보내지 않는다. 마우스 패드 모드에서는 이 인식기를 끄고 기존 패드 끌기(가상 커서)가 맡는다.
+  - 버전 `0.3.13` (빌드 `24`).
 - **v0.3.13 빌드 23 (2번 미니멀 엣지 바 개편 · 상·하단 커스텀 단축모음 바 · 반투명 오버레이 도구창 6장 · `현재 주소`/`프라이버시` 연동 · 휠 스크롤 반응성 — 2027-01-01)**:
   - **2번 미니멀 엣지 바(다크 모노크롬)**: 순수 다크 모노크롬(옵시디언 블랙 `DuckTheme`) + 파란색(`Color.accentColor`) 활성 포인트 + 얇은 헤어라인 보더. 오리 마스코트·노란색 포인트는 넣지 않았다. 상단 바 왼쪽 `≡` 메뉴·상태(`● 56fps · 즉각`), 가운데 `DuckCast v0.3.13`, 오른쪽 커스텀 단축 버튼 + 도구창 토글 아이콘. 하단 바는 3그룹(탐색 / 탭 / 조작) 커스텀 단축 버튼 + `편집`.
   - **PC 화면 100% 가로 폭 유지 + 오른쪽 반투명 오버레이 도구창**: 도구창을 열어도 영상 레이아웃을 줄이거나 밀지 않고(예전 `HStack` 분할 제거), 영상 영역 오른쪽에 `.ultraThinMaterial` + 어두운 틴트의 둥근 반투명 패널로 겹쳐 띄운다. 바깥 여백/테두리 탭으로 접는 기존 UX 유지.
