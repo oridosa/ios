@@ -22,6 +22,9 @@ struct OutsideCard: View {
     @State private var chatDraft = ""
     /// v0.3.14 빌드 31 — 한 줄 대화 입력칸 포커스(Enter 로 보낸 뒤에도 유지).
     @FocusState private var chatFocused: Bool
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 내 기기(`me == true`) 줄의 [끊기] 확인 알림.
+    @State private var showSelfKickConfirm = false
+    @State private var selfKickTarget: PCConnectedDevice? = nil
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     /// v0.3.10 · 클로드 #846-3 — 카드를 펴 둔 동안만 10초마다 상태를 새로 받는다(다른 기기가 코드를 썼을 때 QR/코드 갱신).
     private let slowTicker = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -65,6 +68,17 @@ struct OutsideCard: View {
         CompactCard(title: "외부 연결", systemImage: "globe", summary: summary, expanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
                 content
+            }
+            // v0.3.15 빌드 32 · PC v0.10.15 — 내 기기(me == true)를 내가 끊을 때는 한 번 묻는다(끊으면 바로 이 연결이 닫힌다).
+            // (바깥 체인의 [밖 주소 닫기] 알림과 다른 뷰에 붙여 두 알림이 함께 동작하게 한다.)
+            .alert("이 기기를 끊을까요?", isPresented: $showSelfKickConfirm) {
+                Button("끊기", role: .destructive) {
+                    if let target = selfKickTarget { session.changeDevice(target, action: "kick") }
+                    selfKickTarget = nil
+                }
+                Button("취소", role: .cancel) { selfKickTarget = nil }
+            } message: {
+                Text("지금 보고 있는 이 기기의 연결을 PC에서 끊어요. 끊으면 PC에서 새 코드를 받아야 다시 들어올 수 있어요.")
             }
         }
         .onReceive(ticker) { date in now = date }
@@ -129,6 +143,10 @@ struct OutsideCard: View {
             if !(!whyText.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == whyText) {
                 errorRow(note)
             }
+        }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 허용 작업 상태(켜기는 PC 에서만, 앱은 상태와 [끄기]만).
+        if session.pcState.hasDoorJobs && session.pcState.doorJobs.on {
+            jobsSection(session.pcState.doorJobs)
         }
         // v0.3.14 빌드 31 · PC v0.10.15 — 지금 외부 연결로 들어와 있는 기기 목록(종류 · 연결 시각 · 조종 여부).
         if let info = deviceInfo {
@@ -335,48 +353,153 @@ struct OutsideCard: View {
         let timeText = device.connectedText.isEmpty
             ? (device.connectedAt > 0 ? OutsideCard.clockTime(device.connectedAt) : "")
             : device.connectedText
-        return HStack(spacing: 5) {
-            Text(device.kindLabel.isEmpty ? "기기" : device.kindLabel)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(DuckTheme.text)
-                .fixedSize()
-            if !device.displayName.isEmpty && device.displayName != device.kindLabel {
-                Text(device.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(DuckTheme.text3)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            if !timeText.isEmpty {
-                Text("· \(timeText)")
-                    .font(.caption)
-                    .foregroundStyle(DuckTheme.text2)
+        let busy = session.deviceActionBusyId == device.id
+        // v0.3.15 빌드 32 — 밖에서 들어온 앱은 지금 조종 중인 기기만 내릴 수 있다(올리기·재개는 집 안 앱·PC 전용).
+        let canAct = !isOutsideConnection || device.using
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Text(device.kindLabel.isEmpty ? "기기" : device.kindLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuckTheme.text)
                     .fixedSize()
-            }
-            Spacer(minLength: 0)
-            if device.paused {
-                Text("일시정지")
+                if !device.displayName.isEmpty && device.displayName != device.kindLabel {
+                    Text(device.displayName)
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if !timeText.isEmpty {
+                    Text("· \(timeText)")
+                        .font(.caption)
+                        .foregroundStyle(DuckTheme.text2)
+                        .fixedSize()
+                }
+                if device.isMe {
+                    Text("나")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(DuckTheme.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(DuckTheme.green.opacity(0.18)))
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
+                let badge = OutsideCard.deviceStatusBadge(device)
+                Text(badge.text)
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(badge.color)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
-                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                    .background(Capsule().fill(badge.color.opacity(0.18)))
                     .fixedSize()
             }
-            if device.controlling {
-                Text("조종 중")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.20)))
-                    .fixedSize()
+            if canAct {
+                HStack(spacing: 5) {
+                    if device.paused {
+                        // 일시정지됨 — [재개]는 집 안 앱·PC 에서만(밖이면 home_only).
+                        if !isOutsideConnection {
+                            deviceActionButton("재개", disabled: busy) { session.changeDevice(device, action: "resume") }
+                        }
+                    } else {
+                        if device.controlling {
+                            deviceActionButton("보기만", disabled: busy) { session.changeDevice(device, action: "view") }
+                        } else if !isOutsideConnection {
+                            // 보기만 권한 — [조종 허용]은 집 안 앱·PC 에서만(밖이면 home_only).
+                            deviceActionButton("조종 허용", disabled: busy) { session.changeDevice(device, action: "control") }
+                        }
+                        deviceActionButton("일시정지", disabled: busy) { session.changeDevice(device, action: "pause") }
+                    }
+                    Spacer(minLength: 0)
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    }
+                    deviceActionButton("끊기", tint: .red, disabled: busy) {
+                        requestKick(device)
+                    }
+                }
             }
         }
         .padding(.horizontal, 7)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+    }
+
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 기기 한 줄의 상태 배지.
+    /// `hand` 는 권한, `using` 은 지금 실제로 조종 중인지다 — `조종 중` 은 `using == true` 일 때만 붙는다.
+    static func deviceStatusBadge(_ device: PCConnectedDevice) -> (text: String, color: Color) {
+        if device.paused { return ("일시정지", .orange) }
+        if device.using { return ("조종 중", Color.accentColor) }
+        if device.controlling { return ("조종 가능", DuckTheme.green) }
+        return ("보기만", DuckTheme.text2)
+    }
+
+    /// v0.3.15 빌드 32 — 기기 줄의 작은 동작 단추(보기만·조종 허용·일시정지·재개·끊기).
+    private func deviceActionButton(_ title: String, tint: Color = DuckTheme.text, disabled: Bool = false,
+                                    action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .buttonStyle(.bordered)
+        .tint(tint)
+        .controlSize(.small)
+        .disabled(disabled || session.deviceActionBusyId != nil)
+    }
+
+    /// `me == true` 인 줄(내 기기)의 [끊기]는 한 번 물어본 뒤 끊는다(끊으면 이 연결이 바로 닫힌다).
+    private func requestKick(_ device: PCConnectedDevice) {
+        if device.isMe {
+            selfKickTarget = device
+            showSelfKickConfirm = true
+        } else {
+            session.changeDevice(device, action: "kick")
+        }
+    }
+
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 허용 작업 상태 한 줄(켜짐일 때만) + [끄기] (`POST /outside d=jobs_off`).
+    private func jobsSection(_ jobs: PCDoorJobs) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder.fill")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("허용 작업: \(jobs.folder.isEmpty ? "폴더" : jobs.folder)\(jobs.busy ? " (작업 중)" : "")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuckTheme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("켜기는 PC에서만 할 수 있어요")
+                    .font(.caption2)
+                    .foregroundStyle(DuckTheme.text3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button {
+                session.offAllowedJobs()
+            } label: {
+                if session.jobsBusy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("끄기")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(.orange)
+            .controlSize(.small)
+            .disabled(session.jobsBusy || session.pcPaused)
+            .accessibilityLabel("허용 작업 끄기")
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.07)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.orange.opacity(0.30), lineWidth: 0.8)
+        )
     }
 
     private static let deviceClockFormatter: DateFormatter = {

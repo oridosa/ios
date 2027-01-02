@@ -306,6 +306,8 @@ struct ControlCard: View {
     }
 
     private var summary: String {
+        // v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 보기만(403 view_only)으로 묶어 둔 상태.
+        if session.pcState.viewOnly { return "보기만" }
         if session.controlPending { return "허락 기다리는 중…" }
         if session.controlEnabled { return "제어 켜짐" }
         if session.pcState.controlLocked { return "PC에서 잠김" }
@@ -324,7 +326,9 @@ struct ControlCard: View {
                             .foregroundStyle(DuckTheme.text2)
                     }
                 }
-                if session.pcState.controlLocked {
+                if session.pcState.viewOnly {
+                    hint(DuckCastSession.viewOnlyMessage + " 화면과 한 줄 대화만 볼 수 있어요.", warning: true)
+                } else if session.pcState.controlLocked {
                     hint("PC에서 꺼 두었어요. PC에서 켜 주세요", warning: true)
                 } else if session.pcState.sleeping {
                     hint("PC가 절전모드예요 (PC 화면 어두워짐). 왼쪽 위 메뉴의 [절전 해제]를 누르면 화면이 돌아와요.", warning: true)

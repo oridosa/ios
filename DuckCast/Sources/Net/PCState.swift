@@ -173,6 +173,7 @@ struct PCChatItem: Identifiable, Equatable {
 
 /// v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 로 지금 들어와 있는 기기 한 대(토큰·원문 주소는 없다).
 /// PC `v0.10.15` 규격: `/state.door.devices` 의 `{id, kind, name, since, seen, hand, jobs, state, me}`.
+/// v0.3.15 빌드 32 — **`hand` 는 권한**(`view`/`control`)이고 **`using` 은 지금 실제로 조종 중인지**다.
 struct PCConnectedDevice: Identifiable, Equatable {
     let id: String
     /// `앱` · `웹 검수` · `웹 조종` · `TV` … 사람이 읽는 종류 이름.
@@ -183,10 +184,25 @@ struct PCConnectedDevice: Identifiable, Equatable {
     var connectedAt: Double = 0
     /// PC 가 시각을 이미 글자로 준 경우(`"01:42"`·`"01:42:10"`) 그 글자.
     var connectedText: String = ""
-    /// 지금 이 기기가 PC 를 조종할 수 있는지(`hand == "control"`).
+    /// 조종 **권한**(`hand == "control"`). 지금 조종 중인지는 `using` 이다.
     var controlling: Bool = false
+    /// v0.3.15 빌드 32 — `using`: 지금 이 기기가 실제로 PC 를 조종 중인지(권한과 사용은 다르다).
+    var using: Bool = false
+    /// v0.3.15 빌드 32 — `hand == "view"` — 보기만 권한인지.
+    var viewOnlyHand: Bool = false
     /// 일시정지 상태인지(`state == "paused"`).
     var paused: Bool = false
+    /// v0.3.15 빌드 32 — 이 기기에 허용 작업(`jobs`)이 켜져 있는지.
+    var jobs: Bool = false
+    /// v0.3.15 빌드 32 — `me == true` 면 지금 이 앱이 보고 있는 줄(내 기기).
+    var isMe: Bool = false
+}
+
+/// v0.3.15 빌드 32 · PC v0.10.15 — `/state.door.jobs = {on, folder, busy}` (허용 작업 상태 · 폴더는 이름만).
+struct PCDoorJobs: Equatable {
+    var on: Bool = false
+    var folder: String = ""
+    var busy: Bool = false
 }
 
 /// PC DuckCast `/state` 응답에서 앱이 쓰는 값만 추린 것.
@@ -340,6 +356,25 @@ struct PCState: Equatable {
     var doorCan: Bool = false
     /// v0.3.7 · PC v0.10.5 (규격 가) — `/state.door.why`: `can == false` 인 까닭(예: "PC 에서 연결 프로그램을 받는 중이에요(37%)").
     var doorWhy: String = ""
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 이 기기가 PC 에서 일시정지됐는지(`/state.paused == true`).
+    /// 일시정지 동안 `/state` 는 200 에 `paused: true` 로 오고 나머지 요청은 423 `paused` 다.
+    var paused: Bool = false
+    /// v0.3.15 빌드 32 · PC v0.10.15 — `/state.control.why`: 조종이 안 되는 까닭 글(보기만이면 `보기만` 안내).
+    var controlWhy: String = ""
+    /// v0.3.15 빌드 32 · PC v0.10.15 — `/state.door.jobs`: 허용 작업 상태(폴더 이름만 · 켜기는 PC 에서만).
+    var doorJobs: PCDoorJobs = PCDoorJobs()
+    /// `door.jobs` 칸이 실제로 왔는지(옛 PC 에서는 없다).
+    var hasDoorJobs: Bool = false
+
+    /// v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 **보기만**(`403 view_only`)으로 묶어 두었는지.
+    /// `/state.control.allowed == false` 이고 그 까닭(`control.why`)이 보기만 안내이거나,
+    /// 내 줄(`me == true`)의 권한(`hand`)이 `view` 일 때다. 이때는 조종·재생목록·클립보드·설정이 403 `view_only` 로,
+    /// 화면과 한 줄 대화만 열린다(로그아웃·연결 끊김이 아니다).
+    var viewOnly: Bool {
+        if controlAllowed { return false }
+        if controlWhy.contains("보기만") { return true }
+        return connectedDevices.contains { $0.isMe && $0.viewOnlyHand }
+    }
 
     var hasScreenPlaylistAPI: Bool { apiPlaylists >= 1 }
     var hasClipboardAPI: Bool { apiClipboard >= 1 }
@@ -397,6 +432,8 @@ struct PCState: Equatable {
         if let value = dict["off_reason"] as? String { state.controlOffReason = value }
         if let value = pcIntValue(dict["off_no"]) { state.controlOffNo = value }
         if let value = dict["off_text"] as? String { state.controlOffText = value }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 조종이 안 되는 까닭 글(보기만이면 `보기만` 안내가 온다).
+        if let value = dict["why"] as? String { state.controlWhy = value }
         if let keys = dict["keys"] as? [String] {
             state.controlKeys = keys
         } else if let keys = dict["keys"] as? [Any] {
@@ -555,6 +592,8 @@ struct PCState: Equatable {
         if let duration = pcDoubleValue(root["duration"]) {
             state.duration = duration
         }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 이 기기가 일시정지 상태인지(`/state.paused`).
+        state.paused = root["paused"] as? Bool ?? false
         if let files = pcIntValue(root["files"]) {
             state.filesPort = max(0, files)
         }
@@ -607,6 +646,17 @@ struct PCState: Equatable {
             state.doorCan = door["can"] as? Bool ?? false
             // v0.3.7 · PC v0.10.5 (규격 가) — can 이 false 인 까닭을 /state.door.why 로 즉시 받는다.
             state.doorWhy = (door["why"] as? String) ?? ""
+            // v0.3.15 빌드 32 · PC v0.10.15 — 허용 작업 상태(`door.jobs = {on, folder, busy}` · 폴더는 이름만).
+            if let jobs = door["jobs"] as? [String: Any] {
+                state.doorJobs = parseDoorJobs(jobs)
+                state.hasDoorJobs = true
+            } else {
+                state.doorJobs = PCDoorJobs()
+                state.hasDoorJobs = false
+            }
+        } else {
+            state.doorJobs = PCDoorJobs()
+            state.hasDoorJobs = false
         }
         if let outside = root["outside"] as? [String: Any] {
             state.outsideLeft = max(0, pcIntValue(outside["left"]) ?? 0)
@@ -753,7 +803,20 @@ struct PCState: Equatable {
         return nil
     }
 
-    private static func parseDeviceRows(_ rows: [[String: Any]]) -> [PCConnectedDevice] {
+    /// v0.3.15 빌드 32 — `/state.door.jobs`(또는 `POST /outside d=jobs_off` 답의 `jobs`)를 읽는다.
+    static func parseDoorJobs(_ dict: [String: Any]) -> PCDoorJobs {
+        PCDoorJobs(on: dict["on"] as? Bool ?? false,
+                   folder: dict["folder"] as? String ?? "",
+                   busy: dict["busy"] as? Bool ?? false)
+    }
+
+    /// v0.3.15 빌드 32 — `POST /outside d=device` 답의 `devices` 배열을 읽는다(같은 규격).
+    static func parseConnectedDevices(_ any: Any?) -> [PCConnectedDevice]? {
+        guard let rows = any as? [[String: Any]] else { return nil }
+        return parseDeviceRows(rows)
+    }
+
+    static func parseDeviceRows(_ rows: [[String: Any]]) -> [PCConnectedDevice] {
         var result: [PCConnectedDevice] = []
         for (index, row) in rows.enumerated() {
             let rawId = deviceText(row["id"]) ?? deviceText(row["key"]) ?? deviceText(row["did"]) ?? ""
@@ -775,14 +838,22 @@ struct PCState: Equatable {
                     break
                 }
             }
-            // 조종 여부 — `v0.10.15` 규격 `hand: "control" | "view"` 과 참/거짓 값 모두.
+            // 조종 **권한** — `v0.10.15` 규격 `hand: "control" | "view"` 과 참/거짓 값 모두.
+            let handText = (deviceText(row["hand"]) ?? "").lowercased()
             device.controlling = deviceFlag(row["hand"]) ?? deviceFlag(row["controlling"]) ?? deviceFlag(row["control"])
                 ?? deviceFlag(row["can_control"]) ?? deviceFlag(row["allowed"])
                 ?? deviceFlag(row["has_control"]) ?? deviceFlag(row["joystick"]) ?? deviceFlag(row["controller"]) ?? false
+            if handText == "control" || handText == "hand" || handText == "조종" || handText == "조종 허용" {
+                device.controlling = true
+            }
+            device.viewOnlyHand = ["view", "look", "보기만", "보기"].contains(handText)
+            if device.viewOnlyHand { device.controlling = false }
             let lowerKind = rawKind.lowercased()
             if !device.controlling && ["hand", "control", "web_hand", "web_control", "조종", "웹 조종"].contains(lowerKind) {
                 device.controlling = true
             }
+            // v0.3.15 빌드 32 — `using`: 지금 실제로 조종 중인지(권한 `hand` 와 다르다).
+            device.using = deviceFlag(row["using"]) ?? deviceFlag(row["in_use"]) ?? deviceFlag(row["active"]) ?? false
             // 일시정지 여부 (`v0.10.15` 규격: `state: "on" | "paused"`)
             device.paused = deviceFlag(row["paused"]) ?? deviceFlag(row["pause"]) ?? deviceFlag(row["hold"])
                 ?? deviceFlag(row["frozen"]) ?? false
@@ -790,6 +861,9 @@ struct PCState: Equatable {
                 let status = (deviceText(row["state"]) ?? deviceText(row["status"]) ?? "").lowercased()
                 if ["paused", "pause", "hold", "stopped", "일시정지"].contains(status) { device.paused = true }
             }
+            // v0.3.15 빌드 32 — 허용 작업([작업]) 켜짐 · 내 줄(`me`).
+            device.jobs = deviceFlag(row["jobs"]) ?? false
+            device.isMe = deviceFlag(row["me"]) ?? false
             result.append(device)
         }
         return result

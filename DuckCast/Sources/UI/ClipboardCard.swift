@@ -45,7 +45,13 @@ struct ClipboardCard: View {
                     .disabled(session.clipLoading)
                     .accessibilityLabel("클립보드 새로고침")
                 }
-                if let error = session.clipError, !error.isEmpty {
+                if session.pcState.viewOnly {
+                    // v0.3.15 빌드 32 · PC v0.10.15 — 보기만 모드에서는 클립보드가 403 view_only 로 막혀 있다.
+                    Text("보기만 모드에서는 클립보드를 볼 수 없어요. 화면과 한 줄 대화만 할 수 있어요.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let error = session.clipError, !error.isEmpty {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
@@ -54,25 +60,27 @@ struct ClipboardCard: View {
                         Spacer(minLength: 0)
                     }
                 }
-                if session.clipLoading && !hasAny {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("PC에서 복사한 글을 불러오는 중…")
+                if !session.pcState.viewOnly {
+                    if session.clipLoading && !hasAny {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("PC에서 복사한 글을 불러오는 중…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if !hasAny && !session.clipOn {
+                        Text("PC 덕캐스트에서 'PC에서 복사한 내용을 아이패드 앱에 보여 주기'가 꺼져 있어요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    } else if !hasAny {
+                        Text("PC에서 글을 복사(Ctrl+C)하거나 화면을 캡처하면 여기에 떠요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if !session.clipTexts.isEmpty { textsSection }
+                        if !session.clipImages.isEmpty { imagesSection }
+                        if !session.clipItems.isEmpty { linksSection }
                     }
-                } else if !hasAny && !session.clipOn {
-                    Text("PC 덕캐스트에서 'PC에서 복사한 내용을 아이패드 앱에 보여 주기'가 꺼져 있어요.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if !hasAny {
-                    Text("PC에서 글을 복사(Ctrl+C)하거나 화면을 캡처하면 여기에 떠요.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    if !session.clipTexts.isEmpty { textsSection }
-                    if !session.clipImages.isEmpty { imagesSection }
-                    if !session.clipItems.isEmpty { linksSection }
                 }
             }
         }

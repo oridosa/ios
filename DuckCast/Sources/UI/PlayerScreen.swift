@@ -159,6 +159,18 @@ struct PlayerScreen: View {
                 LockShieldView(onUnlock: { session.unlockScreen() })
             }
         }
+        // v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 잠시 멈추면(`paused`) 대기 막을 띄운다.
+        // 로그아웃·연결 끊김이 아니라 재개를 기다리는 표시다 — 재개되면 저절로 사라진다.
+        .overlay {
+            if session.pcPaused && session.status.isConnected {
+                PausedShieldView(onDisconnect: {
+                    closeInputBar()
+                    session.disconnect()
+                })
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.15), value: session.pcPaused)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             session.refreshExternalDisplay()
@@ -571,6 +583,7 @@ struct PlayerScreen: View {
             HStack(spacing: 10) {
                 topMenu
                 statusBadge
+                if session.pcState.viewOnly { viewOnlyBadge }
                 Spacer(minLength: 8)
                 TopShortcutItemsView(store: barStore, session: session)
                 panelToggleButton(floating: false)
@@ -671,10 +684,23 @@ struct PlayerScreen: View {
         HStack(spacing: 8) {
             topMenu
             statusBadge
+            if session.pcState.viewOnly { viewOnlyBadge }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
+    }
+
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 이 앱이 보기만(`403 view_only`)으로 묶였을 때 상단 바에 붙는 짧은 배지.
+    private var viewOnlyBadge: some View {
+        Text("보기만")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.orange.opacity(0.18)))
+            .fixedSize()
+            .accessibilityLabel("보기만 모드")
     }
 
     private var phoneBottomBar: some View {

@@ -117,6 +117,52 @@ struct SleepingBanner: View {
     }
 }
 
+/// v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 일시정지했을 때(`/ws {"paused": true}` · `/state.paused`) 화면 전체를 덮는 대기 막.
+/// 로그아웃·연결 끊김이 아니다 — 소켓·폴링은 그대로 돌면서 `{"paused": false}` / `/state.paused == false` 를 기다리고,
+/// 재개되면 이 막이 저절로 사라지고 그 자리에서 이어 간다.
+struct PausedShieldView: View {
+    let onDisconnect: () -> Void
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.black.opacity(0.72))
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {}
+
+            VStack(spacing: 10) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 44, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("PC에서 일시정지됐어요 · 재개 대기 중")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                Text("PC에서 이 기기의 [재개]를 누르면 바로 이어져요.\n연결은 그대로 열려 있어요.")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                Button(role: .destructive) {
+                    onDisconnect()
+                } label: {
+                    Label("연결 끊기", systemImage: "xmark.circle")
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .padding(.top, 6)
+            }
+            .padding(22)
+            .background(RoundedRectangle(cornerRadius: 18).fill(Color.black.opacity(0.78)))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.14), lineWidth: 1))
+            .padding(28)
+        }
+    }
+}
+
 /// v0.3.13 빌드 26 · 클로드 #890 — PC 끄기 카운트다운 배너(`/state.shutdown.left > 0`).
 /// 화면 위쪽에 크게 `N초 뒤 PC를 꺼요` 와 `[취소]` 버튼을 보여 준다.
 /// `[취소]` → `POST /api/shutdown cancel=1` (DuckCastSession.cancelShutdown).

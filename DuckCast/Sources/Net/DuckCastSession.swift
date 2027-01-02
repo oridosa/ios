@@ -262,6 +262,15 @@ final class DuckCastSession: NSObject, ObservableObject {
     @Published var outsideControlNote: String? = nil
     @Published var outsideControlBusy: Bool = false
 
+    // MARK: - v0.3.15 빌드 32 · PC v0.10.15 — 일시정지 · 접속 기기 다루기 · 허용 작업
+    /// 이 앱이 PC 에서 일시정지됐다(`/ws {"paused": true}` · `/state.paused`).
+    /// 로그아웃·연결 끊김이 아니다 — 소켓·폴링을 그대로 두고 재개를 기다린다.
+    @Published var pcPaused = false
+    /// 접속 기기 다루기(보기만·일시정지·재개·끊기) 요청이 진행 중인 기기 id(두 번 눌러 두 번 보내지 않게).
+    @Published var deviceActionBusyId: String? = nil
+    /// 허용 작업 끄기(`POST /outside d=jobs_off`) 요청 진행 중.
+    @Published var jobsBusy = false
+
     // 화면 확대(핀치 1~4배)
     @Published var zoomScale: CGFloat = 1.0
     @Published var zoomPan: CGPoint = .zero
@@ -710,6 +719,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         self.outsideControlSyncedAt = Date()
         self.stopOutsidePhasePolling()
         self.outsideDeadStreak = 0
+        self.pcPaused = false
+        self.deviceActionBusyId = nil
+        self.jobsBusy = false
         self.linkDraft = ""
         self.currentPlayURL = ""
         self.pendingPlayURL = nil
@@ -829,6 +841,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         outsideControlSyncedAt = Date()
         stopOutsidePhasePolling()
         outsideDeadStreak = 0
+        pcPaused = false
+        deviceActionBusyId = nil
+        jobsBusy = false
         currentPlayURL = ""
         pendingPlayURL = nil
         pendingBasePlayId = -1
@@ -888,6 +903,10 @@ final class DuckCastSession: NSObject, ObservableObject {
         // v0.3.14 — 새 연결에서는 PC 단축키 해제 표시도 초기화.
         controlRevokedByPCKey = false
         lastControlOffNo = nil
+        // v0.3.15 빌드 32 — 새로 붙을 때는 일시정지 표시도 초기화한다(/state·/ws 로 다시 받는다).
+        pcPaused = false
+        deviceActionBusyId = nil
+        jobsBusy = false
         stopChatPolling(clear: true)
         statePollInFlight = false
         statePollStartedAt = nil
@@ -987,6 +1006,9 @@ final class DuckCastSession: NSObject, ObservableObject {
         // v0.3.14 — 연결을 끊으면 PC 단축키 해제 표시도 초기화.
         controlRevokedByPCKey = false
         lastControlOffNo = nil
+        pcPaused = false
+        deviceActionBusyId = nil
+        jobsBusy = false
         stopChatPolling(clear: true)
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
@@ -1380,7 +1402,72 @@ final class DuckCastSession: NSObject, ObservableObject {
                 self.noteClipsTick(value)
             }
         }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 이 앱이 일시정지/재개됐다(소켓은 그대로, 그림만 멈춤).
+        // `{"paused": true}` · `{"paused": false}` — 로그아웃으로 보지 않고 대기 화면만 띄운다.
+        if let paused = object["paused"] as? Bool {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.intentionalDisconnect else { return }
+                self.notePCPaused(paused)
+            }
+        }
         // `null`(모를 때)은 지금 상태를 그대로 둔다.
+    }
+
+    // MARK: - v0.3.15 빌드 32 · PC v0.10.15 — 일시정지(`paused`) · 보기만(`view_only`)
+
+    /// 이 앱이 PC 에서 일시정지되면(소켓 `{"paused": true}` · `/state.paused == true`) 연결을 끊지 않고
+    /// 대기 화면을 띄운다. 재개(`{"paused": false}` · `/state.paused == false`)되면 그 자리에서 이어 간다.
+    /// (일시정지 동안 `/state` 는 200 에 paused:true, 나머지 요청은 423 paused 로 온다.)
+    private func notePCPaused(_ paused: Bool) {
+        touchFrameClock()
+        frameStallCount = 0
+        if paused {
+            if !pcPaused { pcPaused = true }
+            // 누르고 있던 키·단추가 눌린 채 남지 않게 조종 대기 표시만 정리한다(권한·제어 모드 설정은 유지).
+            controlPending = false
+            controlStatusText = nil
+        } else {
+            if pcPaused { pcPaused = false }
+            // 재개되면 바로 최신 상태(화면·권한·대화)를 다시 받는다.
+            pollStateBurst()
+        }
+        if pcState.paused != paused {
+            var merged = pcState
+            merged.paused = paused
+            if paused { merged.controlAllowed = false }
+            pcState = merged
+        }
+    }
+
+    /// `/state` 가 200 에 `paused: true` 로 왔을 때 — 일시정지 응답은 화면·권한·대화·재생목록 칸이 빠진 작은 상태라
+    /// 통째로 덮으면 대화·재생목록이 꺼진 것처럼 된다. 남은 시간·접속 기기 목록만 조용히 갱신하고 나머지는 그대로 둔다.
+    private func applyPausedState(_ state: PCState) {
+        if !pcPaused { pcPaused = true }
+        touchFrameClock()
+        frameStallCount = 0
+        controlPending = false
+        controlStatusText = nil
+        var merged = pcState
+        merged.paused = true
+        merged.controlAllowed = false
+        if state.connectedDeviceCount >= 0 || !state.connectedDevices.isEmpty {
+            merged.connectedDevices = state.connectedDevices
+            merged.connectedDeviceCount = max(state.connectedDeviceCount, state.connectedDevices.count)
+        }
+        if state.doorLeft > 0 {
+            merged.doorLeft = state.doorLeft
+            if outsideControlLeft != state.doorLeft {
+                outsideControlLeft = state.doorLeft
+                outsideControlSyncedAt = Date()
+            }
+        }
+        if state.doorMost > 0 {
+            merged.doorMost = state.doorMost
+            if outsideControlMost != state.doorMost { outsideControlMost = state.doorMost }
+        }
+        if state.doorPhase == "open" || !state.doorPhase.isEmpty { merged.doorPhase = state.doorPhase }
+        pcState = merged
+        hasAppliedPCState = true
     }
 
     private func handleSocketClosed() {
@@ -1435,8 +1522,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             if frameStallCount != 0 { frameStallCount = 0 }
             return
         }
-        // 영상(HLS)·파일 바로 재생 중이거나 PC 가 대기·절전·송출 중지 상태면 실시간 조각이 안 오는 게 정상이다.
-        if mediaPlayer.isActive || pcState.mode == "media" {
+        // 영상(HLS)·파일 바로 재생 중이거나 PC 가 대기·절전·일시정지·송출 중지 상태면 실시간 조각이 안 오는 게 정상이다.
+        if pcPaused || mediaPlayer.isActive || pcState.mode == "media" {
             touchFrameClock()
             frameStallCount = 0
             return
@@ -1565,6 +1652,14 @@ final class DuckCastSession: NSObject, ObservableObject {
                     // (밖 409 답은 error 와 message 에  같은 안내 글을 둘 다 담고 온다 — 어느 쪽을 읽어도 된다.)
                     if let api = error as? DuckCastAPIError {
                         switch api {
+                        case .denied(let reason, _) where reason == "view_only":
+                            // v0.3.15 빌드 32 · PC v0.10.15 — 보기만 모드는 로그아웃·실패가 아니다.
+                            // `/state` 는 200 에 control.allowed=false 로 오므로 다음 폴링에서 그대로 그린다.
+                            return
+                        case .denied(let reason, _) where reason == "paused":
+                            // 일시정지도 실패가 아니다 — 대기 화면만 띄우고 계속 폴링한다.
+                            self.notePCPaused(true)
+                            return
                         case .denied:
                             self.fail(DuckCastSession.describe(error))
                             return
@@ -1712,6 +1807,8 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// v0.3.14 빌드 28 · 클로드 `#898` — `hotkey` 해제 때도 PC 가 보낸 `off_text` 를 먼저 그대로 쓴다.
     /// 비어 있을 때만 기존 fallback 문구를 쓴다.
     static func controlOffMessage(_ state: PCState) -> String {
+        // v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 보기만(view_only)으로 내렸을 때는 그 안내를 그대로 쓴다.
+        if state.viewOnly { return viewOnlyMessage }
         let text = state.controlOffText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { return text }
         let key = state.stopKeyLabel
@@ -1805,6 +1902,15 @@ final class DuckCastSession: NSObject, ObservableObject {
     }
 
     private func applyState(_ state: PCState, allowSocketReopen: Bool = true) {
+        // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지(paused: true)는 로그아웃·연결 끊김이 아니다.
+        // 일시정지 중 `/state` 는 200 에 paused:true 로 오고 화면·권한·대화·재생목록 칸이 빠져 있다 —
+        // 통째로 덮지 않고 대기 화면만 띄우며 계속 폴링·수신한다(재개되면 다음 `/state` 로 바로 이어 간다).
+        if state.paused {
+            applyPausedState(state)
+            return
+        }
+        // 소켓의 `{"paused": false}` 를 놓쳤어도 `/state` 가 정상으로 오면 일시정지를 풀어 준다.
+        if pcPaused { notePCPaused(false) }
         // v0.3.11 · 클로드 #854 — PC 앱이 다시 켜지면 generation 이 0 부터 다시 시작한다.
         // 켜 두면 `screenSwitchGeneration` 가드가 새 영상(낮은 generation)을 계속 막으므로 여기서 푼다.
         if lastStateGeneration >= 0 && state.generation < lastStateGeneration {
@@ -2072,6 +2178,18 @@ final class DuckCastSession: NSObject, ObservableObject {
     /// `GET /api/clipboard` — PC 에서 복사한 링크 최근 5개.
     func refreshClipboard(silent: Bool = false) {
         guard !intentionalDisconnect, pcState.hasClipboardAPI, let connection = connection else { return }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지(423 paused) · 보기만(403 view_only) 동안에는 클립보드를 받지 않는다.
+        if pcPaused {
+            clipLoading = false
+            return
+        }
+        if pcState.viewOnly {
+            clipLoading = false
+            clipLoaded = true
+            clipOn = false
+            clipError = nil
+            return
+        }
         if clipLoading {
             // 받는 중에 클립보드가 또 바뀌었으면(자동 동기화) 끝난 뒤 한 번 더 받는다.
             clipNeedsRefresh = true
@@ -2739,10 +2857,10 @@ final class DuckCastSession: NSObject, ObservableObject {
             // 소켓이 끊겼으면 다음 재연결의 openSocket 이 pendingAwaySeconds 를 싣는다.
             return
         }
-        // 영상(HLS)·파일 재생 중이거나 PC 가 절전·대기·송출 중지면 실시간 조각이 안 오는 게 정상이다.
+        // 영상(HLS)·파일 재생 중이거나 PC 가 절전·대기·일시정지·송출 중지면 실시간 조각이 안 오는 게 정상이다.
         // v0.3.12 · 클로드 #864 — 소켓을 그대로 두는 경우엔 쌓아 둔 away 를 0 으로 되돌린다
         // (잠깐 백그라운드 갔다 왔는데 소켓이 안 끊겼으면 한참 뒤 재연결에 그 값이 붙지 않게).
-        if mediaPlayer.isActive || pcState.mode == "media" || pcState.sleeping || pcState.resting || !pcState.streaming {
+        if mediaPlayer.isActive || pcState.mode == "media" || pcState.sleeping || pcState.resting || !pcState.streaming || pcPaused {
             touchFrameClock()
             pendingAwaySeconds = 0
             return
@@ -2843,7 +2961,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// v0.3.6 · PC v0.10.4 (#807-7) — `POST /outside d=state`: 밖에서 쓰기 상태와 주소·코드를 받는다.
     func refreshOutsideState(quiet: Bool = true) {
-        guard !intentionalDisconnect, pcState.hasOutsideAPI, let connection = connection else { return }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지·보기만 동안에는 `/outside` 가 423/403 으로 막혀 있다.
+        guard !intentionalDisconnect, !pcPaused, !pcState.viewOnly, pcState.hasOutsideAPI, let connection = connection else { return }
         if outsideStateFetching {
             // v0.3.6 · #812 — 이미 묻는 중이면 끝난 뒤 한 번 더 묻도록 표시만 남긴다(실패 까닭을 놓치지 않게).
             outsideStateRefreshPending = true
@@ -3029,6 +3148,133 @@ final class DuckCastSession: NSObject, ObservableObject {
         updateOutsidePhasePolling()
     }
 
+    // MARK: - v0.3.15 빌드 32 · PC v0.10.15 — 접속 기기 다루기 · 허용 작업 끄기
+
+    /// `POST /outside d=device id=<id> do=view|control|pause|resume|kick`
+    /// - 집 안 와이파이의 앱은 모든 기기를 올리고 내릴 수 있고, 밖에서 들어온 앱은 지금 조종 중인 기기만 내릴 수 있다
+    ///   (`control`·`resume` 은 밖이면 PC 가 `home_only` 로 거절한다).
+    /// - `me == true` 인 줄(내 기기)을 끊으면 PC 가 이 연결을 바로 닫는다 — 확인 뒤 끊고 홈으로 돌아온다.
+    func changeDevice(_ device: PCConnectedDevice, action: String) {
+        guard !uiLocked, let connection = connection else { return }
+        guard deviceActionBusyId == nil else { return }
+        let token = self.token
+        deviceActionBusyId = device.id
+        let targetId = device.id
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "device", "id": targetId, "do": action], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.deviceActionBusyId = nil
+                    guard self.connection?.id == connection.id else { return }
+                    self.applyDeviceActionResponse(json, action: action, device: device)
+                    self.pollState()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.deviceActionBusyId = nil
+                    self.showNotice(DuckCastSession.describe(error))
+                    self.pollState()
+                }
+            }
+        }
+    }
+
+    /// `d=device` 답(`{ok, devices}` 또는 `{ok:false, reason, error}`)을 앱 상태에 반영한다.
+    private func applyDeviceActionResponse(_ json: [String: Any], action: String, device: PCConnectedDevice) {
+        let ok = json["ok"] as? Bool ?? false
+        guard ok else {
+            let reason = json["reason"] as? String ?? ""
+            let message = json["error"] as? String ?? ""
+            showNotice(DuckCastSession.deviceReasonMessage(reason, fallback: message))
+            return
+        }
+        if let devices = PCState.parseConnectedDevices(json["devices"]) {
+            var merged = pcState
+            merged.connectedDevices = devices
+            merged.connectedDeviceCount = devices.count
+            pcState = merged
+        }
+        if action == "kick", device.isMe {
+            // 내 기기(me)를 내가 끊었다 — PC 가 이 연결의 자리를 지웠으니 안내하고 홈으로 돌아간다.
+            disconnect(requestScan: false, clearOutsideSession: true)
+            showNotice("이 기기를 끊었어요. 다시 들어오려면 PC에서 새 코드를 받아야 해요.")
+            return
+        }
+        let name = device.displayName.isEmpty ? device.kindLabel : device.displayName
+        switch action {
+        case "view": showNotice("\(name)을(를) 보기만으로 바꿨어요")
+        case "control": showNotice("\(name)을(를) 조종할 수 있게 했어요")
+        case "pause": showNotice("\(name)을(를) 잠시 멈췄어요")
+        case "resume": showNotice("\(name)을(를) 다시 켰어요")
+        case "kick": showNotice("\(name)을(를) 끊었어요")
+        default: break
+        }
+    }
+
+    /// `POST /outside d=jobs_off` — PC 에서 켜 둔 허용 작업을 끈다(켜기는 PC 에서만 된다).
+    func offAllowedJobs() {
+        guard !uiLocked, let connection = connection, !jobsBusy else { return }
+        let token = self.token
+        jobsBusy = true
+        Task { [weak self] in
+            do {
+                let json = try await DuckCastAPI.post(connection: connection, path: "/outside",
+                                                      form: ["d": "jobs_off"], token: token)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.jobsBusy = false
+                    guard self.connection?.id == connection.id else { return }
+                    let ok = json["ok"] as? Bool ?? false
+                    if ok {
+                        var merged = self.pcState
+                        if let jobs = json["jobs"] as? [String: Any] {
+                            merged.doorJobs = PCState.parseDoorJobs(jobs)
+                            merged.hasDoorJobs = true
+                        } else {
+                            merged.doorJobs = PCDoorJobs()
+                        }
+                        self.pcState = merged
+                        self.showNotice("허용 작업을 껐어요")
+                    } else {
+                        let reason = json["reason"] as? String ?? ""
+                        let message = json["error"] as? String ?? ""
+                        self.showNotice(DuckCastSession.deviceReasonMessage(reason, fallback: message))
+                    }
+                    self.pollState()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.jobsBusy = false
+                    self.showNotice(DuckCastSession.describe(error))
+                    self.pollState()
+                }
+            }
+        }
+    }
+
+    /// 기기 다루기가 거절된 까닭(`no_device`·`web_off`·`home_only`·`pc_only`·`bad_request` …) → 짧은 한국어 안내.
+    static func deviceReasonMessage(_ reason: String, fallback: String) -> String {
+        let text = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
+        switch reason {
+        case "no_device": return "그 기기는 이미 나갔어요."
+        case "web_off": return "PC에서 [조종 허용]을 먼저 켜 주세요."
+        case "home_only": return "집 와이파이에 있는 앱이나 PC에서만 할 수 있어요."
+        case "pc_only": return "PC에서만 할 수 있어요."
+        case "view_only": return viewOnlyMessage
+        case "paused": return "PC에서 이 기기를 잠시 멈췄어요. 다시 켜 주면 바로 이어져요."
+        case "bad_request": return "지금은 할 수 없는 요청이에요."
+        default: return "기기를 바꾸지 못했어요."
+        }
+    }
+
+    /// v0.3.15 빌드 32 · PC v0.10.15 — 이 앱이 보기만(`403 view_only`)으로 묶였을 때 보여 줄 안내(PC `DEVICE_WORDS['view_only']`).
+    static let viewOnlyMessage = "지금은 보기만 할 수 있어요. 조종하려면 PC에서 이 기기의 조종을 켜 주세요."
+
     // MARK: - v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화(외부 연결이 열려 있는 동안만)
 
     /// 한 줄 대화 메시지(최근 50개 · PC 메모리에만 있고 닫으면 사라진다).
@@ -3093,7 +3339,7 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// `GET /api/chat?since=N` — 새 한 줄만 받아 이어 붙인다.
     private func pollChat() {
-        guard !intentionalDisconnect, chatAvailable, !chatPollInFlight,
+        guard !intentionalDisconnect, chatAvailable, !chatPollInFlight, !pcPaused,
               let connection = connection, let token = token else { return }
         chatPollInFlight = true
         let since = chatSince
@@ -3126,6 +3372,11 @@ final class DuckCastSession: NSObject, ObservableObject {
             return false
         }
         guard !text.isEmpty else { return false }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지 중에는 한 줄 대화도 423 paused 로 막힌다.
+        if pcPaused {
+            showNotice("PC에서 일시정지됐어요 · 재개를 기다리는 중이에요")
+            return false
+        }
         guard text.count <= 300 else {
             showNotice("한 줄은 300자까지 보낼 수 있어요")
             return false
@@ -3345,6 +3596,8 @@ final class DuckCastSession: NSObject, ObservableObject {
 
     /// 제어가 안 될 때 보여 줄 안내(PC v0.10.0 잠금·허락·구버전 구분).
     func controlHint() -> String {
+        // v0.3.15 빌드 32 · PC v0.10.15 — PC 가 이 기기를 보기만(403 view_only)으로 묶어 둔 경우.
+        if pcState.viewOnly { return DuckCastSession.viewOnlyMessage }
         if pcState.controlLocked {
             if let revoked = controlRevokedHint { return revoked }
             return "PC에서 꺼 두었어요. PC에서 켜 주세요"
@@ -3382,6 +3635,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         guard !uiLocked else { return }
         guard on else {
             turnOffControl()
+            return
+        }
+        // v0.3.15 빌드 32 · PC v0.10.15 — 보기만 모드에서는 이 앱이 스스로 조종을 켜지 못한다(PC 에서 올려야 한다).
+        if pcState.viewOnly {
+            showNotice(DuckCastSession.viewOnlyMessage)
             return
         }
         if controlPending { return }

@@ -54,6 +54,13 @@ enum DuckCastAPIError: LocalizedError {
                 return "PC에서 이 기기를 내보냈어요. PC에서 PIN을 새로 만든 뒤 QR 코드를 다시 찍어 주세요."
             case "wrong_pin", "pin":
                 return "PIN이 맞지 않아요. PC 화면의 QR 코드를 다시 찍어 주세요."
+            // v0.3.15 빌드 32 · PC v0.10.15 — 보기만 모드(403 view_only) · 일시정지(423 paused)는 로그아웃·고장이 아니다.
+            case "view_only":
+                if !message.isEmpty { return message }
+                return "지금은 보기만 할 수 있어요. 조종하려면 PC에서 이 기기의 조종을 켜 주세요."
+            case "paused":
+                if !message.isEmpty { return message }
+                return "PC에서 이 기기를 잠시 멈췄어요. 다시 켜 주면 바로 이어져요."
             default:
                 if !message.isEmpty {
                     return message
@@ -144,7 +151,7 @@ enum DuckCastAPI {
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return v
         }
-        return "0.3.14"
+        return "0.3.15"
     }()
     /// v0.3.13 — `현재 주소`·`프라이버시`가 들어간 PC 덕캐스트 판.
     static let currentURLMinVersion = "0.10.12"
@@ -490,6 +497,13 @@ enum DuckCastAPI {
                 }
                 throw DuckCastAPIError.denied("full", "")
             }
+            // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지 중에는 `/state` 가 200 에 `paused: true` 로 오는 게 규격이다.
+            // 423 이 오더라도 실패·로그아웃으로 보지 않고 "일시정지 상태"로 읽는다(소켓·폴링을 그대로 두고 재개를 기다린다).
+            if http.statusCode == 423 {
+                var paused = PCState()
+                paused.paused = true
+                return paused
+            }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
             }
@@ -556,6 +570,13 @@ enum DuckCastAPI {
             }
             if http.statusCode == 404 {
                 return ["ok": false, "error": "PC 덕캐스트 버전이 낮아 이 기능을 쓸 수 없어요."]
+            }
+            // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지(423 paused) · 보기만(403 view_only)을 짧은 안내 글로 바꾼다.
+            if http.statusCode == 423 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "paused" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("paused", "")
             }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
@@ -837,6 +858,12 @@ enum DuckCastAPI {
                 }
                 throw DuckCastAPIError.http(http.statusCode, "PIN이 필요합니다.")
             }
+            if http.statusCode == 423 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "paused" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("paused", "")
+            }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
             }
@@ -921,6 +948,12 @@ enum DuckCastAPI {
                 }
                 throw DuckCastAPIError.denied("full", "")
             }
+            if http.statusCode == 423 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "paused" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("paused", "")
+            }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
             }
@@ -984,6 +1017,12 @@ enum DuckCastAPI {
                     throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
                 }
                 throw DuckCastAPIError.denied("full", "")
+            }
+            if http.statusCode == 423 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "paused" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("paused", "")
             }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
@@ -1093,6 +1132,13 @@ enum DuckCastAPI {
                     throw DuckCastAPIError.denied(denied.reason.isEmpty ? "full" : denied.reason, denied.message)
                 }
                 throw DuckCastAPIError.denied("full", "")
+            }
+            // v0.3.15 빌드 32 · PC v0.10.15 — 일시정지 중 한 줄 대화는 423 paused 로 막힌다.
+            if http.statusCode == 423 {
+                if let denied = parseDenied(data) {
+                    throw DuckCastAPIError.denied(denied.reason.isEmpty ? "paused" : denied.reason, denied.message)
+                }
+                throw DuckCastAPIError.denied("paused", "")
             }
             if http.statusCode == 503 {
                 throw DuckCastAPIError.http(503, "송출이 멈췄어요.")
