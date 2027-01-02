@@ -137,7 +137,15 @@ struct ClipboardSnapshot: Equatable {
 
 /// DuckCast HTTP API: PIN 로그인(쿠키 토큰), `/state`, POST 명령.
 enum DuckCastAPI {
-    static let appVersion = "0.3.13"
+    /// v0.3.14 빌드 30 — 버전 표시를 `Info.plist`(`CFBundleShortVersionString` = `MARKETING_VERSION`)에서 동적으로 읽는다.
+    /// (빌드 29까지 `"0.3.13"` 하드코딩이라 화면 상단 `DuckCast v0.3.13`·User-Agent 가 한 판 뒤처져 보였다.)
+    static let appVersion: String = {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return v
+        }
+        return "0.3.14"
+    }()
     /// v0.3.13 — `현재 주소`·`프라이버시`가 들어간 PC 덕캐스트 판.
     static let currentURLMinVersion = "0.10.12"
 

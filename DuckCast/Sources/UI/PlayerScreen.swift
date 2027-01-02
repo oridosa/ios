@@ -99,10 +99,14 @@ struct PlayerScreen: View {
             .first(where: { $0.isKeyWindow })?.safeAreaInsets.bottom ?? 0
     }
 
-    /// v0.3.14 빌드 29 — 아이패드 상·하단 단축모음 바 높이(영상이 바 뒤까지 가득 차므로 겹침 여백 계산에 쓴다).
-    /// 상단: 버튼 38 + 위아래 8+8 = 54 / 하단: 버튼 38 + 위아래 10+10 = 58.
+    /// v0.3.14 빌드 29 — 아이패드 상·하단 단축모음 바 높이(겹침 여백 계산에 쓴다).
+    /// 상단: 버튼 38 + 위아래 8+8 = 54 (안전 영역 위에 내려 앉은 불투명 바 그대로).
     private var padTopBarHeight: CGFloat { 54 }
-    private var padBottomBarHeight: CGFloat { 58 }
+    /// v0.3.14 빌드 30 — 하단 단축모음 바: 버튼 38 + 위 6 + 맨 아래 여백 14(홈 인디케이터와 겹치지 않는 최소 여백) = 58.
+    /// 불투명 밑판(`DuckTheme.bar`)·박스 테두리를 없애고 버튼 캡슐만 화면 맨 아래로 내렸다.
+    private let padBottomBarTopPadding: CGFloat = 6
+    private let padBottomBarBottomGap: CGFloat = 14
+    private var padBottomBarHeight: CGFloat { padBottomBarTopPadding + 38 + padBottomBarBottomGap }
 
     var body: some View {
         GeometryReader { geometry in
@@ -252,7 +256,8 @@ struct PlayerScreen: View {
     /// 입력 바가 하단 단축모음 바(또는 아이폰 플로팅 버튼) 위에 뜨도록 비워 둘 아래 여백.
     private var inputBarBottomPadding: CGFloat {
         if usesPadSidebar {
-            return barStore.visible ? 66 : 14
+            // v0.3.14 빌드 30 — 하단 단축모음 바가 화면 맨 아래(안전 영역 안)로 내려가서 입력바는 안전 영역 맨 아래에 바로 붙인다.
+            return barStore.visible ? 4 : 14
         }
         return 84
     }
@@ -459,84 +464,102 @@ struct PlayerScreen: View {
     // MARK: - 아이패드: 상·하단 단축모음 바 + 100% 영상 + 오른쪽 반투명 도구창
 
     private func padLayout(width: CGFloat, height: CGFloat) -> some View {
-        // v0.3.14 빌드 29 — PC 화면 가득 채우기: 영상 표면이 화면 끝(위·아래 단축모음 바 뒤·안전 영역)까지
-        // 바닥에 가득 깔리고, 위·아래 단축모음 바는 그 위에 떠서 겹친다(인덕 님: "화면가득채우게해줘 … 단축바에 가려져도 괜찮으니").
+        // v0.3.14 빌드 30 — 아이패드 레이아웃은 화면 전체 좌표(0…화면 높이)로 직접 잡는다.
+        // · 상단 단축모음 바: 안전 영역 위에 내려 앉은 불투명 바(그대로).
+        // · 하단 단축모음 바: 불투명 밑판·박스 테두리 없이 버튼 캡슐만, 홈 인디케이터 위 최소 여백만 남기고 화면 맨 아래로 내린다.
+        // · 원본 비율(`aspectFit`)이고 확대 전이면 PC 영상(맨 아래 윈도우 작업표시줄까지)이 상·하단 바 사이에 다 들어가게 맞추고,
+        //   가득 채우기·늘리기·확대(핀치)/이동 중에는 빌드 29처럼 단축모음 바 뒤·화면 끝까지 가득 채운다.
         // 오른쪽 반투명 도구창은 예전처럼 바 사이(가운데 밴드)에 겹쳐 둔다.
-        let bottomOverlay = bottomSafeInset + (barStore.visible ? padBottomBarHeight : 0)
-        let topOverlay = topSafeInset + (barStore.visible ? padTopBarHeight : 0)
-        return ZStack(alignment: .topLeading) {
-            // 바닥 가득 PC 영상(확대·팬·채우기까지 단축바 뒤로 꽉 찬다).
-            VideoArea(showsTrackpadButtons: true,
-                      mediaHeaderLeading: 12,
-                      mediaHeaderTop: topOverlay,
-                      mediaKeyboardEnabled: !inputBarVisible,
-                      mediaBarsVisible: $mediaBarsVisible,
-                      mediaBottomInset: bottomOverlay,
-                      bottomOverlayInset: bottomOverlay)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
+        let safeTop = topSafeInset
+        let safeBottom = bottomSafeInset
+        let topOverlay = safeTop + (barStore.visible ? padTopBarHeight : 46)
+        let bottomOverlay = barStore.visible ? padBottomBarHeight : safeBottom
+        return GeometryReader { full in
+            let screenWidth = full.size.width
+            ZStack(alignment: .topLeading) {
+                // PC 영상 표면(화면 전체 bounds). 원본 비율·미확대일 때는 위·아래 바 사이 안전 밴드에 맞춰 그린다(VideoSurfaceView).
+                VideoArea(showsTrackpadButtons: true,
+                          mediaHeaderLeading: 12,
+                          mediaHeaderTop: topOverlay,
+                          mediaKeyboardEnabled: !inputBarVisible,
+                          mediaBarsVisible: $mediaBarsVisible,
+                          mediaBottomInset: bottomOverlay,
+                          bottomOverlayInset: bottomOverlay,
+                          barTopInset: topOverlay,
+                          barBottomInset: bottomOverlay)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            VStack(spacing: 0) {
-                if barStore.visible {
-                    // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 상단 바(≡·상태·단축·도구 토글)도 함께 숨는다.
-                    // v0.3.14 — 위·아래 커스텀 단축모음 바가 함께 숨고, 화면을 탭하면 함께 돌아온다.
-                    // (레이아웃을 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.)
-                    padTopBar(showTitle: width >= 980)
-                        .opacity(hidesPlaybackChrome ? 0 : 1)
-                        .overlay {
-                            if hidesPlaybackChrome {
-                                Color.clear
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { revealMediaBars() }
-                            }
-                        }
-                }
                 // 가운데 밴드 — 오른쪽 반투명 도구창만 겹쳐 두고 나머지 영역 터치는 바닥 영상으로 그대로 내려간다.
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     if sidebarOpen {
-                        panelOverlay(width: width)
+                        panelOverlay(width: screenWidth)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if barStore.visible {
-                    // v0.3.14 — 링크 재생 중 재생바가 숨으면 위·아래 커스텀 단축모음 바도 함께 숨는다.
-                    // (레이아웃은 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.
-                    //  숨은 아래 막대 자리를 탭해도 화면 탭과 같이 재생 컨트롤과 함께 돌아온다.)
-                    padBottomBar
-                        .opacity(hidesPlaybackChrome ? 0 : 1)
-                        .overlay {
-                            if hidesPlaybackChrome {
-                                Color.clear
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { revealMediaBars() }
-                            }
-                        }
-                }
-            }
+                .padding(.top, topOverlay)
+                .padding(.bottom, bottomOverlay)
+                .frame(width: full.size.width, height: full.size.height, alignment: .top)
 
-            // 단축모음 바를 숨겼을 때: 왼쪽 위 `≡` 메뉴와 오른쪽 위 도구창 토글만 영상 위에 띄운다.
-            // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 이 플로팅 메뉴도 함께 숨는다
-            // (터치는 아래 영상 탭 받이로 전달돼 탭 한 번에 다시 나타난다).
-            if !barStore.visible {
-                HStack(spacing: 0) {
-                    topMenu
-                    Spacer(minLength: 0)
-                    panelToggleButton(floating: true)
+                if barStore.visible {
+                    VStack(spacing: 0) {
+                        // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 상단 바(≡·상태·단축·도구 토글)도 함께 숨는다.
+                        // v0.3.14 — 위·아래 커스텀 단축모음 바가 함께 숨고, 화면을 탭하면 함께 돌아온다.
+                        // (레이아웃을 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.)
+                        padTopBar(showTitle: screenWidth >= 980)
+                            .padding(.top, safeTop)
+                            .frame(maxWidth: .infinity)
+                            .background(DuckTheme.bar)
+                            .opacity(hidesPlaybackChrome ? 0 : 1)
+                            .overlay {
+                                if hidesPlaybackChrome {
+                                    Color.clear
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { revealMediaBars() }
+                                }
+                            }
+                        Spacer(minLength: 0)
+                        // v0.3.14 — 링크 재생 중 재생바가 숨으면 위·아래 커스텀 단축모음 바도 함께 숨는다.
+                        // (레이아웃은 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.
+                        //  숨은 아래 막대 자리를 탭해도 화면 탭과 같이 재생 컨트롤과 함께 돌아온다.)
+                        padBottomBar
+                            .opacity(hidesPlaybackChrome ? 0 : 1)
+                            .overlay {
+                                if hidesPlaybackChrome {
+                                    Color.clear
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { revealMediaBars() }
+                                }
+                            }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .opacity(hidesPlaybackChrome ? 0 : 1)
-                .allowsHitTesting(!hidesPlaybackChrome)
-                .zIndex(3)
+
+                // 단축모음 바를 숨겼을 때: 왼쪽 위 `≡` 메뉴와 오른쪽 위 도구창 토글만 영상 위에 띄운다.
+                // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 이 플로팅 메뉴도 함께 숨는다
+                // (터치는 아래 영상 탭 받이로 전달돼 탭 한 번에 다시 나타난다).
+                if !barStore.visible {
+                    HStack(spacing: 0) {
+                        topMenu
+                        Spacer(minLength: 0)
+                        panelToggleButton(floating: true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, safeTop + 8)
+                    .opacity(hidesPlaybackChrome ? 0 : 1)
+                    .allowsHitTesting(!hidesPlaybackChrome)
+                    .zIndex(3)
+                }
             }
+            .frame(width: full.size.width, height: full.size.height)
         }
+        .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.18), value: sidebarOpen)
         .animation(.easeInOut(duration: 0.18), value: barStore.visible)
         .animation(.easeInOut(duration: 0.18), value: hidesPlaybackChrome)
     }
 
+    /// v0.3.14 빌드 30 — 상단 바: 배경은 `padLayout` 에서 안전 영역(상태 표시줄 자리)까지 `DuckTheme.bar` 로 채운다.
     private func padTopBar(showTitle: Bool) -> some View {
         ZStack {
             if showTitle {
@@ -556,20 +579,22 @@ struct PlayerScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .background(DuckTheme.bar.ignoresSafeArea(edges: .top))
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.black.opacity(0.65)).frame(height: 1)
         }
     }
 
+    /// v0.3.14 빌드 30 — 하단 단축모음 바: 불투명 밑판(`DuckTheme.bar`)·박스 테두리 없이 버튼 캡슐만 떠 있고,
+    /// 홈 인디케이터 위 최소 여백(14pt)만 남기고 화면 맨 아래로 내렸다.
     private var padBottomBar: some View {
         BottomShortcutBarView(store: barStore, session: session) {
             showBarEditor = true
         }
-        .padding(.top, 10)
-        .padding(.bottom, 10)
+        .padding(.top, padBottomBarTopPadding)
+        .padding(.bottom, padBottomBarBottomGap)
         .frame(maxWidth: .infinity)
-        .background(DuckTheme.bar.ignoresSafeArea(edges: .bottom))
+        // 빈 틈(버튼 사이·위아래 여백)을 눌렀을 때 아래 PC 화면이 클릭되지 않도록 이 줄만 터치를 막는다(투명).
+        .background(Color.black.opacity(0.001))
     }
 
     /// 오른쪽 반투명 블러 오버레이 도구창 — 영상 위에 겹쳐 뜬다(영상 크기·위치 그대로).
@@ -699,11 +724,14 @@ struct VideoArea: View {
     var mediaBottomInset: CGFloat = 0
     /// v0.3.14 빌드 29 — 영상 위에 뜨는 조작 배지(`zoomBadge`·마우스 패드 버튼)가 아래 단축모음 바(·홈 인디케이터)를 피할 여백.
     var bottomOverlayInset: CGFloat = 0
+    /// v0.3.14 빌드 30 — 아이패드 상·하단 단축모음 바가 덮는 높이(화면 좌표). 원본 비율·미확대일 때 영상을 이 사이에 맞춘다.
+    var barTopInset: CGFloat = 0
+    var barBottomInset: CGFloat = 0
 
     var body: some View {
         ZStack {
             Color.black
-            VideoSurfaceView(session: session)
+            VideoSurfaceView(session: session, barTopInset: barTopInset, barBottomInset: barBottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if session.externalTakesOverIPad {
                 ExternalDisplayHint()

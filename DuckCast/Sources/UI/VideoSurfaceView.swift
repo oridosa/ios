@@ -15,9 +15,15 @@ import QuartzCore
 /// - 외부 TV 로 영상 레이어가 옮겨가면(`externalDisplayConnected`) 이 표면은 패드/리모컨이 된다.
 struct VideoSurfaceView: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
+    /// v0.3.14 빌드 30 — 아이패드 상·하단 단축모음 바가 덮는 높이(화면 좌표).
+    /// 원본 비율(`aspectFit`)·미확대일 때만 영상을 이 사이(안전 밴드)에 맞춘다.
+    var barTopInset: CGFloat = 0
+    var barBottomInset: CGFloat = 0
 
     func makeUIView(context: Context) -> PlayerSurfaceView {
-        PlayerSurfaceView(session: session)
+        let view = PlayerSurfaceView(session: session)
+        view.setBarInsets(top: barTopInset, bottom: barBottomInset)
+        return view
     }
 
     func updateUIView(_ uiView: PlayerSurfaceView, context: Context) {
@@ -25,6 +31,7 @@ struct VideoSurfaceView: UIViewRepresentable {
         uiView.setFitMode(session.fitMode)
         uiView.setVideoSize(session.videoSize)
         uiView.setTouchpad(session.touchpadMode)
+        uiView.setBarInsets(top: barTopInset, bottom: barBottomInset)
         uiView.setZoom(scale: session.zoomScale, pan: session.zoomPan)
         uiView.setVideoDetached(session.externalTakesOverIPad)
         uiView.setLocked(session.uiLocked)
@@ -40,6 +47,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var touchpadMode = false
     private var videoDetached = false
     private var locked = false
+    /// v0.3.14 빌드 30 — 상·하단 단축모음 바가 덮는 높이(화면 좌표).
+    /// 원본 비율·미확대일 때 영상을 이 사이(안전 밴드)에 맞춰 맨 아래 윈도우 작업표시줄까지 다 보이게 한다.
+    private var topBarInset: CGFloat = 0
+    private var bottomBarInset: CGFloat = 0
 
     // 직접 터치 모드 제스처
     private var tapRecognizer: UITapGestureRecognizer!
@@ -158,11 +169,43 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
 
     private func layoutDisplayLayer() {
         guard !videoDetached else { return }
+        let box = videoBox()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.bounds = CGRect(origin: .zero, size: bounds.size)
-        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        displayLayer.bounds = CGRect(origin: .zero, size: box.size)
+        displayLayer.position = CGPoint(x: box.midX, y: box.midY)
         CATransaction.commit()
+    }
+
+    /// v0.3.14 빌드 30 — 확대(핀치)·이동이 걸려 있는지.
+    private var isZoomedOrPanned: Bool {
+        zoomScale > 1.0001 || abs(zoomPan.x) >= 0.01 || abs(zoomPan.y) >= 0.01
+    }
+
+    /// v0.3.14 빌드 30 — 영상을 그리는 상자(뷰 좌표).
+    /// - 원본 비율(`aspectFit`)이고 확대 전: 상·하단 단축모음 바 사이의 안전 밴드에 맞춘다
+    ///   (16:9 PC 화면 맨 아래 윈도우 작업표시줄까지 100% 보이게).
+    /// - 가득 채우기(`aspectFill`)·늘리기(`fill`)·확대/이동 중: 빌드 29처럼 화면 전체(단축모음 바 뒤·안전 영역까지)가 기준이다.
+    private func videoBox() -> CGRect {
+        guard fitMode == .aspectFit, !isZoomedOrPanned else { return bounds }
+        let top = min(max(0, topBarInset), max(0, bounds.height - 1))
+        let bottom = min(max(0, bottomBarInset), max(0, bounds.height - top - 1))
+        return CGRect(x: bounds.minX, y: bounds.minY + top,
+                      width: bounds.width, height: bounds.height - top - bottom)
+    }
+
+    /// 상·하단 단축모음 바 높이가 바뀌면 다시 배치한다(바 숨김/꺼냄·회전·세션 전환).
+    func setBarInsets(top: CGFloat, bottom: CGFloat) {
+        let t = max(0, top)
+        let b = max(0, bottom)
+        if abs(topBarInset - t) < 0.5 && abs(bottomBarInset - b) < 0.5 { return }
+        topBarInset = t
+        bottomBarInset = b
+        if !videoDetached {
+            layoutDisplayLayer()
+            applyTransform()
+        }
+        positionCursorLayer()
     }
 
     /// 외부 TV 로 영상 레이어가 나갔거나 돌아올 때.
@@ -282,8 +325,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         guard rect.width > 0, rect.height > 0 else { return CGPoint(x: bounds.midX, y: bounds.midY) }
         let p = CGPoint(x: rect.minX + point.x * rect.width,
                         y: rect.minY + point.y * rect.height)
-        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 { return p }
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if !isZoomedOrPanned { return p }
+        // 확대·이동 중에는 상자가 화면 전체(bounds)라 중심도 화면 중심과 같다.
+        let box = videoBox()
+        let center = CGPoint(x: box.midX, y: box.midY)
         return CGPoint(x: center.x + zoomPan.x + (p.x - center.x) * zoomScale,
                        y: center.y + zoomPan.y + (p.y - center.y) * zoomScale)
     }
@@ -570,6 +615,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         fitMode = mode
         if !videoDetached {
             displayLayer.videoGravity = mode.gravity
+            // v0.3.14 빌드 30 — 원본 비율↔가득 채우기·늘리기로 바뀔 때 영상 상자(안전 밴드↔화면 전체)도 다시 잡는다.
+            layoutDisplayLayer()
+            applyTransform()
         }
         positionCursorLayer()
     }
@@ -590,15 +638,18 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
         zoomScale = clampedScale
         zoomPan = pan
+        // v0.3.14 빌드 30 — 확대를 넘나들 때 상자가 밴드↔화면 전체로 바뀌므로 먼저 다시 배치한다.
+        layoutDisplayLayer()
         applyTransform()
         doubleTapRecognizer?.isEnabled = !touchpadMode && zoomScale > 1.0001
     }
 
     private func applyZoom(_ scale: CGFloat, pan: CGPoint, publish: Bool) {
         let clampedScale = min(maxZoom, max(1.0, scale))
-        let clampedPan = clampPan(pan, scale: clampedScale)
         zoomScale = clampedScale
-        zoomPan = clampedPan
+        // videoBox() 가 이미 새 배율(확대 여부)을 보고 상자를 고르므로, 배율을 먼저 넣고 이동을 클램프한다.
+        zoomPan = clampPan(pan, scale: clampedScale)
+        layoutDisplayLayer()
         applyTransform()
         doubleTapRecognizer?.isEnabled = !touchpadMode && zoomScale > 1.0001
         if publish {
@@ -609,6 +660,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private func resetZoom(publish: Bool = true) {
         zoomScale = 1.0
         zoomPan = .zero
+        layoutDisplayLayer()
         applyTransform()
         doubleTapRecognizer?.isEnabled = false
         if publish {
@@ -620,7 +672,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         guard !videoDetached else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 {
+        if !isZoomedOrPanned {
             displayLayer.transform = CATransform3DIdentity
         } else {
             // v0.3.9 — `Translate` 를 먼저, `Scale` 을 나중에. 예전에는 순서가 거꾸로라 이동 거리에 배율이 곱해져
@@ -639,16 +691,17 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         guard rect.width > 0, rect.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
         let scaledWidth = rect.width * scale
         let scaledHeight = rect.height * scale
+        let box = videoBox()
         var x = pan.x
         var y = pan.y
-        if scaledWidth > bounds.width + 0.5 {
-            let limit = (scaledWidth - bounds.width) / 2
+        if scaledWidth > box.width + 0.5 {
+            let limit = (scaledWidth - box.width) / 2
             x = min(max(x, -limit), limit)
         } else {
             x = 0
         }
-        if scaledHeight > bounds.height + 0.5 {
-            let limit = (scaledHeight - bounds.height) / 2
+        if scaledHeight > box.height + 0.5 {
+            let limit = (scaledHeight - box.height) / 2
             y = min(max(y, -limit), limit)
         } else {
             y = 0
@@ -659,26 +712,27 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     // MARK: - 화면 비율 좌표(0~1)로 바꾸기
 
     private func contentRect() -> CGRect {
-        let boundsSize = bounds.size
-        guard boundsSize.width > 0, boundsSize.height > 0 else { return bounds }
-        let size = (videoSize.width > 0 && videoSize.height > 0) ? videoSize : boundsSize
+        let box = videoBox()
+        guard box.width > 0, box.height > 0 else { return box }
+        let size = (videoSize.width > 0 && videoSize.height > 0) ? videoSize : box.size
         if fitMode == .fill {
             // 늘리기 — 영상 비율을 무시하고 화면 전체에 꽉 채운다.
-            return bounds
+            return box
         }
         let scale = fitMode == .aspectFill
-            ? max(boundsSize.width / size.width, boundsSize.height / size.height)
-            : min(boundsSize.width / size.width, boundsSize.height / size.height)
+            ? max(box.width / size.width, box.height / size.height)
+            : min(box.width / size.width, box.height / size.height)
         let width = size.width * scale
         let height = size.height * scale
-        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+        return CGRect(x: box.midX - width / 2, y: box.midY - height / 2, width: width, height: height)
     }
 
     /// 화면에서 누른 점 → 영상 안 비율 좌표. 확대(핀치) 중이면 그 변환을 되돌려 정확히 계산한다.
     private func normalized(_ point: CGPoint) -> (Double, Double) {
         var p = point
-        if zoomScale > 1.0001 || zoomPan != .zero {
-            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if isZoomedOrPanned {
+            let box = videoBox()
+            let center = CGPoint(x: box.midX, y: box.midY)
             p = CGPoint(x: center.x + (point.x - center.x - zoomPan.x) / max(1, zoomScale),
                         y: center.y + (point.y - center.y - zoomPan.y) / max(1, zoomScale))
         }
@@ -692,8 +746,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     /// v0.3.9 — 지금 화면에 보이는 영상(레터박스·확대·팬 반영)의 사각형. 이 바깥을 누르면 도구 사이드바를 접는다.
     private func visibleContentRect() -> CGRect {
         let rect = contentRect()
-        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 { return rect }
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if !isZoomedOrPanned { return rect }
+        let box = videoBox()
+        let center = CGPoint(x: box.midX, y: box.midY)
         let minX = center.x + zoomPan.x + (rect.minX - center.x) * zoomScale
         let minY = center.y + zoomPan.y + (rect.minY - center.y) * zoomScale
         return CGRect(x: minX, y: minY, width: rect.width * zoomScale, height: rect.height * zoomScale)

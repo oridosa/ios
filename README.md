@@ -7,12 +7,17 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.14 (빌드 29) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.14 (빌드 30) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.14)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.14 빌드 30 (하단 단축모음 바 투명화·맨 아래로 내림 · 원본 비율일 때 윈도우 작업표시줄까지 다 보이게 · 상단 버전 표시 동적 읽기 — 2027-01-02)**:
+  - **하단 `단축모음 바` 배경·테두리 투명화 + 한 줄 더 내림**: `padBottomBar` 의 불투명 `DuckTheme.bar` 밑판을 없애고, `BottomShortcutBarView` 의 그룹 상자(밑판·테두리·구분선)를 없애 버튼 하나하나가 은은한 반투명 캡슐(`Color.black.opacity(0.42)` + `Color.white.opacity(0.08)` 0.8pt 테두리 / 활성은 파란 캡슐)로 영상 위에 떠 있게 했다. 아이패드 `padLayout` 을 화면 전체 좌표(`GeometryReader.full.ignoresSafeArea()`)로 바꿔 하단 바를 아래 안전 영역 안(맨 아래 여백 14pt, 홈 인디케이터와 겹치지 않는 최소 여백)까지 내렸고(위 6 + 버튼 38 + 아래 14 = 58pt), 빈 틈을 누르면 아래 PC 화면이 클릭되지 않도록 이 줄만 터치를 막는다. 입력바(`inputBarBottomPadding`)·링크 재생 하단바(`bottomInset`)·`zoomBadge`·마우스 패드 버튼 여백도 새 하단 바 높이에 맞췄다.
+  - **`원본 비율`일 때 윈도우 작업표시줄까지 100% 보이게 (확대·늘리기 시에는 바 뒤까지 가득)**: `PlayerSurfaceView` 에 `topBarInset`/`bottomBarInset`(`setBarInsets`)을 넣고 `videoBox()` 로 영상을 그리는 상자를 고른다 — `aspectFit`(원본 비율)이고 확대·이동 전이면 상·하단 단축모음 바 **사이의 안전 밴드**에 맞춰 16:9 PC 화면이 통째로(맨 아래 윈도우 작업표시줄까지) 들어오고, `aspectFill`(가득 채우기)·`fill`(늘리기)·핀치 확대/이동 중에는 빌드 29처럼 **화면 전체(단축모음 바 뒤·안전 영역까지)**를 기준으로 그린다. `displayLayer` 의 bounds/position 도 `videoBox()` 를 따라가며 `contentRect()`·`normalized(_:)`·`screenPoint(forNormalized:)`·`visibleContentRect()`·`clampPan()` 이 모두 같은 상자·중심을 쓰므로 터치/호버/클릭 좌표가 그려지는 영상과 정확히 일치한다. `applyZoom` 은 배율을 먼저 넣고 `clampPan` 으로 이동을 클램프한다.
+  - **상단 버전 표시 하드코딩 제거**: `DuckCastAPI.appVersion` 을 `Bundle.main.infoDictionary?["CFBundleShortVersionString"]` 에서 읽도록 바꿔 `DuckCast v0.3.14` 처럼 `MARKETING_VERSION` 을 자동으로 따라가게 했다(User-Agent 도 동일).
+  - 버전 `0.3.14` (빌드 `30`).
 - **v0.3.14 빌드 29 (TV 미러링 화살표 커서 + 블루투스 마우스 호버 · PC 화면 조작 시 오른쪽 도구상자만 자동 숨김 · PC 화면 가득 채우기 — 2027-01-02)**:
   - **블루투스 마우스 호버(`UIHoverGestureRecognizer`) + TV 미러링 화살표**: `PlayerSurfaceView` 에 `UIHoverGestureRecognizer` 를 붙여 마우스 호버 시작/이동/종료 때 `session.cursorPoint` 를 갱신하고 `positionCursorLayer()` 로 **즉시(0ms 로컬)** 가상 화살표를 그리며, PC 로는 이동 좌표(`m`)를 기존 `queueMove` **30ms(`moveInterval = 0.03`) 쓰로틀**로 보낸다(마우스 패드 모드에서는 호버를 쓰지 않고, 손가락 터치로 전환·뷰 밖으로 나감·잠금 때 `endPointerHover` 로 안전하게 내리며 마지막 좌표는 보낸다). `positionCursorLayer()` 는 `touchpadMode || pointerHovering` 이면 `cursorLayer` 와 `externalDisplay.updateCursor(...)` 를 보여 준다 — 일반 모드(`둘 다`) TV 미러링에서도 호버 중에는 화살표가 보이고, 겹침을 막기 위해 `screenPoint(forNormalized:)` 로 확대·팬을 역/순변환해 화살표 위치를 실제 영상 좌표에 맞췄다.
   - **좌표 일관성**: 클릭·더블클릭(탭)·우클릭·휠클릭·드래그 시작·휠 직전에 아직 안 보낸 `pendingMove` 를 버리고 이번 조작 좌표를 `pointerMove` 로 먼저 반영(`preparePointerForCommand`)해, 호버와 클릭 위치가 어긋나지 않는다.

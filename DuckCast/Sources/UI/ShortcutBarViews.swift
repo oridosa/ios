@@ -69,7 +69,9 @@ struct BottomShortcutBarView: View {
 
     var body: some View {
         let groups = runs
-        HStack(spacing: 30) {
+        // v0.3.14 빌드 30 — 그룹 상자(밑판·테두리·구분선)를 없애고 버튼 캡슐들이 영상 위에 가볍게 떠 있다.
+        // (인덕 님: "아래 단축바 한줄더 내려주고 테두리 투명으로해줘")
+        HStack(spacing: 18) {
             if groups.isEmpty {
                 groupBox(items: [], appendEdit: true)
             } else {
@@ -81,37 +83,33 @@ struct BottomShortcutBarView: View {
     }
 
     private func groupBox(items: [ShortcutBarItem], appendEdit: Bool) -> some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             ForEach(items.indices, id: \.self) { index in
-                if index > 0 {
-                    Rectangle().fill(DuckTheme.hairline).frame(width: 1, height: 36)
-                }
                 ShortcutActionButton(item: items[index], session: session, style: .grouped)
             }
             if appendEdit {
-                if !items.isEmpty {
-                    Rectangle().fill(DuckTheme.hairline).frame(width: 1, height: 36)
-                }
                 Button {
                     onEdit()
                 } label: {
                     Text("편집")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DuckTheme.text)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 15)
                         .frame(height: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(ShortcutActionButton.groupedFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(ShortcutActionButton.groupedStroke, lineWidth: 0.8)
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("단축모음 편집")
             }
         }
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuckTheme.groupFill))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(DuckTheme.controlStroke, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -191,6 +189,10 @@ struct ShortcutActionButton: View {
         .accessibilityAddTraits(live.active ? .isSelected : [])
     }
 
+    /// v0.3.14 빌드 30 — 하단(그룹) 버튼 캡슐: 밑판 없이 은은한 반투명 검정 + 아주 옅은 테두리.
+    static let groupedFill = Color.black.opacity(0.42)
+    static let groupedStroke = Color.white.opacity(0.08)
+
     private func foreground(live: ShortcutLiveState) -> Color {
         if !enabled { return DuckTheme.text3 }
         if live.active { return Color(red: 0.46, green: 0.74, blue: 1.0) }
@@ -204,7 +206,8 @@ struct ShortcutActionButton: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(live.active ? Color.blue.opacity(0.20) : DuckTheme.control)
         case .grouped:
-            Color.clear
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(live.active ? Color.blue.opacity(0.30) : ShortcutActionButton.groupedFill)
         }
     }
 
@@ -215,7 +218,8 @@ struct ShortcutActionButton: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(live.active ? DuckTheme.accentStroke : DuckTheme.controlStroke, lineWidth: 1)
         case .grouped:
-            EmptyView()
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(live.active ? DuckTheme.accentStroke : ShortcutActionButton.groupedStroke, lineWidth: 0.8)
         }
     }
 
