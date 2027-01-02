@@ -171,6 +171,21 @@ struct PCChatItem: Identifiable, Equatable {
     }
 }
 
+/// v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 로 지금 들어와 있는 기기 한 대(토큰·원문 주소는 없다).
+struct PCConnectedDevice: Identifiable, Equatable {
+    let id: String
+    /// `앱` · `웹 검수` · `웹 조종` · `TV` … 사람이 읽는 종류 이름.
+    var kindLabel: String = ""
+    /// 연결한 시각(epoch 초). 모르면 0.
+    var connectedAt: Double = 0
+    /// PC 가 시각을 이미 글자로 준 경우(`"01:42"`·`"01:42:10"`) 그 글자.
+    var connectedText: String = ""
+    /// 지금 이 기기가 PC 를 조종할 수 있는지(조종 허용).
+    var controlling: Bool = false
+    /// 일시정지 상태인지.
+    var paused: Bool = false
+}
+
 /// PC DuckCast `/state` 응답에서 앱이 쓰는 값만 추린 것.
 struct PCState: Equatable {
     var mode: String = "screen"
@@ -232,6 +247,10 @@ struct PCState: Equatable {
     var chatState: PCChatState? = nil
     /// v0.3.14 빌드 27 · PC v0.10.13 — `/state.api.chat == 1` 이면 `GET /api/chat`·`POST /api/chat` 을 쓸 수 있다.
     var apiChat: Int = 0
+    /// v0.3.14 빌드 31 · PC v0.10.15 — `/state` 가 알려 주는 `외부 연결` 접속 기기 목록(토큰 없음). 없으면 빈 배열.
+    var connectedDevices: [PCConnectedDevice] = []
+    /// 접속 기기 수 — 목록 없이 수만 알려 줘도 `들어온 N대` 로 보여 준다. 모르면 -1.
+    var connectedDeviceCount: Int = -1
     /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — `/state.api.recent == 1` 이면 `POST /api/playlist do=open` 으로
     /// 재생목록에 넣지 않고 링크를 바로 튼다(임시 `최근 재생` 작업 목록을 만들지 않는다).
     var apiRecent: Int = 0
@@ -585,6 +604,11 @@ struct PCState: Equatable {
             state.outsideLeft = max(0, pcIntValue(outside["left"]) ?? 0)
             state.outsideMost = max(0, pcIntValue(outside["most"]) ?? 0)
         }
+        // v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 접속 기기 목록(종류·연결 시각·조종 여부). 없으면 옛 PC → 빈 목록·-1.
+        applyConnectedDevices(root: root,
+                              door: root["door"] as? [String: Any],
+                              outside: root["outside"] as? [String: Any],
+                              to: &state)
         if let vod = root["vod"] as? [String: Any] {
             state.vodHLS = vod["hls"] as? String ?? ""
             state.vodGeneration = pcIntValue(vod["generation"]) ?? -1
@@ -635,6 +659,206 @@ struct PCState: Equatable {
             state.chatState = nil
         }
         return state
+    }
+
+    // MARK: - v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 접속 기기 목록
+
+    /// `/state` 의 root·door·outside 에서 접속 기기 목록을 찾아 읽는다.
+    /// PC 규격(필드 이름)이 최종 확정되기 전이라 `devices`·`people`·`clients`·`viewers`·`connected`
+    /// 같은 여러 이름과 `[{...}]` · `{list:[...], count:N}` · 숫자만(`count`) 꼴을 모두 너그럽게 받는다.
+    /// 토큰·주소 같은 민감한 값은 읽지 않는다.
+    static func applyConnectedDevices(root: [String: Any], door: [String: Any]?, outside: [String: Any]?, to state: inout PCState) {
+        var devices: [PCConnectedDevice] = []
+        var count: Int? = nil
+        var hasList = false
+        let containers: [[String: Any]?] = [outside, door, root]
+        for container in containers.compactMap({ $0 }) {
+            let found = parseDeviceContainer(container)
+            if found.hasList { hasList = true }
+            if devices.isEmpty, !found.devices.isEmpty { devices = found.devices }
+            if count == nil, let value = found.count { count = value }
+        }
+        state.connectedDevices = devices
+        if let count = count {
+            state.connectedDeviceCount = max(0, count)
+        } else if !devices.isEmpty {
+            state.connectedDeviceCount = devices.count
+        } else if hasList {
+            state.connectedDeviceCount = 0
+        } else {
+            state.connectedDeviceCount = -1
+        }
+    }
+
+    private struct DeviceContainerResult {
+        var devices: [PCConnectedDevice] = []
+        var count: Int? = nil
+        /// 목록 칸이 있었는지(비어 있는 목록 `[]` 도 `들어온 0대` 로 보여 준다).
+        var hasList = false
+    }
+
+    private static func parseDeviceContainer(_ dict: [String: Any]) -> DeviceContainerResult {
+        var result = DeviceContainerResult()
+        let listKeys = ["devices", "people", "clients", "guests", "visitors", "viewers",
+                        "connections", "sessions", "connected_devices", "connected"]
+        for key in listKeys {
+            guard let value = dict[key] else { continue }
+            if let rows = value as? [[String: Any]] {
+                result.hasList = true
+                if result.devices.isEmpty { result.devices = parseDeviceRows(rows) }
+                continue
+            }
+            if let nested = value as? [String: Any] {
+                // `{"list": [...], "count": N}` 꼴
+                for listKey in ["items", "list", "devices", "people", "rows", "all", "connected"] {
+                    if let rows = nested[listKey] as? [[String: Any]] {
+                        result.hasList = true
+                        if result.devices.isEmpty { result.devices = parseDeviceRows(rows) }
+                        break
+                    }
+                }
+                if result.count == nil {
+                    for countKey in ["count", "total", "n", "connected", "length"] {
+                        if let value = strictDeviceCount(nested[countKey]) { result.count = value; break }
+                    }
+                }
+                continue
+            }
+            if result.count == nil, let value = strictDeviceCount(value) { result.count = value }
+        }
+        // 따로 붙은 개수 칸(`device_count`·`people_count`·`looking` …).
+        if result.count == nil {
+            for key in ["device_count", "devices_count", "connected_count", "people_count",
+                        "guest_count", "visitors_count", "looking", "viewers"] {
+                if let value = strictDeviceCount(dict[key]) { result.count = value; break }
+            }
+        }
+        return result
+    }
+
+    /// 개수 칸 — JSON 참/거짓은 개수로 보지 않는다(NSNumber 로도 보이기 때문).
+    private static func strictDeviceCount(_ any: Any?) -> Int? {
+        guard let any = any, !(any is Bool) else { return nil }
+        if let number = any as? NSNumber { return max(0, number.intValue) }
+        if let value = any as? Int { return max(0, value) }
+        if let text = any as? String { return Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private static func parseDeviceRows(_ rows: [[String: Any]]) -> [PCConnectedDevice] {
+        var result: [PCConnectedDevice] = []
+        for (index, row) in rows.enumerated() {
+            let rawId = deviceText(row["id"]) ?? deviceText(row["key"]) ?? deviceText(row["did"]) ?? ""
+            let id = rawId.isEmpty ? "device-\(index)" : rawId
+            let rawKind = deviceText(row["kind"]) ?? deviceText(row["type"]) ?? deviceText(row["what"])
+                ?? deviceText(row["role"]) ?? deviceText(row["from"]) ?? deviceText(row["device"]) ?? ""
+            let pretty = deviceText(row["kind_text"]) ?? deviceText(row["kind_label"]) ?? deviceText(row["label"])
+                ?? deviceText(row["title"]) ?? deviceText(row["name"]) ?? ""
+            var device = PCConnectedDevice(id: id, kindLabel: deviceKindLabel(rawKind: rawKind, pretty: pretty))
+            // 연결 시각
+            for key in ["connected_at", "connectedAt", "since", "at", "first", "entered", "joined",
+                        "time", "start", "from_time", "first_at"] {
+                guard let value = row[key] else { continue }
+                let parsed = deviceTime(value)
+                if parsed.epoch > 0 || !parsed.text.isEmpty {
+                    device.connectedAt = parsed.epoch
+                    device.connectedText = parsed.text
+                    break
+                }
+            }
+            // 조종 여부 — 참/거짓 값과 `kind: "hand"` 같은 꼴 모두.
+            device.controlling = deviceFlag(row["controlling"]) ?? deviceFlag(row["control"])
+                ?? deviceFlag(row["can_control"]) ?? deviceFlag(row["hand"]) ?? deviceFlag(row["allowed"])
+                ?? deviceFlag(row["has_control"]) ?? deviceFlag(row["joystick"]) ?? deviceFlag(row["controller"]) ?? false
+            let lowerKind = rawKind.lowercased()
+            if !device.controlling && ["hand", "control", "web_hand", "web_control", "조종", "웹 조종"].contains(lowerKind) {
+                device.controlling = true
+            }
+            // 일시정지 여부
+            device.paused = deviceFlag(row["paused"]) ?? deviceFlag(row["pause"]) ?? deviceFlag(row["hold"])
+                ?? deviceFlag(row["frozen"]) ?? false
+            if !device.paused {
+                let status = (deviceText(row["state"]) ?? deviceText(row["status"]) ?? "").lowercased()
+                if ["paused", "pause", "hold", "stopped", "일시정지"].contains(status) { device.paused = true }
+            }
+            result.append(device)
+        }
+        return result
+    }
+
+    private static func deviceText(_ any: Any?) -> String? {
+        guard let any = any, !(any is Bool) else { return nil }
+        if let text = any as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let number = any as? NSNumber { return number.stringValue }
+        return nil
+    }
+
+    private static func deviceFlag(_ any: Any?) -> Bool? {
+        guard let any = any else { return nil }
+        if let flag = any as? Bool { return flag }
+        if let number = any as? NSNumber { return number.intValue != 0 }
+        if let text = any as? String {
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "on", "yes", "y": return true
+            case "0", "false", "off", "no", "n", "": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func deviceKindLabel(rawKind: String, pretty: String) -> String {
+        let key = rawKind.lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        let mapped: String?
+        switch key {
+        case "app", "ios", "iphone", "ipad", "duckcast": mapped = "앱"
+        case "web", "browser": mapped = "웹"
+        case "look", "web_look", "review", "web_review", "viewer": mapped = "웹 검수"
+        case "hand", "web_hand", "control", "web_control", "remote": mapped = "웹 조종"
+        case "tv", "dlna", "browser_tv": mapped = "TV"
+        case "pc", "windows": mapped = "PC"
+        default: mapped = nil
+        }
+        if let label = mapped { return label }
+        if !pretty.isEmpty { return pretty }
+        if !rawKind.isEmpty { return rawKind }
+        return "기기"
+    }
+
+    private static func deviceTime(_ any: Any) -> (epoch: Double, text: String) {
+        if any is Bool { return (0, "") }
+        if let number = any as? NSNumber {
+            var value = number.doubleValue
+            if value > 1_000_000_000_000 { value /= 1000 }   // 밀리초
+            return value > 1_000_000_000 ? (value, "") : (0, "")
+        }
+        guard let raw = any as? String else { return (0, "") }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return (0, "") }
+        if text.allSatisfy({ $0.isNumber }) {
+            var value = Double(text) ?? 0
+            if value > 1_000_000_000_000 { value /= 1000 }
+            return value > 1_000_000_000 ? (value, "") : (0, "")
+        }
+        if text.contains("T") || text.contains("-") {
+            let withFraction = ISO8601DateFormatter()
+            withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = withFraction.date(from: text) { return (date.timeIntervalSince1970, "") }
+            let plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
+            if let date = plain.date(from: text) { return (date.timeIntervalSince1970, "") }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            if let date = formatter.date(from: text) { return (date.timeIntervalSince1970, "") }
+        }
+        // 이미 사람이 읽는 시각(`01:42`·`01:42:10`).
+        return (0, text)
     }
 }
 

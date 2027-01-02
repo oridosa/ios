@@ -3042,6 +3042,9 @@ final class DuckCastSession: NSObject, ObservableObject {
     private var chatPollInFlight = false
     /// v0.3.14 빌드 28 · 클로드 `#898` — 보내기가 실패하면 성공할 때까지 같은 글 번호(`id`)를 다시 쓴다(PC 가 한 번만 받는다).
     private var pendingChatId: String? = nil
+    /// v0.3.14 빌드 31 · 클로드 `#902` — `pendingChatId` 를 만든 때의 글. **똑같은 글을 다시 보낼 때만** 그 `id` 를 쓴다.
+    /// 실패한 첫 글이 실제로는 PC 에 닿았는데 내용을 고쳐 같은 `id` 로 보내면 PC 가 중복으로 보고 버린다 → 글이 바뀌면 새 `id`.
+    private var pendingChatText: String? = nil
 
     /// 지금 한 줄 대화를 쓸 수 있는지 — PC v0.10.13+(`/state.api.chat == 1`)이고 `/state.chat.open == true` 일 때만.
     var chatAvailable: Bool {
@@ -3060,6 +3063,9 @@ final class DuckCastSession: NSObject, ObservableObject {
             chatRoom = info.room
             chatSince = 0
             if !chatItems.isEmpty { chatItems = [] }
+            // v0.3.14 빌드 31 — 새 방에는 지난 방의 글 번호(`id`)를 이어 쓰지 않는다.
+            pendingChatId = nil
+            pendingChatText = nil
         }
         if chatTimer == nil {
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -3079,6 +3085,9 @@ final class DuckCastSession: NSObject, ObservableObject {
             chatSince = 0
             if !chatRoom.isEmpty { chatRoom = "" }
             if !chatItems.isEmpty { chatItems = [] }
+            // v0.3.14 빌드 31 — 대화가 닫히면 실패했던 글 번호(`id`)도 잊는다(다음에 새 방에서 새 id).
+            pendingChatId = nil
+            pendingChatText = nil
         }
     }
 
@@ -3123,8 +3132,11 @@ final class DuckCastSession: NSObject, ObservableObject {
         }
         guard !chatSending, !uiLocked, let connection = connection, let token = token else { return false }
         chatSending = true
-        if pendingChatId == nil {
+        // v0.3.14 빌드 31 · 클로드 `#902` — 실패 뒤 **똑같은 글**을 다시 보낼 때만 같은 `id`(PC 가 한 번만 받는다).
+        // 글이 한 글자라도 바뀌면 새 `id` — 첫 글이 실제로 PC 에 닿았어도 고친 글이 중복으로 버려지지 않는다.
+        if pendingChatId == nil || pendingChatText != text {
             pendingChatId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            pendingChatText = text
         }
         let messageId = pendingChatId ?? ""
         let connectionId = connection.id
@@ -3136,6 +3148,7 @@ final class DuckCastSession: NSObject, ObservableObject {
                 guard self.connection?.id == connectionId, self.chatRoom == room else { return false }
                 if result.ok {
                     self.pendingChatId = nil
+                    self.pendingChatText = nil
                     self.mergeChatResult(result)
                     return true
                 }
@@ -3160,6 +3173,8 @@ final class DuckCastSession: NSObject, ObservableObject {
             chatRoom = result.room
             chatSince = 0
             chatItems = []
+            pendingChatId = nil
+            pendingChatText = nil
         }
         if result.n > chatSince { chatSince = result.n }
         if !result.items.isEmpty {

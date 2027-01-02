@@ -20,6 +20,8 @@ struct OutsideCard: View {
     @State private var qrImage: UIImage?
     /// v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화 입력칸.
     @State private var chatDraft = ""
+    /// v0.3.14 빌드 31 — 한 줄 대화 입력칸 포커스(Enter 로 보낸 뒤에도 유지).
+    @FocusState private var chatFocused: Bool
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     /// v0.3.10 · 클로드 #846-3 — 카드를 펴 둔 동안만 10초마다 상태를 새로 받는다(다른 기기가 코드를 썼을 때 QR/코드 갱신).
     private let slowTicker = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -128,6 +130,10 @@ struct OutsideCard: View {
                 errorRow(note)
             }
         }
+        // v0.3.14 빌드 31 · PC v0.10.15 — 지금 외부 연결로 들어와 있는 기기 목록(종류 · 연결 시각 · 조종 여부).
+        if let info = deviceInfo {
+            devicesSection(info)
+        }
         // v0.3.14 빌드 27 · PC v0.10.13 (클로드 #894/#895) — 한 줄 대화(외부 연결이 열려 있는 동안만).
         if session.chatAvailable {
             chatSection
@@ -166,10 +172,10 @@ struct OutsideCard: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 150)
+                    // v0.3.14 빌드 31 — 도구상자를 다시 열거나 카드를 펼칠 때(onAppear)도 항상 맨 아래(최신)에서 시작.
+                    .onAppear { scrollChatToBottom(proxy, animated: false) }
                     .onChange(of: session.chatItems.last?.n) { _ in
-                        if let last = session.chatItems.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
+                        scrollChatToBottom(proxy, animated: true)
                     }
                 }
             }
@@ -180,8 +186,13 @@ struct OutsideCard: View {
                     .foregroundStyle(DuckTheme.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
+                    .focused($chatFocused)
                     .submitLabel(.send)
-                    .onSubmit { sendChatDraft() }
+                    .onSubmit {
+                        sendChatDraft()
+                        // v0.3.14 빌드 31 — Enter 로 보낸 뒤에도 입력칸 포커스를 그대로 유지해 연달아 이어 적을 수 있게.
+                        refocusChatField()
+                    }
                     .padding(.horizontal, 10)
                     .frame(height: 34)
                     .background(
@@ -242,6 +253,131 @@ struct OutsideCard: View {
                 .fill(mine ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.06))
         )
         .id(item.id)
+    }
+
+    /// v0.3.14 빌드 31 — 한 줄 대화를 맨 아래(최신)로 내린다. 도구상자를 다시 열거나 카드를 펼칠 때(onAppear)와
+    /// 새 글이 올 때마다 불린다. 레이아웃이 끝난 다음 틱에 내려야 `onAppear` 직후에도 맨 아래로 간다.
+    private func scrollChatToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let last = session.chatItems.last else { return }
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        }
+    }
+
+    /// v0.3.14 빌드 31 — Enter 제출로 SwiftUI 가 포커스를 놓은 다음 틱에 다시 잡는다(연속 대화).
+    private func refocusChatField() {
+        DispatchQueue.main.async {
+            chatFocused = true
+        }
+        // 기기에 따라 시스템이 포커스를 조금 늦게 놓는 경우까지 한 번 더 잡아 준다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if !chatFocused {
+                chatFocused = true
+            }
+        }
+    }
+
+    // MARK: - v0.3.14 빌드 31 · PC v0.10.15 — 접속 기기 목록
+
+    private struct DeviceListInfo {
+        let devices: [PCConnectedDevice]
+        let count: Int
+    }
+
+    /// 목록이 비어 있어도 PC 가 수(`count`)를 알려 주면 `들어온 N대` 로 보여 준다. 둘 다 모르면(옛 PC) nil.
+    private var deviceInfo: DeviceListInfo? {
+        let devices = session.pcState.connectedDevices
+        let count = session.pcState.connectedDeviceCount
+        if devices.isEmpty && count < 0 { return nil }
+        return DeviceListInfo(devices: devices, count: max(count, devices.count))
+    }
+
+    private func devicesSection(_ info: DeviceListInfo) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+                Text("접속 기기")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(DuckTheme.text2)
+                Spacer(minLength: 0)
+                if !info.devices.isEmpty {
+                    Text("\(info.count)대")
+                        .font(.caption2)
+                        .foregroundStyle(DuckTheme.text3)
+                }
+            }
+            if info.devices.isEmpty {
+                Text("들어온 \(info.count)대")
+                    .font(.caption)
+                    .foregroundStyle(DuckTheme.text)
+            } else {
+                ForEach(info.devices) { device in
+                    deviceRow(device)
+                }
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(DuckTheme.hairline, lineWidth: 0.8)
+        )
+    }
+
+    private func deviceRow(_ device: PCConnectedDevice) -> some View {
+        let timeText = device.connectedText.isEmpty
+            ? (device.connectedAt > 0 ? OutsideCard.clockTime(device.connectedAt) : "")
+            : device.connectedText
+        return HStack(spacing: 5) {
+            Text(device.kindLabel.isEmpty ? "기기" : device.kindLabel)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(DuckTheme.text)
+            if !timeText.isEmpty {
+                Text("· \(timeText)")
+                    .font(.caption)
+                    .foregroundStyle(DuckTheme.text2)
+            }
+            Spacer(minLength: 0)
+            if device.paused {
+                Text("일시정지")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+            }
+            if device.controlling {
+                Text("조종 중")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.20)))
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+    }
+
+    private static let deviceClockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// 연결 시각(epoch 초) → `01:42` (기기 시간대).
+    static func clockTime(_ epoch: Double) -> String {
+        deviceClockFormatter.string(from: Date(timeIntervalSince1970: epoch))
     }
 
     private func sendChatDraft() {

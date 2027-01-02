@@ -289,25 +289,13 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
 
     private func positionCursorLayer() {
         guard let session = session else { return }
-        // v0.3.14 빌드 29 — 마우스 패드(`touchpadMode`)뿐 아니라 블루투스 마우스 호버(`pointerHovering`)일 때도
-        // 화살표를 보여 준다. 일반 모드 TV 미러링에서도 화살표가 선명하게 보인다.
+        // v0.3.14 빌드 31 — 아이패드 본체 화면에는 덕캐스트 가상 화살표(`cursorLayer`)를 그리지 않는다.
+        // (iPadOS 시스템 마우스 포인터 + PC 영상 속 실제 PC 커서 + 덕캐스트 가상 화살표가 3중으로 겹치던 문제)
+        // 가상 화살표는 TV 외부 화면(`externalDisplay.updateCursor`)에만 그린다.
+        cursorLayer.isHidden = true
+        // 마우스 패드(`touchpadMode`)·블루투스 마우스 호버(`pointerHovering`)일 때
         let showCursor = touchpadMode || pointerHovering
-        cursorLayer.isHidden = !showCursor
-        if showCursor {
-            // 영상 안 비율 좌표 → 지금 화면에 그려지는 위치(확대·팬 반영). 확대 중에도 클릭 지점과 화살표가 겹친다.
-            let anchor = screenPoint(forNormalized: session.cursorPoint)
-            // 화살표 꼭짓점(tip)이 오른쪽/아래 끝(bounds.maxX - 2, bounds.maxY - 2)까지 닿게 한다.
-            // (화살표 몸통은 화면 밖으로 조금 나가도 된다 — PC 로 보내는 좌표는 그대로.)
-            let maxX = max(bounds.minX, bounds.maxX - 2)
-            let maxY = max(bounds.minY, bounds.maxY - 2)
-            let x = min(max(anchor.x, bounds.minX), maxX)
-            let y = min(max(anchor.y, bounds.minY), maxY)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            cursorLayer.frame = CGRect(origin: CGPoint(x: x, y: y), size: cursorSize)
-            CATransaction.commit()
-        }
-        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다.
+        // 외부 TV 위에만 같은 위치에 가상 커서를 그린다.
         // - 마우스 패드(`touchpadMode`): `TV만` 모드에서만 (기존) — `둘 다` 모드의 TV 에는 PC 화면만 깨끗하게 보낸다.
         // - v0.3.14 빌드 29 — 블루투스 마우스 호버(`pointerHovering`)는 일반 모드 TV 미러링(`둘 다`)에서도 화살표를 보여 준다.
         let tvCursorVisible = showCursor
@@ -450,7 +438,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         padTapRecognizer.isEnabled = on
         padTwoFingerTapRecognizer.isEnabled = on
         padTwoFingerPanRecognizer.isEnabled = on
-        cursorLayer.isHidden = !on
+        // v0.3.14 빌드 31 — 아이패드 본체 화면에는 가상 화살표를 그리지 않는다(TV 외부 화면에만).
+        cursorLayer.isHidden = true
         if on {
             positionCursorLayer()
         } else {
