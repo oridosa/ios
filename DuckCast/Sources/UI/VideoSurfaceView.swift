@@ -16,7 +16,7 @@ import QuartzCore
 struct VideoSurfaceView: UIViewRepresentable {
     @ObservedObject var session: DuckCastSession
     /// v0.3.14 빌드 30 — 아이패드 상·하단 단축모음 바가 덮는 높이(화면 좌표).
-    /// 원본 비율(`aspectFit`)·미확대일 때만 영상을 이 사이(안전 밴드)에 맞춘다.
+    /// 원본 비율(`aspectFit`)·늘리기(`fill`)일 때 영상을 이 상단 바 아래에서 시작하게 맞춘다.
     var barTopInset: CGFloat = 0
     var barBottomInset: CGFloat = 0
 
@@ -48,7 +48,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var videoDetached = false
     private var locked = false
     /// v0.3.14 빌드 30 — 상·하단 단축모음 바가 덮는 높이(화면 좌표).
-    /// 원본 비율·미확대일 때 영상을 이 사이(안전 밴드)에 맞춰 맨 아래 윈도우 작업표시줄까지 다 보이게 한다.
+    /// 원본 비율·미확대일 때 영상을 상·하단 바 사이(안전 밴드)에 맞춰 맨 아래 윈도우 작업표시줄까지 다 보이게 한다.
+    /// v0.3.14 빌드 31 — 늘리기(`fill`)도 상단 바 아래에서 시작해 PC 화면 맨 위(크롬 탭 줄·창 버튼)를 가리지 않는다.
     private var topBarInset: CGFloat = 0
     private var bottomBarInset: CGFloat = 0
 
@@ -185,8 +186,15 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     /// v0.3.14 빌드 30 — 영상을 그리는 상자(뷰 좌표).
     /// - 원본 비율(`aspectFit`)이고 확대 전: 상·하단 단축모음 바 사이의 안전 밴드에 맞춘다
     ///   (16:9 PC 화면 맨 아래 윈도우 작업표시줄까지 100% 보이게).
-    /// - 가득 채우기(`aspectFill`)·늘리기(`fill`)·확대/이동 중: 빌드 29처럼 화면 전체(단축모음 바 뒤·안전 영역까지)가 기준이다.
+    /// - 가득 채우기(`aspectFill`)·확대/이동 중: 빌드 29처럼 화면 전체(단축모음 바 뒤·안전 영역까지)가 기준이다.
+    /// - v0.3.14 빌드 31 — 늘리기(`fill`): **상단 바 아래에서 시작**해 PC 화면 맨 위(크롬 탭 줄·창 최소화/닫기 버튼)가
+    ///   `DuckCast v0.3.14` 바 뒤에 가려지지 않게 하고, 아래는 빌드 30처럼 화면 끝(투명 단축바 뒤 작업표시줄)까지 채운다.
     private func videoBox() -> CGRect {
+        if fitMode == .fill {
+            let top = min(max(0, topBarInset), max(0, bounds.height - 1))
+            return CGRect(x: bounds.minX, y: bounds.minY + top,
+                          width: bounds.width, height: bounds.height - top)
+        }
         guard fitMode == .aspectFit, !isZoomedOrPanned else { return bounds }
         let top = min(max(0, topBarInset), max(0, bounds.height - 1))
         let bottom = min(max(0, bottomBarInset), max(0, bounds.height - top - 1))

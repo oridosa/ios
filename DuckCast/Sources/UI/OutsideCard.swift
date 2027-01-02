@@ -339,10 +339,19 @@ struct OutsideCard: View {
             Text(device.kindLabel.isEmpty ? "기기" : device.kindLabel)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(DuckTheme.text)
+                .fixedSize()
+            if !device.displayName.isEmpty && device.displayName != device.kindLabel {
+                Text(device.displayName)
+                    .font(.caption2)
+                    .foregroundStyle(DuckTheme.text3)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
             if !timeText.isEmpty {
                 Text("· \(timeText)")
                     .font(.caption)
                     .foregroundStyle(DuckTheme.text2)
+                    .fixedSize()
             }
             Spacer(minLength: 0)
             if device.paused {
@@ -352,6 +361,7 @@ struct OutsideCard: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.orange.opacity(0.18)))
+                    .fixedSize()
             }
             if device.controlling {
                 Text("조종 중")
@@ -360,6 +370,7 @@ struct OutsideCard: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.accentColor.opacity(0.20)))
+                    .fixedSize()
             }
         }
         .padding(.horizontal, 7)

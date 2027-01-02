@@ -172,17 +172,20 @@ struct PCChatItem: Identifiable, Equatable {
 }
 
 /// v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 로 지금 들어와 있는 기기 한 대(토큰·원문 주소는 없다).
+/// PC `v0.10.15` 규격: `/state.door.devices` 의 `{id, kind, name, since, seen, hand, jobs, state, me}`.
 struct PCConnectedDevice: Identifiable, Equatable {
     let id: String
     /// `앱` · `웹 검수` · `웹 조종` · `TV` … 사람이 읽는 종류 이름.
     var kindLabel: String = ""
+    /// PC 가 준 표시용 기기 이름(예: `아이패드 앱`). 없으면 빈 문자열.
+    var displayName: String = ""
     /// 연결한 시각(epoch 초). 모르면 0.
     var connectedAt: Double = 0
     /// PC 가 시각을 이미 글자로 준 경우(`"01:42"`·`"01:42:10"`) 그 글자.
     var connectedText: String = ""
-    /// 지금 이 기기가 PC 를 조종할 수 있는지(조종 허용).
+    /// 지금 이 기기가 PC 를 조종할 수 있는지(`hand == "control"`).
     var controlling: Bool = false
-    /// 일시정지 상태인지.
+    /// 일시정지 상태인지(`state == "paused"`).
     var paused: Bool = false
 }
 
@@ -251,6 +254,8 @@ struct PCState: Equatable {
     var connectedDevices: [PCConnectedDevice] = []
     /// 접속 기기 수 — 목록 없이 수만 알려 줘도 `들어온 N대` 로 보여 준다. 모르면 -1.
     var connectedDeviceCount: Int = -1
+    /// v0.3.14 빌드 31 · PC v0.10.15 — `/state.api.devices == 1` 이면 `/state.door.devices` 접속 기기 목록을 준다.
+    var apiDevices: Int = 0
     /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — `/state.api.recent == 1` 이면 `POST /api/playlist do=open` 으로
     /// 재생목록에 넣지 않고 링크를 바로 튼다(임시 `최근 재생` 작업 목록을 만들지 않는다).
     var apiRecent: Int = 0
@@ -354,6 +359,8 @@ struct PCState: Equatable {
     var hasShutdownAPI: Bool { apiShutdown >= 1 }
     /// v0.3.14 빌드 27 · PC v0.10.13 — 한 줄 대화(`/api/chat`)를 쓸 수 있는지.
     var hasChatAPI: Bool { apiChat >= 1 }
+    /// v0.3.14 빌드 31 · PC v0.10.15 — `/state.door.devices` 접속 기기 목록을 알려 주는지.
+    var hasDevicesAPI: Bool { apiDevices >= 1 }
     /// v0.3.14 빌드 28 · PC v0.10.13 `#896` — 목록 없이 바로 트는 `do=open` 을 쓸 수 있는지.
     var hasRecentAPI: Bool { apiRecent >= 1 }
     var hasSoundToSetting: Bool { !screenSoundTo.isEmpty }
@@ -586,6 +593,7 @@ struct PCState: Equatable {
             state.apiShutdown = pcIntValue(api["shutdown"]) ?? 0
             state.apiChat = pcIntValue(api["chat"]) ?? 0
             state.apiRecent = pcIntValue(api["recent"]) ?? 0
+            state.apiDevices = pcIntValue(api["devices"]) ?? 0
         }
         if let source = root["source"] as? [String: Any] {
             state.sourceKind = source["kind"] as? String ?? ""
@@ -664,9 +672,9 @@ struct PCState: Equatable {
     // MARK: - v0.3.14 빌드 31 · PC v0.10.15 — `외부 연결` 접속 기기 목록
 
     /// `/state` 의 root·door·outside 에서 접속 기기 목록을 찾아 읽는다.
-    /// PC 규격(필드 이름)이 최종 확정되기 전이라 `devices`·`people`·`clients`·`viewers`·`connected`
-    /// 같은 여러 이름과 `[{...}]` · `{list:[...], count:N}` · 숫자만(`count`) 꼴을 모두 너그럽게 받는다.
-    /// 토큰·주소 같은 민감한 값은 읽지 않는다.
+    /// PC v0.10.15 규격은 `/state.door.devices` (`[{id, kind, name, since, seen, hand, jobs, state, me}]`)
+    /// 이고, 그 밖에 `people`·`clients`·`viewers`·`connected` 같은 이름과 `{list:[...], count:N}` · 숫자만 꼴도
+    /// 너그럽게 받는다. 토큰·주소 같은 민감한 값은 읽지 않는다.
     static func applyConnectedDevices(root: [String: Any], door: [String: Any]?, outside: [String: Any]?, to state: inout PCState) {
         var devices: [PCConnectedDevice] = []
         var count: Int? = nil
@@ -755,7 +763,8 @@ struct PCState: Equatable {
             let pretty = deviceText(row["kind_text"]) ?? deviceText(row["kind_label"]) ?? deviceText(row["label"])
                 ?? deviceText(row["title"]) ?? deviceText(row["name"]) ?? ""
             var device = PCConnectedDevice(id: id, kindLabel: deviceKindLabel(rawKind: rawKind, pretty: pretty))
-            // 연결 시각
+            device.displayName = deviceText(row["name"]) ?? ""
+            // 연결 시각 (`v0.10.15` 규격: `since` = epoch 초, `seen` = 마지막으로 본 지 몇 초)
             for key in ["connected_at", "connectedAt", "since", "at", "first", "entered", "joined",
                         "time", "start", "from_time", "first_at"] {
                 guard let value = row[key] else { continue }
@@ -766,15 +775,15 @@ struct PCState: Equatable {
                     break
                 }
             }
-            // 조종 여부 — 참/거짓 값과 `kind: "hand"` 같은 꼴 모두.
-            device.controlling = deviceFlag(row["controlling"]) ?? deviceFlag(row["control"])
-                ?? deviceFlag(row["can_control"]) ?? deviceFlag(row["hand"]) ?? deviceFlag(row["allowed"])
+            // 조종 여부 — `v0.10.15` 규격 `hand: "control" | "view"` 과 참/거짓 값 모두.
+            device.controlling = deviceFlag(row["hand"]) ?? deviceFlag(row["controlling"]) ?? deviceFlag(row["control"])
+                ?? deviceFlag(row["can_control"]) ?? deviceFlag(row["allowed"])
                 ?? deviceFlag(row["has_control"]) ?? deviceFlag(row["joystick"]) ?? deviceFlag(row["controller"]) ?? false
             let lowerKind = rawKind.lowercased()
             if !device.controlling && ["hand", "control", "web_hand", "web_control", "조종", "웹 조종"].contains(lowerKind) {
                 device.controlling = true
             }
-            // 일시정지 여부
+            // 일시정지 여부 (`v0.10.15` 규격: `state: "on" | "paused"`)
             device.paused = deviceFlag(row["paused"]) ?? deviceFlag(row["pause"]) ?? deviceFlag(row["hold"])
                 ?? deviceFlag(row["frozen"]) ?? false
             if !device.paused {
@@ -802,8 +811,8 @@ struct PCState: Equatable {
         if let number = any as? NSNumber { return number.intValue != 0 }
         if let text = any as? String {
             switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "1", "true", "on", "yes", "y": return true
-            case "0", "false", "off", "no", "n", "": return false
+            case "1", "true", "on", "yes", "y", "control", "hand": return true
+            case "0", "false", "off", "no", "n", "", "view", "look": return false
             default: return nil
             }
         }
