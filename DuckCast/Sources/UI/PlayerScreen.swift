@@ -91,6 +91,19 @@ struct PlayerScreen: View {
             .first(where: { $0.isKeyWindow })?.safeAreaInsets.top ?? 0
     }
 
+    /// v0.3.14 빌드 29 — 아이패드 아래쪽 안전 영역(홈 인디케이터). 영상 가득 채우기에서 오버레이 여백에 쓴다.
+    private var bottomSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow })?.safeAreaInsets.bottom ?? 0
+    }
+
+    /// v0.3.14 빌드 29 — 아이패드 상·하단 단축모음 바 높이(영상이 바 뒤까지 가득 차므로 겹침 여백 계산에 쓴다).
+    /// 상단: 버튼 38 + 위아래 8+8 = 54 / 하단: 버튼 38 + 위아래 10+10 = 58.
+    private var padTopBarHeight: CGFloat { 54 }
+    private var padBottomBarHeight: CGFloat { 58 }
+
     var body: some View {
         GeometryReader { geometry in
             Group {
@@ -446,7 +459,23 @@ struct PlayerScreen: View {
     // MARK: - 아이패드: 상·하단 단축모음 바 + 100% 영상 + 오른쪽 반투명 도구창
 
     private func padLayout(width: CGFloat, height: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
+        // v0.3.14 빌드 29 — PC 화면 가득 채우기: 영상 표면이 화면 끝(위·아래 단축모음 바 뒤·안전 영역)까지
+        // 바닥에 가득 깔리고, 위·아래 단축모음 바는 그 위에 떠서 겹친다(인덕 님: "화면가득채우게해줘 … 단축바에 가려져도 괜찮으니").
+        // 오른쪽 반투명 도구창은 예전처럼 바 사이(가운데 밴드)에 겹쳐 둔다.
+        let bottomOverlay = bottomSafeInset + (barStore.visible ? padBottomBarHeight : 0)
+        let topOverlay = topSafeInset + (barStore.visible ? padTopBarHeight : 0)
+        return ZStack(alignment: .topLeading) {
+            // 바닥 가득 PC 영상(확대·팬·채우기까지 단축바 뒤로 꽉 찬다).
+            VideoArea(showsTrackpadButtons: true,
+                      mediaHeaderLeading: 12,
+                      mediaHeaderTop: topOverlay,
+                      mediaKeyboardEnabled: !inputBarVisible,
+                      mediaBarsVisible: $mediaBarsVisible,
+                      mediaBottomInset: bottomOverlay,
+                      bottomOverlayInset: bottomOverlay)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
                 if barStore.visible {
                     // v0.3.13 빌드 25 — 링크 재생 중 재생바가 숨으면 상단 바(≡·상태·단축·도구 토글)도 함께 숨는다.
@@ -462,22 +491,15 @@ struct PlayerScreen: View {
                             }
                         }
                 }
-                // PC 영상은 도구창을 열어도 100% 가로 폭 그대로다(예전처럼 HStack 으로 옆에 붙여 줄이지 않는다).
-                // v0.3.13 빌드 25 — 아이패드 도구창(sidebarOpen)은 기본으로 열려 있어 자동 숨김을 멈추게 하지 않는다.
-                // (열려 있어도 재생바·상단 바가 숨고, 영상을 탭하면 함께 돌아온다.)
-                VideoArea(showsTrackpadButtons: true,
-                          mediaHeaderLeading: 12,
-                          mediaHeaderTop: 0,
-                          mediaKeyboardEnabled: !inputBarVisible,
-                          mediaBarsVisible: $mediaBarsVisible)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // v0.3.13 — 오른쪽 반투명 블러 오버레이 도구창(6장 구조). 영상 영역(상·하단 바 사이) 위에 겹쳐 뜬다.
-                    .overlay(alignment: .trailing) {
-                        if sidebarOpen {
-                            panelOverlay(width: width)
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
-                        }
+                // 가운데 밴드 — 오른쪽 반투명 도구창만 겹쳐 두고 나머지 영역 터치는 바닥 영상으로 그대로 내려간다.
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    if sidebarOpen {
+                        panelOverlay(width: width)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if barStore.visible {
                     // v0.3.14 — 링크 재생 중 재생바가 숨으면 위·아래 커스텀 단축모음 바도 함께 숨는다.
                     // (레이아웃은 그대로 두고 투명도만 바꿔 영상 크기가 튀지 않게 한다.
@@ -673,6 +695,10 @@ struct VideoArea: View {
     var mediaControlsPinned: Bool = false
     /// v0.3.9 — 하단 컨트롤 바 보임/숨김(PlayerScreen 의 [도구 열기] 도 이 값을 본다).
     @Binding var mediaBarsVisible: Bool
+    /// v0.3.14 빌드 29 — 화면 가득 채운 영상 위의 링크 재생 하단바가 아래 단축모음 바(·홈 인디케이터)를 피할 여백.
+    var mediaBottomInset: CGFloat = 0
+    /// v0.3.14 빌드 29 — 영상 위에 뜨는 조작 배지(`zoomBadge`·마우스 패드 버튼)가 아래 단축모음 바(·홈 인디케이터)를 피할 여백.
+    var bottomOverlayInset: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -696,7 +722,7 @@ struct VideoArea: View {
                 VStack {
                     Spacer()
                     TrackpadClickButtons()
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 14 + bottomOverlayInset)
                 }
             }
             if session.mediaActive {
@@ -705,7 +731,8 @@ struct VideoArea: View {
                                    headerTop: mediaHeaderTop,
                                    keyboardEnabled: mediaKeyboardEnabled,
                                    barsVisible: $mediaBarsVisible,
-                                   controlsPinned: mediaControlsPinned)
+                                   controlsPinned: mediaControlsPinned,
+                                   bottomInset: mediaBottomInset)
                     .transition(.opacity)
             }
         }
@@ -728,7 +755,9 @@ struct VideoArea: View {
                         .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 12 + bottomOverlayInset)
             }
         }
     }

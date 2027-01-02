@@ -7,12 +7,18 @@
 | 앱 | 설명 | 상태 |
 | --- | --- | --- |
 | [`hello-duck`](hello-duck) | 안녕, 인덕님! 무서명 `.ipa` 빌드 테스트용 SwiftUI 앱 (iOS/iPadOS 겸용) | v0.1.0 |
-| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.14 (빌드 28) |
+| [`DuckCast`](DuckCast) | PC DuckCast 화면·소리를 받는 iOS/iPadOS 네이티브 수신기. Vision QR · 저지연/부드러움 자동 전환 · 터치 스크롤·핀치 확대 · 마우스 패드 · 외부 TV 출력 · 허락 기기 제어 · 파일 주고받기/재생목록/HLS·파일 바로 재생 · 새로고침(앱 재실행 수준) · 미니멀 엣지 바(상·하단 커스텀 단축모음 바·편집) · 오른쪽 반투명 오버레이 도구창 6장 · 클립보드 링크 재생 · 8765 화면 PIN 재생목록 · 화질 선택 · 잠금모드 · 백그라운드 AirPlay · 반응형 UI | v0.3.14 (빌드 29) |
 
 ## DuckCast iOS/iPadOS 수신기 (v0.3.14)
 
 PC의 DuckCast(`http://<IP>:8765/?pin=######`)가 띄우는 QR 코드를 찍으면 바로 연결되는 네이티브 수신기입니다.
 
+- **v0.3.14 빌드 29 (TV 미러링 화살표 커서 + 블루투스 마우스 호버 · PC 화면 조작 시 오른쪽 도구상자만 자동 숨김 · PC 화면 가득 채우기 — 2027-01-02)**:
+  - **블루투스 마우스 호버(`UIHoverGestureRecognizer`) + TV 미러링 화살표**: `PlayerSurfaceView` 에 `UIHoverGestureRecognizer` 를 붙여 마우스 호버 시작/이동/종료 때 `session.cursorPoint` 를 갱신하고 `positionCursorLayer()` 로 **즉시(0ms 로컬)** 가상 화살표를 그리며, PC 로는 이동 좌표(`m`)를 기존 `queueMove` **30ms(`moveInterval = 0.03`) 쓰로틀**로 보낸다(마우스 패드 모드에서는 호버를 쓰지 않고, 손가락 터치로 전환·뷰 밖으로 나감·잠금 때 `endPointerHover` 로 안전하게 내리며 마지막 좌표는 보낸다). `positionCursorLayer()` 는 `touchpadMode || pointerHovering` 이면 `cursorLayer` 와 `externalDisplay.updateCursor(...)` 를 보여 준다 — 일반 모드(`둘 다`) TV 미러링에서도 호버 중에는 화살표가 보이고, 겹침을 막기 위해 `screenPoint(forNormalized:)` 로 확대·팬을 역/순변환해 화살표 위치를 실제 영상 좌표에 맞췄다.
+  - **좌표 일관성**: 클릭·더블클릭(탭)·우클릭·휠클릭·드래그 시작·휠 직전에 아직 안 보낸 `pendingMove` 를 버리고 이번 조작 좌표를 `pointerMove` 로 먼저 반영(`preparePointerForCommand`)해, 호버와 클릭 위치가 어긋나지 않는다.
+  - **PC 화면 조작 시 오른쪽 반투명 `도구상자(사이드바)`만 자동 숨김**: `PlayerSurfaceView` 의 PC 클릭·우클릭·휠클릭·드래그 시작·마우스 패드 이동/클릭·휠 스크롤에서 `session.requestSidebarCollapse()` 를 불러 오른쪽 도구창만 접는다. 위·아래 `단축모음 바` 는 자동 숨김하지 않고(인덕 님: "단축모음바는 숨기지머 그건 사용해야해") `≡` 메뉴의 `단축모음 숨기기/꺼내기` 수동 제어도 그대로다.
+  - **PC 화면 가득 채우기(단축모음 바 뒤까지 확장)**: 아이패드 `padLayout` 을 `ZStack` 으로 바꿔 `VideoArea`(PC 영상 표면 + 핀치 줌/팬 + `채우기`)가 안전 영역까지 화면 바닥 가득 깔리고(`ignoresSafeArea()`), 위·아래 `단축모음 바` 는 그 위에 떠서 겹친다. 오른쪽 도구창은 바 사이(가운데 밴드)에 그대로 겹쳐 둔다. 겹친 바·홈 인디케이터를 피해 링크 재생 하단바(`bottomInset`)·확대/마우스 패드 배지(`bottomOverlayInset`)·제목 줄(`mediaHeaderTop`) 여백을 보정했고, `touchesBegan`·`normalized(_:)`·`visibleContentRect()`·`clampPan` 이 모두 전체 화면 `bounds` 기준으로 계산돼 터치/호버/클릭 좌표와 그려지는 영상이 일치한다. 링크 재생 몰입 모드 자동 숨김은 그대로다.
+  - 버전 `0.3.14` (빌드 `29`).
 - **v0.3.14 빌드 28 (PC v0.10.13 `#896`·`#898` 피드백 3건 — `do=open` 바로 재생 · 단축키 해제도 `off_text` 그대로 · 한 줄 대화 전송 실패 시 글·`id` 유지 — 2027-01-01)**:
   - **`POST /api/playlist do=open` 연동 (`#896`, `#898`)**: `/state.api.recent == 1` 인 새 PC 에서는 링크 바로 재생(`url`)과 복사한 영상 링크(`clip`)를 `{"do":"open","url":".."}` / `{"do":"open","clip":".."}` **한 번**으로 부른다. 임시 `최근 재생` 작업 목록을 PC 에 만들지도, 넣지도, 비우지도 않는다(답 모양과 실패 `error`·HTTP 상태는 `do=play` 와 같음). `/state.api.recent != 1` 인 옛 PC 에서만 기존 숨은 작업 목록(`최근 재생`) 폴백을 쓴다. `＋ 추가` 피커·클립보드 `추가`만 `do=add` 이다.
   - **단축키 해제 때도 `off_text` 그대로 (`#898`)**: `hotkey` 로 조종이 해제됐을 때 하드코딩 `PC에서 다시 허용해 주세요.` 대신 PC 가 보낸 `/state.control.off_text` 를 먼저 그대로 보여 준다(가림막만 걷은 첫 번째 누름은 잠기지 않아 앱에서 바로 다시 켤 수 있다는 PC 안내 포함). `off_text` 가 비어 있을 때만 기존 fallback 문구를 쓴다 — 토스트(`controlOffMessage`)·`제어` 카드 안내(`controlRevokedHint`) 모두.

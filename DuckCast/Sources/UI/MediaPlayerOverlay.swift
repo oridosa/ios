@@ -194,6 +194,8 @@ struct MediaPlayerOverlay: View {
     /// v0.3.13 빌드 25 — 도구창(아이폰 도구 시트 등)이 열려 있는지.
     /// true 인 동안은 자동 숨김을 멈추고(도구를 쓰는 중 상단 바·재생바가 사라지지 않게) 컨트롤을 보여 둔다.
     var controlsPinned: Bool = false
+    /// v0.3.14 빌드 29 — 화면 가득 채운 영상(아이패드)에서 하단 재생바가 아래 단축모음 바·홈 인디케이터를 피할 여백.
+    var bottomInset: CGFloat = 0
 
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
@@ -253,7 +255,7 @@ struct MediaPlayerOverlay: View {
                     if barsVisible {
                         bottomBar(availableWidth: geo.size.width)
                             .padding(.horizontal, 10)
-                            .padding(.bottom, 8)
+                            .padding(.bottom, 8 + bottomInset)
                             .transition(.opacity)
                     }
                 }

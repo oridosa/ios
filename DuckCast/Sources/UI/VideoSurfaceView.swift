@@ -59,6 +59,11 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     private var secondaryTapRecognizer: UITapGestureRecognizer!
     /// v0.3.12 빌드 22 — 블루투스 마우스 가운데(휠) 단추(middle click · `UIEvent.ButtonMask` 1<<2).
     private var tertiaryTapRecognizer: UITapGestureRecognizer!
+    /// v0.3.14 빌드 29 — 블루투스 마우스(간접 포인터) 호버. 클릭하지 않고 마우스만 올려놓아도
+    /// 가상 화살표(0ms 로컬)와 PC 좌표(30ms 쓰로틀)가 따라온다.
+    private var hoverRecognizer: UIHoverGestureRecognizer!
+    /// v0.3.14 빌드 29 — 마우스 호버가 지금 이 화면 위에 있는지(일반 모드 · 블루투스 마우스).
+    private var pointerHovering = false
     /// 핀치가 도는 동안에는 pan 이 확대 화면을 함부로 밀지 않는다(확대 중 화면이 튀던 원인).
     private var pinching = false
     private var lastPinchEnd = Date.distantPast
@@ -184,13 +189,20 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         guard locked != on else { return }
         locked = on
         isUserInteractionEnabled = !on
-        if on { cancelActiveGestures() }
+        if on {
+            cancelActiveGestures()
+            endPointerHover(flush: false)
+        }
     }
 
     // MARK: - 손가락 닿음 → 조작 감지(저지연)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        if touches.contains(where: { $0.type == .direct }) {
+            // v0.3.14 빌드 29 — 호버 중에 손가락 터치로 바뀌면 호버 화살표를 안전하게 내린다.
+            endPointerHover(flush: true)
+        }
         session?.noteUserInteraction()
     }
 
@@ -234,32 +246,46 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
 
     private func positionCursorLayer() {
         guard let session = session else { return }
-        let showCursor = touchpadMode
+        // v0.3.14 빌드 29 — 마우스 패드(`touchpadMode`)뿐 아니라 블루투스 마우스 호버(`pointerHovering`)일 때도
+        // 화살표를 보여 준다. 일반 모드 TV 미러링에서도 화살표가 선명하게 보인다.
+        let showCursor = touchpadMode || pointerHovering
         cursorLayer.isHidden = !showCursor
-        if touchpadMode {
-            let rect = contentRect()
-            if rect.width > 0, rect.height > 0 {
-                let point = session.cursorPoint
-                let anchor = CGPoint(x: rect.minX + point.x * rect.width,
-                                     y: rect.minY + point.y * rect.height)
-                // 화살표 꼭짓점(tip)이 오른쪽/아래 끝(bounds.maxX - 2, bounds.maxY - 2)까지 닿게 한다.
-                // (화살표 몸통은 화면 밖으로 조금 나가도 된다 — PC 로 보내는 좌표는 그대로.)
-                let maxX = max(bounds.minX, bounds.maxX - 2)
-                let maxY = max(bounds.minY, bounds.maxY - 2)
-                let x = min(max(anchor.x, bounds.minX), maxX)
-                let y = min(max(anchor.y, bounds.minY), maxY)
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                cursorLayer.frame = CGRect(origin: CGPoint(x: x, y: y), size: cursorSize)
-                CATransaction.commit()
-            }
+        if showCursor {
+            // 영상 안 비율 좌표 → 지금 화면에 그려지는 위치(확대·팬 반영). 확대 중에도 클릭 지점과 화살표가 겹친다.
+            let anchor = screenPoint(forNormalized: session.cursorPoint)
+            // 화살표 꼭짓점(tip)이 오른쪽/아래 끝(bounds.maxX - 2, bounds.maxY - 2)까지 닿게 한다.
+            // (화살표 몸통은 화면 밖으로 조금 나가도 된다 — PC 로 보내는 좌표는 그대로.)
+            let maxX = max(bounds.minX, bounds.maxX - 2)
+            let maxY = max(bounds.minY, bounds.maxY - 2)
+            let x = min(max(anchor.x, bounds.minX), maxX)
+            let y = min(max(anchor.y, bounds.minY), maxY)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            cursorLayer.frame = CGRect(origin: CGPoint(x: x, y: y), size: cursorSize)
+            CATransaction.commit()
         }
-        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다. (`TV만` 모드에서 아이패드를 마우스 패드로 쓸 때만 —
-        //  `둘 다` 모드의 TV 에는 PC 화면만 깨끗하게 보낸다.)
+        // 외부 TV 위에도 같은 위치에 가상 커서를 그린다.
+        // - 마우스 패드(`touchpadMode`): `TV만` 모드에서만 (기존) — `둘 다` 모드의 TV 에는 PC 화면만 깨끗하게 보낸다.
+        // - v0.3.14 빌드 29 — 블루투스 마우스 호버(`pointerHovering`)는 일반 모드 TV 미러링(`둘 다`)에서도 화살표를 보여 준다.
+        let tvCursorVisible = showCursor
+            && (session.externalTakesOverIPad || pointerHovering)
+            && session.controlEnabled && session.pcState.controlAllowed
         session.externalDisplay.updateCursor(point: session.cursorPoint,
-                                              visible: touchpadMode && session.externalTakesOverIPad
-                                                  && session.controlEnabled && session.pcState.controlAllowed,
+                                              visible: tvCursorVisible,
                                               videoSize: videoSize)
+    }
+
+    /// v0.3.14 빌드 29 — 영상 안 비율 좌표(0~1) → 지금 화면에 그려지는 위치(확대·팬 반영).
+    /// `normalized(_:)` 의 역변환으로, 호버 화살표가 실제 영상 위치(터치·클릭 좌표)와 정확히 겹치게 한다.
+    private func screenPoint(forNormalized point: CGPoint) -> CGPoint {
+        let rect = contentRect()
+        guard rect.width > 0, rect.height > 0 else { return CGPoint(x: bounds.midX, y: bounds.midY) }
+        let p = CGPoint(x: rect.minX + point.x * rect.width,
+                        y: rect.minY + point.y * rect.height)
+        if zoomScale <= 1.0001 && abs(zoomPan.x) < 0.01 && abs(zoomPan.y) < 0.01 { return p }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        return CGPoint(x: center.x + zoomPan.x + (p.x - center.x) * zoomScale,
+                       y: center.y + zoomPan.y + (p.y - center.y) * zoomScale)
     }
 
     /// 바깥(영상 크기·꽉 채우기 변화)에서 커서 위치를 다시 잡아 달라고 부른다.
@@ -355,6 +381,10 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         if touchpadMode {
             // 마우스 패드에서 화면 직접 터치로 바꾸기 전에 밀려 있던 마지막 좌표를 보낸다.
             flushPendingMove()
+        }
+        if on {
+            // 마우스 패드로 바꾸면 블루투스 마우스 호버 화살표는 내린다(패드 가상 커서가 주인공).
+            endPointerHover(flush: true)
         }
         cancelActiveGestures()
         padDragging = false
@@ -471,6 +501,12 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         tertiaryTapRecognizer.delegate = self
         addGestureRecognizer(tertiaryTapRecognizer)
 
+        // v0.3.14 빌드 29 — 블루투스 마우스 호버(클릭 없이 마우스만 올려놓기).
+        // 간접 포인터가 뷰 위를 지나가면 began/changed, 뷰 밖으로 나가면 ended 가 온다.
+        hoverRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hoverRecognizer.delegate = self
+        addGestureRecognizer(hoverRecognizer)
+
         let directRecognizers: [UIGestureRecognizer] = [tapRecognizer, doubleTapRecognizer, longPressRecognizer,
                                                         panRecognizer, pointerDragRecognizer, pinchRecognizer]
         for recognizer in directRecognizers {
@@ -491,6 +527,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         let pair = [gestureRecognizer, otherGestureRecognizer]
+        // 호버는 터치 없는 포인터 이동이라 다른 제스처와 겹쳐도 막지 않는다.
+        if pair.contains(where: { $0 === hoverRecognizer }) { return true }
         if pair.contains(where: { $0 === pinchRecognizer }) && pair.contains(where: { $0 === panRecognizer }) {
             return true
         }
@@ -690,6 +728,66 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         session.pointerMove(x: Double(target.x), y: Double(target.y))
     }
 
+    /// v0.3.14 빌드 29 — 클릭·드래그 직전에 아직 안 보낸 호버 이동(`pendingMove`)을 버리고,
+    /// 이번 조작의 정확한 좌표를 PC 커서 위치로 먼저 반영한다(호버와 클릭 위치가 어긋나지 않게).
+    private func preparePointerForCommand(x: Double, y: Double) {
+        pendingMoveWork?.cancel()
+        pendingMoveWork = nil
+        pendingMove = nil
+        lastMoveSent = Date()
+        guard let session = session else { return }
+        guard !session.uiLocked, session.controlEnabled, session.status.isConnected,
+              session.pcState.controlAllowed else { return }
+        session.pointerMove(x: x, y: y)
+    }
+
+    /// v0.3.14 빌드 29 — 호버를 끝낸다(마우스가 뷰 밖으로 나감 · 손가락 터치로 전환 · 잠금 · 패드 전환).
+    /// 아직 안 보낸 마지막 호버 좌표는(`flush`) 잃지 않고 보낸 뒤 화살표를 내린다.
+    private func endPointerHover(flush: Bool) {
+        guard pointerHovering else { return }
+        if flush {
+            flushPendingMove()
+        } else {
+            pendingMoveWork?.cancel()
+            pendingMoveWork = nil
+            pendingMove = nil
+        }
+        pointerHovering = false
+        positionCursorLayer()
+    }
+
+    // MARK: - v0.3.14 빌드 29 — 블루투스 마우스 호버
+
+    /// 호버 이동: 화살표는 즉시(0ms 로컬) 그리고, PC 로는 `moveInterval`(30ms) 쓰로틀로 좌표(`move`)를 보낸다.
+    /// 마우스 패드 모드에서는 가상 커서(패드)가 주인공이라 호버를 쓰지 않는다.
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard let session = session else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            guard !touchpadMode, !locked else { return }
+            let point = recognizer.location(in: self)
+            let (nx, ny) = normalized(point)
+            let normalizedPoint = CGPoint(x: nx, y: ny)
+            pointerHovering = true
+            session.cursorPoint = normalizedPoint
+            session.noteUserInteraction()
+            // 로컬 화살표는 바로, PC 좌표는 30ms 쓰로틀(`queueMove`).
+            positionCursorLayer()
+            queueMove(normalizedPoint)
+        case .ended, .cancelled, .failed:
+            // 마우스가 뷰 밖으로 나가면 화살표를 내린다.
+            endPointerHover(flush: true)
+        default:
+            break
+        }
+    }
+
+    /// v0.3.14 빌드 29 — PC 화면을 조작하면 오른쪽 도구상자(사이드바)만 자동으로 접는다.
+    /// (위·아래 단축모음 바는 숨기지 않는다 — 인덕 님: "단축모음바는 숨기지머 그건 사용해야해".)
+    private func collapseSidebarForPCInteraction() {
+        session?.requestSidebarCollapse()
+    }
+
     // MARK: - 직접 터치 제스처 → 조종 명령
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
@@ -707,9 +805,13 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
         let (x, y) = normalized(point)
         let right = session.rightClickMode
+        // v0.3.14 빌드 29 — PC 화면을 조작(클릭)하면 오른쪽 도구상자만 자동으로 접는다(단축모음 바는 그대로).
+        collapseSidebarForPCInteraction()
         if session.controlEnabled {
             UIImpactFeedbackGenerator(style: right ? .medium : .light).impactOccurred()
         }
+        // 호버와 클릭 좌표가 어긋나지 않게 클릭 좌표를 먼저 정확히 반영한다.
+        preparePointerForCommand(x: x, y: y)
         session.click(x: x, y: y, right: right)
     }
 
@@ -729,9 +831,13 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
         if touchpadMode {
             let point = session.cursorPoint
+            collapseSidebarForPCInteraction()
+            flushPendingMove()
             session.click(x: Double(point.x), y: Double(point.y), right: true)
         } else {
             let (x, y) = normalized(recognizer.location(in: self))
+            collapseSidebarForPCInteraction()
+            preparePointerForCommand(x: x, y: y)
             session.click(x: x, y: y, right: true)
         }
     }
@@ -745,9 +851,13 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
         if touchpadMode {
             let point = session.cursorPoint
+            collapseSidebarForPCInteraction()
+            flushPendingMove()
             session.middleClick(x: Double(point.x), y: Double(point.y))
         } else {
             let (x, y) = normalized(recognizer.location(in: self))
+            collapseSidebarForPCInteraction()
+            preparePointerForCommand(x: x, y: y)
             session.middleClick(x: x, y: y)
         }
     }
@@ -761,6 +871,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             session.noteUserInteraction()
             if session.controlEnabled && session.pcState.controlAllowed {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                collapseSidebarForPCInteraction()
+                preparePointerForCommand(x: x, y: y)
                 session.dragDown(x: x, y: y)
             } else if !session.controlEnabled {
                 session.showNotice("제어 모드를 켜면 눌러서 조종할 수 있어요.")
@@ -795,6 +907,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             if session.controlEnabled && session.pcState.controlAllowed {
                 pointerDragging = true
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                collapseSidebarForPCInteraction()
+                preparePointerForCommand(x: x, y: y)
                 session.dragDown(x: x, y: y)
             } else if !session.controlEnabled {
                 session.showNotice("제어 모드를 켜면 눌러서 조종할 수 있어요.")
@@ -917,6 +1031,7 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         case .began:
             recognizer.setTranslation(.zero, in: self)
             session.noteUserInteraction()
+            collapseSidebarForPCInteraction()
             updatePadEffect(at: location, delta: .zero)
         case .changed:
             session.noteUserInteraction()
@@ -949,6 +1064,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
                 padDragging = true
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 let point = session.cursorPoint
+                collapseSidebarForPCInteraction()
+                flushPendingMove()
                 session.dragDown(x: Double(point.x), y: Double(point.y))
                 updatePadEffect(at: location, delta: .zero)
             } else if !session.controlEnabled {
@@ -980,6 +1097,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
         let point = session.cursorPoint
+        collapseSidebarForPCInteraction()
+        flushPendingMove()
         session.click(x: Double(point.x), y: Double(point.y), right: false)
     }
 
@@ -989,6 +1108,8 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
         let point = session.cursorPoint
+        collapseSidebarForPCInteraction()
+        flushPendingMove()
         session.click(x: Double(point.x), y: Double(point.y), right: true)
     }
 
@@ -1036,6 +1157,9 @@ final class PlayerSurfaceView: UIView, UIGestureRecognizerDelegate {
         let direction: Double = invert ? -1 : 1
         let dy = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(scrollAccumulator.y) * scale * direction))
         let dx = max(-WheelTuning.maxUnits, min(WheelTuning.maxUnits, Double(scrollAccumulator.x) * scale * direction))
+        // v0.3.14 빌드 29 — 휠을 굴릴 자리도 호버의 마지막 좌표와 어긋나지 않게 먼저 보내고, PC 화면 조작이니 도구상자를 접는다.
+        flushPendingMove()
+        collapseSidebarForPCInteraction()
         session.wheel(dx: dx, dy: dy, fine: fine)
         scrollAccumulator = .zero
     }
